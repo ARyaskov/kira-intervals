@@ -1,0 +1,145 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          test "$(rustc -V | cut -d' ' -f2)" = 1.100.1
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import tomllib
+          package = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]
+          assert os.environ["GITHUB_REF_NAME"] == "v" + package["version"], "version mismatch"
+          PY
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+  compatibility:
+    needs: validate
+    uses: ./.github/workflows/compatibility.yml
+  security:
+    needs: validate
+    uses: ./.github/workflows/security.yml
+  build:
+    needs: [ci, compatibility, security]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
+          - {os: windows-2025, target: x86_64-pc-windows-msvc}
+          - {os: macos-15-intel, target: x86_64-apple-darwin}
+          - {os: macos-15, target: aarch64-apple-darwin}
+    runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+          echo "CC=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
+      - run: rustup target add "$RELEASE_TARGET"
+      - run: cargo build --release --locked --all-features --target "$RELEASE_TARGET"
+      - name: Smoke test binary
+        run: |
+          executable="target/$RELEASE_TARGET/release/kira-intervals"
+          if [[ "$RUNNER_OS" == Windows ]]; then executable="$executable.exe"; fi
+          printf 'chr1\t4\t8\nchr1\t7\t12\n' > smoke.bed
+          printf 'chr1\t4\t12\n' > expected.bed
+          "$executable" --version
+          "$executable" merge -i smoke.bed > actual.bed
+          diff -u expected.bed actual.bed
+      - run: python scripts/package_release.py "$GITHUB_REF_NAME" "$RELEASE_TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - run: sha256sum --check -- *.sha256
+        working-directory: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+      - name: Upload verified assets to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if ! gh release view "$tag" >/dev/null; then
+            gh release create "$tag" --verify-tag --draft --generate-notes
+          fi
+          mkdir -p existing
+          for file in dist/*; do
+            filename="${file##*/}"
+            if gh release download "$tag" --pattern "$filename" --dir existing; then
+              cmp "$file" "existing/$filename"
+            else
+              gh release upload "$tag" "$file"
+            fi
+          done
+      - run: cargo publish --dry-run --locked --all-features
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: crates
+      - name: Publish or verify the existing immutable version
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates.outputs.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          status=$(curl --silent --show-error --location --retry 3 --output response.json --write-out '%{http_code}' \
+            "https://crates.io/api/v1/crates/kira-intervals/$version")
+          case "$status" in
+            404) cargo publish --locked --all-features ;;
+            200)
+              curl --fail --silent --show-error --location --retry 3 \
+                "https://static.crates.io/crates/kira-intervals/kira-intervals-$version.crate" -o published.crate
+              tar -xOzf published.crate "kira-intervals-$version/.cargo_vcs_info.json" |
+                python3 -c 'import json,os,sys; assert json.load(sys.stdin)["git"]["sha1"] == os.environ["GITHUB_SHA"]'
+              ;;
+            *) echo "Registry lookup returned HTTP $status" >&2; exit 1 ;;
+          esac
+      - run: gh release edit "$GITHUB_REF_NAME" --draft=false
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,28 @@
+# Local package preparation. Set source URL and hash from a verified release before submission.
+package:
+  name: kira-intervals
+  version: "0.1.0"
+
+source:
+  path: ../..
+
+build:
+  number: 0
+  skip: true  # [not (linux64 or aarch64 or osx)]
+  script: cargo build --release --locked && install -Dm755 target/release/kira-intervals "$PREFIX/bin/kira-intervals"
+
+requirements:
+  build:
+    - {{ compiler('rust') }}
+    - {{ compiler('c') }}
+
+test:
+  commands:
+    - kira-intervals --version
+
+about:
+  home: https://github.com/ARyaskov/kira-intervals
+  license: MIT
+  license_family: MIT
+  license_file: LICENSE
+  summary: Genomic interval processing and persistent indexes
