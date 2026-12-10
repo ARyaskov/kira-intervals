@@ -1,0 +1,39 @@
+name: Fuzz
+on:
+  schedule:
+    - cron: '25 2 * * 3'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo install --version 0.13.2 --locked cargo-fuzz
+      - run: rustup toolchain install nightly-2026-10-13 --profile minimal
+      - name: Seed the text and persistent index targets
+        run: |
+          mkdir -p fuzz/corpus/text fuzz/corpus/persistent fuzz/corpus/queries
+          printf 'chr1\t10\t100\tfeature\t0\t+\t10\t100\t0\t2\t10,20\t0,70\n' > seed.bed
+          printf '\000' > fuzz/corpus/text/bed12
+          cat seed.bed >> fuzz/corpus/text/bed12
+          printf '\002chr1\ttool\tgene\t1\t10\t.\t+\t.\tID=gene\n' > fuzz/corpus/text/gff
+          printf '\003chr1\ttool\texon\t1\t10\t.\t+\t.\tgene_id "gene";\n' > fuzz/corpus/text/gtf
+          printf '\005r\t16\tchr1\t11\t60\t5M10N3M\t*\t0\t0\t*\t*\n' > fuzz/corpus/text/sam
+          printf '\200' > fuzz/corpus/text/gzip
+          gzip -nc seed.bed >> fuzz/corpus/text/gzip
+          cargo run --locked -- index -i seed.bed --output fuzz/corpus/persistent/index
+      - name: Exercise parser and query fuzz targets
+        run: |
+          for target in text persistent queries; do
+            cargo +nightly-2026-10-13 fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=120 -max_len=65536
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-failures
+          path: fuzz/artifacts/

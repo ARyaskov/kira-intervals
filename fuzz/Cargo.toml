@@ -1,0 +1,37 @@
+[package]
+name = "kira-intervals-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+crc32fast = "1.5.6"
+flate2 = "1.1.11"
+kira-intervals = { path = ".." }
+libfuzzer-sys = "0.4.13"
+
+[[bin]]
+name = "text"
+path = "fuzz_targets/text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "persistent"
+path = "fuzz_targets/persistent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "queries"
+path = "fuzz_targets/queries.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
