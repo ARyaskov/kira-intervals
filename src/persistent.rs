@@ -1,0 +1,885 @@
+//! Portable interval indexes with buffered snapshots or borrowed file mappings.
+
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
+use std::path::Path;
+
+use crc32fast::Hasher;
+use memmap2::Mmap;
+use tempfile::NamedTempFile;
+
+use crate::{Error, Interval, Record, Strand};
+
+const MAGIC: &[u8; 8] = b"KINT\r\n\x1a\n";
+const VERSION: u16 = 1;
+const HEADER_SIZE: usize = 96;
+const DIRECTORY_ROW_SIZE: usize = 32;
+const RECORD_ROW_SIZE: usize = 40;
+const CHECKSUM_OFFSET: usize = 92;
+const FINGERPRINT_FLAG: u8 = 1;
+
+/// Length and IEEE CRC-32 of the original source byte stream.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceFingerprint {
+    pub bytes: u64,
+    pub crc32: u32,
+}
+
+impl SourceFingerprint {
+    /// Reads the source to EOF using a fixed-size buffer.
+    pub fn read(mut source: impl Read) -> Result<Self, Error> {
+        let mut bytes = 0_u64;
+        let mut hasher = Hasher::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let count = match source.read(&mut buffer) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                break;
+            }
+            bytes = bytes
+                .checked_add(count as u64)
+                .ok_or_else(|| invalid("source length exceeds u64"))?;
+            hasher.update(&buffer[..count]);
+        }
+        Ok(Self {
+            bytes,
+            crc32: hasher.finalize(),
+        })
+    }
+}
+
+/// Builds a version 1 index from records and optional provenance.
+#[derive(Default)]
+pub struct IndexBuilder<'a> {
+    assembly: &'a str,
+    source: &'a str,
+    fingerprint: Option<SourceFingerprint>,
+}
+
+impl<'a> IndexBuilder<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_assembly(mut self, assembly: &'a str) -> Self {
+        self.assembly = assembly;
+        self
+    }
+
+    pub fn with_source(mut self, source: &'a str) -> Self {
+        self.source = source;
+        self
+    }
+
+    pub fn with_fingerprint(mut self, fingerprint: SourceFingerprint) -> Self {
+        self.fingerprint = Some(fingerprint);
+        self
+    }
+
+    /// Writes a temporary file alongside the destination and atomically replaces
+    /// the destination after a successful write and file sync.
+    ///
+    /// The parent directory must be trusted. The write uses O(records + contigs)
+    /// scratch space and streams the original UTF-8 payloads to disk.
+    pub fn build(&self, path: impl AsRef<Path>, records: &[Record]) -> Result<(), Error> {
+        let mut sorted = Vec::new();
+        sorted
+            .try_reserve_exact(records.len())
+            .map_err(|_| invalid("could not allocate the record sort order"))?;
+        sorted.extend(records.iter().enumerate());
+        sorted.sort_unstable_by(|(left_id, left), (right_id, right)| {
+            (&left.contig, left.interval.start(), left_id).cmp(&(
+                &right.contig,
+                right.interval.start(),
+                right_id,
+            ))
+        });
+        let mut groups = Vec::new();
+        let mut first = 0;
+        for group in sorted.chunk_by(|(_, left), (_, right)| left.contig == right.contig) {
+            let name = group[0].1.contig.as_str();
+            if name.is_empty() {
+                return Err(invalid("empty contig name"));
+            }
+            let past_last = first + group.len();
+            groups
+                .try_reserve(1)
+                .map_err(|_| invalid("could not allocate the contig directory"))?;
+            groups.push((name, first..past_last));
+            first = past_last;
+        }
+
+        let mut text_len = add(self.assembly.len(), self.source.len())?;
+        for (name, _) in &groups {
+            text_len = add(text_len, name.len())?;
+        }
+        for (_, record) in &sorted {
+            u32::try_from(record.payload.len())
+                .map_err(|_| invalid("record payload exceeds 4 GiB"))?;
+            text_len = add(text_len, record.payload.len())?;
+        }
+        let layout = Layout::new(groups.len(), sorted.len(), text_len)?;
+
+        let mut maxima = Vec::new();
+        maxima
+            .try_reserve_exact(sorted.len())
+            .map_err(|_| invalid("could not allocate subtree maxima"))?;
+        maxima.resize(sorted.len(), 0);
+        for (_, range) in &groups {
+            write_maxima(&sorted, &mut maxima, range.clone());
+        }
+
+        let mut header = [0; HEADER_SIZE];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        // Endianness marker, coordinate width, index layout identifier.
+        header[10..13].copy_from_slice(&[1, 8, 1]);
+        put(&mut header, 16, groups.len());
+        put(&mut header, 24, sorted.len());
+        put(&mut header, 32, HEADER_SIZE);
+        put(&mut header, 40, layout.records);
+        put(&mut header, 48, layout.text);
+        put(&mut header, 56, layout.text_len);
+        put(&mut header, 64, self.assembly.len());
+        put(&mut header, 72, self.source.len());
+        if let Some(fingerprint) = self.fingerprint {
+            header[13] = FINGERPRINT_FLAG;
+            header[80..88].copy_from_slice(&fingerprint.bytes.to_le_bytes());
+            header[88..92].copy_from_slice(&fingerprint.crc32.to_le_bytes());
+        }
+
+        let path = path.as_ref();
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temporary = NamedTempFile::new_in(parent)?;
+        {
+            let mut writer = BufWriter::new(temporary.as_file_mut());
+            writer.write_all(&header)?;
+            let mut checked = ChecksummedWriter {
+                writer: &mut writer,
+                hasher: Hasher::new(),
+            };
+            checked.hasher.update(&header[..CHECKSUM_OFFSET]);
+            let mut text_offset = self.assembly.len() + self.source.len();
+            for (name, range) in &groups {
+                let mut row = [0; DIRECTORY_ROW_SIZE];
+                put(&mut row, 0, text_offset);
+                put(&mut row, 8, name.len());
+                put(&mut row, 16, range.start);
+                put(&mut row, 24, range.len());
+                checked.write(&row)?;
+                text_offset += name.len();
+            }
+            for ((_, record), max_end) in sorted.iter().zip(maxima) {
+                let mut row = [0; RECORD_ROW_SIZE];
+                row[0..8].copy_from_slice(&record.interval.start().to_le_bytes());
+                row[8..16].copy_from_slice(&record.interval.end().to_le_bytes());
+                row[16..24].copy_from_slice(&max_end.to_le_bytes());
+                put(&mut row, 24, text_offset);
+                row[32..36].copy_from_slice(&(record.payload.len() as u32).to_le_bytes());
+                row[36] = encode_strand(record.strand);
+                checked.write(&row)?;
+                text_offset += record.payload.len();
+            }
+            checked.write(self.assembly.as_bytes())?;
+            checked.write(self.source.as_bytes())?;
+            for (name, _) in groups {
+                checked.write(name.as_bytes())?;
+            }
+            for (_, record) in sorted {
+                checked.write(record.payload.as_bytes())?;
+            }
+            let checksum = checked.hasher.finalize();
+            writer.seek(SeekFrom::Start(CHECKSUM_OFFSET as u64))?;
+            writer.write_all(&checksum.to_le_bytes())?;
+            writer.flush()?;
+        }
+        temporary.as_file().sync_all()?;
+        temporary.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    }
+}
+
+struct ChecksummedWriter<'a, W> {
+    writer: &'a mut W,
+    hasher: Hasher,
+}
+
+impl<W: Write> ChecksummedWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(bytes)?;
+        self.hasher.update(bytes);
+        Ok(())
+    }
+}
+
+fn write_maxima(records: &[(usize, &Record)], maxima: &mut [u64], range: Range<usize>) -> u64 {
+    if range.is_empty() {
+        return 0;
+    }
+    let mid = midpoint(&range);
+    let interval = records[mid].1.interval;
+    let own = if interval.is_empty() {
+        0
+    } else {
+        interval.end()
+    };
+    let left = write_maxima(records, maxima, range.start..mid);
+    let right = write_maxima(records, maxima, mid + 1..range.end);
+    let result = own.max(left).max(right);
+    maxima[mid] = result;
+    result
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    records: usize,
+    text: usize,
+    text_len: usize,
+    size: usize,
+}
+
+impl Layout {
+    fn new(contigs: usize, records: usize, text_len: usize) -> Result<Self, Error> {
+        let records_offset = add(HEADER_SIZE, multiply(contigs, DIRECTORY_ROW_SIZE)?)?;
+        let text = add(records_offset, multiply(records, RECORD_ROW_SIZE)?)?;
+        Ok(Self {
+            records: records_offset,
+            text,
+            text_len,
+            size: add(text, text_len)?,
+        })
+    }
+}
+
+fn invalid(message: &str) -> Error {
+    Error::Invalid(format!("invalid KINT index: {message}"))
+}
+
+fn add(left: usize, right: usize) -> Result<usize, Error> {
+    left.checked_add(right)
+        .ok_or_else(|| invalid("section length or offset overflow"))
+}
+
+fn multiply(left: usize, right: usize) -> Result<usize, Error> {
+    left.checked_mul(right)
+        .ok_or_else(|| invalid("section length or offset overflow"))
+}
+
+fn midpoint(range: &Range<usize>) -> usize {
+    range.start + range.len() / 2
+}
+
+fn put(bytes: &mut [u8], offset: usize, value: usize) {
+    bytes[offset..offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"))
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("four bytes"))
+}
+
+fn read_size(bytes: &[u8], offset: usize) -> Result<usize, Error> {
+    read_u64(bytes, offset)
+        .try_into()
+        .map_err(|_| invalid("section length or offset exceeds platform address space"))
+}
+
+const fn encode_strand(strand: Strand) -> u8 {
+    match strand {
+        Strand::Unknown => 0,
+        Strand::Plus => 1,
+        Strand::Minus => 2,
+    }
+}
+
+fn decode_strand(byte: u8) -> Result<Strand, Error> {
+    match byte {
+        0 => Ok(Strand::Unknown),
+        1 => Ok(Strand::Plus),
+        2 => Ok(Strand::Minus),
+        _ => Err(invalid("unknown strand value")),
+    }
+}
+
+enum Storage {
+    Buffered(Vec<u8>),
+    Mapped(Mmap),
+}
+
+impl AsRef<[u8]> for Storage {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Buffered(bytes) => bytes,
+            Self::Mapped(bytes) => bytes,
+        }
+    }
+}
+
+/// A validated, shareable immutable interval index.
+pub struct PersistentIndex {
+    storage: Storage,
+    layout: Layout,
+    contigs: usize,
+    records: usize,
+    assembly_len: usize,
+    source_len: usize,
+    fingerprint: Option<SourceFingerprint>,
+}
+
+/// A record whose strings borrow from a persistent index.
+#[derive(Clone, Copy, Debug)]
+pub struct IntervalRef<'a> {
+    pub contig: &'a str,
+    pub interval: Interval,
+    pub strand: Strand,
+    pub payload: &'a str,
+}
+
+impl PersistentIndex {
+    /// Opens a validated in-memory snapshot of a regular file.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_with_limit(path, isize::MAX as usize)
+    }
+
+    /// Validates a complete index already resident in memory.
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self, Error> {
+        Self::validate(Storage::Buffered(data))
+    }
+
+    /// Opens a buffered snapshot with a caller-defined byte limit.
+    pub fn open_with_limit(path: impl AsRef<Path>, max_bytes: usize) -> Result<Self, Error> {
+        let file = File::open(path)?;
+        let size = file_size(&file)?;
+        if size > max_bytes {
+            return Err(invalid("file exceeds the buffered-open memory limit"));
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| invalid("could not allocate a buffered index of the declared size"))?;
+        // Limit the read even if somebody appends to the file after metadata().
+        let mut reader = BufReader::new(file);
+        (&mut reader).take(size as u64).read_to_end(&mut data)?;
+        if data.len() != size || reader.read(&mut [0])? != 0 {
+            return Err(invalid("file size changed during buffered open"));
+        }
+        Self::from_bytes(data)
+    }
+
+    /// Opens a validated file mapping without copying index data into the heap.
+    ///
+    /// # Safety
+    ///
+    /// The file's underlying object must remain immutable from before this call
+    /// until the returned index and every reference to it are dropped. The caller
+    /// must prevent writes and truncation, including through other handles and
+    /// processes. Replacing the directory entry with a new file is permitted
+    /// when the old underlying object remains immutable.
+    pub unsafe fn open_mapped(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let file = File::open(path)?;
+        file_size(&file)?;
+        // SAFETY: The caller guarantees the mapped file object remains immutable.
+        let mapping = unsafe { Mmap::map(&file)? };
+        Self::validate(Storage::Mapped(mapping))
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.records
+    }
+
+    pub fn contig_count(&self) -> usize {
+        self.contigs
+    }
+
+    pub fn assembly(&self) -> &str {
+        self.text(0, self.assembly_len)
+    }
+
+    pub fn source(&self) -> &str {
+        self.text(self.assembly_len, self.source_len)
+    }
+
+    pub fn source_fingerprint(&self) -> Option<SourceFingerprint> {
+        self.fingerprint
+    }
+
+    /// Verifies a supplied source against the optional stored byte fingerprint.
+    pub fn verify_source(&self, source: impl Read) -> Result<(), Error> {
+        let expected = self
+            .fingerprint
+            .ok_or_else(|| invalid("source fingerprint is absent"))?;
+        if SourceFingerprint::read(source)? != expected {
+            return Err(invalid("source fingerprint mismatch"));
+        }
+        Ok(())
+    }
+
+    /// Returns overlapping nonempty records ordered by start, with input order
+    /// preserved among records with the same start. An unknown contig or empty
+    /// query returns no hits.
+    pub fn query<'a>(
+        &'a self,
+        contig: &str,
+        interval: Interval,
+    ) -> impl Iterator<Item = IntervalRef<'a>> + use<'a> {
+        let directory = (!interval.is_empty())
+            .then(|| self.find_contig(contig))
+            .flatten();
+        let (contig, current) = directory.map_or(("", 0..0), |row| {
+            (self.contig_name(row), self.contig_records(row))
+        });
+        Query {
+            index: self,
+            contig,
+            interval,
+            current,
+            stack: [(0, 0); usize::BITS as usize],
+            depth: 0,
+        }
+    }
+
+    fn validate(storage: Storage) -> Result<Self, Error> {
+        let bytes = storage.as_ref();
+        if bytes.len() < HEADER_SIZE || &bytes[..8] != MAGIC {
+            return Err(invalid("bad magic or truncated header"));
+        }
+        if u16::from_le_bytes(bytes[8..10].try_into().expect("two bytes")) != VERSION {
+            return Err(invalid("unsupported format version"));
+        }
+        if bytes[10..13] != [1, 8, 1]
+            || bytes[13] & !FINGERPRINT_FLAG != 0
+            || bytes[14..16] != [0, 0]
+        {
+            return Err(invalid("unknown encoding or reserved header bits"));
+        }
+        let contigs = read_size(bytes, 16)?;
+        let records = read_size(bytes, 24)?;
+        let layout = Layout::new(contigs, records, read_size(bytes, 56)?)?;
+        if read_size(bytes, 32)? != HEADER_SIZE
+            || read_size(bytes, 40)? != layout.records
+            || read_size(bytes, 48)? != layout.text
+            || bytes.len() != layout.size
+        {
+            return Err(invalid(
+                "section offsets or file length do not match the header",
+            ));
+        }
+        let assembly_len = read_size(bytes, 64)?;
+        let source_len = read_size(bytes, 72)?;
+        let fingerprint = if bytes[13] & FINGERPRINT_FLAG != 0 {
+            Some(SourceFingerprint {
+                bytes: read_u64(bytes, 80),
+                crc32: read_u32(bytes, 88),
+            })
+        } else {
+            if bytes[80..92] != [0; 12] {
+                return Err(invalid("unexpected source fingerprint"));
+            }
+            None
+        };
+        let mut hasher = Hasher::new();
+        hasher.update(&bytes[..CHECKSUM_OFFSET]);
+        hasher.update(&bytes[HEADER_SIZE..]);
+        if hasher.finalize() != read_u32(bytes, CHECKSUM_OFFSET) {
+            return Err(invalid("checksum mismatch"));
+        }
+
+        let index = Self {
+            storage,
+            layout,
+            contigs,
+            records,
+            assembly_len,
+            source_len,
+            fingerprint,
+        };
+        index.validate_content()?;
+        Ok(index)
+    }
+
+    fn validate_content(&self) -> Result<(), Error> {
+        let mut text_offset = 0;
+        self.validate_text(&mut text_offset, self.assembly_len)?;
+        self.validate_text(&mut text_offset, self.source_len)?;
+        let mut previous_name = "";
+        let mut next_record = 0;
+        for index in 0..self.contigs {
+            let row = self.directory_row(index);
+            let name_len = read_size(row, 8)?;
+            if read_size(row, 0)? != text_offset {
+                return Err(invalid("contig name offset is out of sequence"));
+            }
+            let name = self.validate_text(&mut text_offset, name_len)?;
+            if name <= previous_name {
+                return Err(invalid("contig names must be nonempty and strictly sorted"));
+            }
+            previous_name = name;
+
+            let start = read_size(row, 16)?;
+            let count = read_size(row, 24)?;
+            let end = add(start, count)?;
+            if count == 0 || start != next_record || end > self.records {
+                return Err(invalid("contig record ranges do not partition the records"));
+            }
+            next_record = end;
+        }
+        if next_record != self.records {
+            return Err(invalid("contig record ranges do not cover all records"));
+        }
+
+        for index in 0..self.contigs {
+            let row = self.directory_row(index);
+            let range = self.contig_records(row);
+            let mut previous_start = 0;
+            for id in range.clone() {
+                let record = self.record_row(id);
+                let start = read_u64(record, 0);
+                let end = read_u64(record, 8);
+                if start < previous_start || end < start {
+                    return Err(invalid("invalid or unsorted record coordinates"));
+                }
+                previous_start = start;
+                if read_size(record, 24)? != text_offset {
+                    return Err(invalid("record payload offset is out of sequence"));
+                }
+                self.validate_text(&mut text_offset, read_u32(record, 32) as usize)?;
+                decode_strand(record[36])?;
+                if record[37..40] != [0; 3] {
+                    return Err(invalid("nonzero reserved record bytes"));
+                }
+            }
+            self.validate_maxima(range)?;
+        }
+        if text_offset != self.layout.text_len {
+            return Err(invalid("unreferenced data in the text section"));
+        }
+        Ok(())
+    }
+
+    fn validate_maxima(&self, range: Range<usize>) -> Result<u64, Error> {
+        if range.is_empty() {
+            return Ok(0);
+        }
+        let mid = midpoint(&range);
+        let row = self.record_row(mid);
+        let start = read_u64(row, 0);
+        let end = read_u64(row, 8);
+        let own = if start == end { 0 } else { end };
+        let left = self.validate_maxima(range.start..mid)?;
+        let right = self.validate_maxima(mid + 1..range.end)?;
+        let expected = own.max(left).max(right);
+        if read_u64(row, 16) != expected {
+            return Err(invalid("incorrect subtree maximum"));
+        }
+        Ok(expected)
+    }
+
+    fn validate_text<'a>(&'a self, offset: &mut usize, length: usize) -> Result<&'a str, Error> {
+        let next = add(*offset, length)?;
+        let bytes = self.storage.as_ref();
+        if next > self.layout.text_len {
+            return Err(invalid("string extends outside the text section"));
+        }
+        let span = self.layout.text + *offset..self.layout.text + next;
+        *offset = next;
+        std::str::from_utf8(&bytes[span]).map_err(|_| invalid("text is not valid UTF-8"))
+    }
+
+    fn directory_row(&self, index: usize) -> &[u8] {
+        let offset = HEADER_SIZE + index * DIRECTORY_ROW_SIZE;
+        &self.storage.as_ref()[offset..offset + DIRECTORY_ROW_SIZE]
+    }
+
+    fn record_row(&self, index: usize) -> &[u8] {
+        let offset = self.layout.records + index * RECORD_ROW_SIZE;
+        &self.storage.as_ref()[offset..offset + RECORD_ROW_SIZE]
+    }
+
+    fn text(&self, offset: usize, length: usize) -> &str {
+        let start = self.layout.text + offset;
+        std::str::from_utf8(&self.storage.as_ref()[start..start + length])
+            .expect("text validated when opening the index")
+    }
+
+    fn contig_name(&self, row: &[u8]) -> &str {
+        self.text(read_u64(row, 0) as usize, read_u64(row, 8) as usize)
+    }
+
+    fn contig_records(&self, row: &[u8]) -> Range<usize> {
+        let first = read_u64(row, 16) as usize;
+        first..first + read_u64(row, 24) as usize
+    }
+
+    fn find_contig(&self, contig: &str) -> Option<&[u8]> {
+        let mut range = 0..self.contigs;
+        while !range.is_empty() {
+            let mid = midpoint(&range);
+            let row = self.directory_row(mid);
+            match self.contig_name(row).cmp(contig) {
+                std::cmp::Ordering::Equal => return Some(row),
+                std::cmp::Ordering::Less => range.start = mid + 1,
+                std::cmp::Ordering::Greater => range.end = mid,
+            }
+        }
+        None
+    }
+}
+
+fn file_size(file: &File) -> Result<usize, Error> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid("expected a regular file"));
+    }
+    let size = usize::try_from(metadata.len())
+        .map_err(|_| invalid("file is too large for the platform address space"))?;
+    if !(HEADER_SIZE..=isize::MAX as usize).contains(&size) {
+        return Err(invalid("invalid file size"));
+    }
+    Ok(size)
+}
+
+struct Query<'a> {
+    index: &'a PersistentIndex,
+    contig: &'a str,
+    interval: Interval,
+    current: Range<usize>,
+    stack: [(usize, usize); usize::BITS as usize],
+    depth: usize,
+}
+
+impl<'a> Iterator for Query<'a> {
+    type Item = IntervalRef<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            while !self.current.is_empty() {
+                let mid = midpoint(&self.current);
+                let row = self.index.record_row(mid);
+                if read_u64(row, 16) <= self.interval.start() {
+                    break;
+                }
+                if read_u64(row, 0) < self.interval.end() {
+                    self.stack[self.depth] = (mid, self.current.end);
+                    self.depth += 1;
+                }
+                self.current.end = mid;
+            }
+            self.depth = self.depth.checked_sub(1)?;
+            let (mid, end) = self.stack[self.depth];
+            self.current = mid + 1..end;
+            let row = self.index.record_row(mid);
+            let interval = Interval::new(read_u64(row, 0), read_u64(row, 8))
+                .expect("coordinates validated when opening the index");
+            if interval.overlaps(self.interval) {
+                return Some(IntervalRef {
+                    contig: self.contig,
+                    interval,
+                    strand: decode_strand(row[36])
+                        .expect("strand validated when opening the index"),
+                    payload: self
+                        .index
+                        .text(read_u64(row, 24) as usize, read_u32(row, 32) as usize),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    // Independent fixture assembled from explicit little-endian fields.
+    const GOLDEN: [u8; 182] = [
+        0x4b, 0x49, 0x4e, 0x54, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x00, 0x01, 0x08, 0x01, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xa8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x26, 0xa3, 0x76, 0x8b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x63, 0x68, 0x72, 0x31, 0x63, 0x68, 0x72, 0x31, 0x09, 0x32, 0x09, 0x37,
+        0x09, 0x41,
+    ];
+
+    fn span(start: u64, end: u64) -> Interval {
+        Interval::new(start, end).unwrap()
+    }
+
+    fn record(contig: &str, start: u64, end: u64, strand: Strand, payload: &str) -> Record {
+        Record {
+            contig: contig.to_owned(),
+            interval: span(start, end),
+            strand,
+            payload: payload.to_owned(),
+        }
+    }
+
+    #[test]
+    fn golden_round_trip_and_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.kint");
+        let payload = "chr1\t2\t7\tA";
+        let records = [record("chr1", 2, 7, Strand::Plus, payload)];
+        IndexBuilder::new().build(&path, &records).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), GOLDEN);
+        assert!(PersistentIndex::open_with_limit(&path, GOLDEN.len() - 1).is_err());
+        let index = PersistentIndex::open_with_limit(&path, GOLDEN.len()).unwrap();
+        let hits = index.query("chr1", span(3, 8)).collect::<Vec<_>>();
+        assert_eq!(index.record_count(), 1);
+        assert_eq!(index.contig_count(), 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].contig, "chr1");
+        assert_eq!(hits[0].payload, payload);
+        assert_eq!(hits[0].interval, span(2, 7));
+        assert_eq!(hits[0].strand, Strand::Plus);
+        assert_eq!(index.query("chr1", span(7, 8)).count(), 0);
+    }
+
+    #[test]
+    fn rejects_truncation_checksum_and_forged_structure() {
+        for length in 0..GOLDEN.len() {
+            assert!(
+                PersistentIndex::from_bytes(GOLDEN[..length].to_vec()).is_err(),
+                "accepted truncated length {length}"
+            );
+        }
+        let mut corrupt = GOLDEN;
+        corrupt[180] ^= 1;
+        assert!(PersistentIndex::from_bytes(corrupt.to_vec()).is_err());
+        for (offset, byte) in [
+            (8, 2),      // version
+            (16, 0xff),  // contig count
+            (23, 0xff),  // huge declared directory
+            (40, 0x81),  // unaligned record section
+            (96, 1),     // noncanonical name offset
+            (120, 2),    // broken contig partition
+            (128, 9),    // reversed interval
+            (144, 6),    // understated subtree maximum
+            (152, 0xff), // impossible payload offset
+            (164, 3),    // strand code
+            (165, 1),    // reserved byte
+            (168, 0xff), // invalid UTF-8 name
+        ] {
+            let mut corrupt = GOLDEN;
+            corrupt[offset] = byte;
+            let mut hasher = Hasher::new();
+            hasher.update(&corrupt[..92]);
+            hasher.update(&corrupt[96..]);
+            corrupt[92..96].copy_from_slice(&hasher.finalize().to_le_bytes());
+            assert!(
+                PersistentIndex::from_bytes(corrupt.to_vec()).is_err(),
+                "accepted bad structure at offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_replace_keeps_buffered_snapshot_and_checks_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.kint");
+        fs::write(&path, GOLDEN).unwrap();
+        let original = PersistentIndex::open(&path).unwrap();
+
+        let source = b"test fixture";
+        let fingerprint = SourceFingerprint::read(source.as_slice()).unwrap();
+        let builder = IndexBuilder::new()
+            .with_assembly("test-assembly")
+            .with_source("example.bed")
+            .with_fingerprint(fingerprint);
+        let invalid_records = [record("", 1, 3, Strand::Unknown, "")];
+        assert!(builder.build(&path, &invalid_records).is_err());
+        assert_eq!(fs::read(&path).unwrap(), GOLDEN);
+
+        builder.build(&path, &[]).unwrap();
+        assert_eq!(original.record_count(), 1);
+        let index = PersistentIndex::open(&path).unwrap();
+        assert_eq!(index.record_count(), 0);
+        assert_eq!(index.contig_count(), 0);
+        assert_eq!(index.assembly(), "test-assembly");
+        assert_eq!(index.source(), "example.bed");
+        assert_eq!(index.source_fingerprint(), Some(fingerprint));
+        index.verify_source(source.as_slice()).unwrap();
+        assert!(index.verify_source(b"test failure".as_slice()).is_err());
+        assert_eq!(index.query("chr1", span(1, 10)).count(), 0);
+    }
+
+    #[test]
+    fn mapped_and_buffered_queries_match_independent_scan() {
+        let mut records = vec![
+            record("chr1", 0, u64::MAX, Strand::Plus, "outer"),
+            record("chr1", 10, 20, Strand::Minus, "first"),
+            record("chr1", 10, 20, Strand::Plus, "second"),
+            record("chr1", 10, 10, Strand::Unknown, "empty"),
+            record("chr1", u64::MAX - 2, u64::MAX, Strand::Unknown, "wide"),
+        ];
+        let mut state = 1_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state >> 32
+        };
+        for id in 0..384 {
+            let start = next() % 600;
+            records.push(record(
+                ["chr3", "chr1", "chr2"][id % 3],
+                start,
+                start + next() % 100,
+                Strand::Unknown,
+                &id.to_string(),
+            ));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.kint");
+        IndexBuilder::new().build(&path, &records).unwrap();
+        let buffered = PersistentIndex::open(&path).unwrap();
+        // SAFETY: No file handles or processes modify this private fixture.
+        let mapped = unsafe { PersistentIndex::open_mapped(&path).unwrap() };
+        let mut queries = vec![(9, 11), (10, 10), (20, 21), (u64::MAX - 1, u64::MAX)];
+        for _ in 0..384 {
+            let start = next() % 650;
+            queries.push((start, start + next() % 75));
+        }
+        for contig in ["chr1", "chr2", "chr3", "unknown"] {
+            for &(start, end) in &queries {
+                let mut matches = records
+                    .iter()
+                    .filter(|row| {
+                        row.contig == contig
+                            && start < end
+                            && row.interval.start() < row.interval.end()
+                            && row.interval.start() < end
+                            && start < row.interval.end()
+                    })
+                    .collect::<Vec<_>>();
+                matches.sort_by_key(|row| row.interval.start());
+                let expected = matches
+                    .iter()
+                    .map(|row| (&*row.contig, row.interval, row.strand, &*row.payload))
+                    .collect::<Vec<_>>();
+                for index in [&buffered, &mapped] {
+                    let actual = index
+                        .query(contig, span(start, end))
+                        .map(|row| (row.contig, row.interval, row.strand, row.payload))
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, expected, "{contig}:{start}-{end}");
+                }
+            }
+        }
+    }
+}

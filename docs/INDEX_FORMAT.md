@@ -1,0 +1,126 @@
+# KINT version 1
+
+A KINT file stores immutable, exact-contig interval queries over zero-based,
+half-open ranges. Coordinates use unsigned 64-bit integers. The writer retains
+empty intervals and their payloads for record accounting. Empty intervals are
+excluded from mathematical overlap results.
+
+Contig names use UTF-8 and sort lexicographically by bytes. Records sort by start
+within each contig and retain input order for equal starts. Each query yields
+results in that same order.
+
+## Binary layout
+
+All integers use little-endian encoding. Fixed-width sections start at multiples
+of eight bytes. The format serializes fields explicitly and does not depend on
+Rust struct layout or native pointer width. The variable-width text section ends
+at EOF with no padding.
+
+### Header
+
+The 96-byte header has the following fields.
+
+| Offset | Width | Field |
+| ---: | ---: | --- |
+| 0 | 8 | Magic bytes `4b 49 4e 54 0d 0a 1a 0a` |
+| 8 | 2 | Version, currently 1 |
+| 10 | 1 | Encoding marker, currently 1 for little-endian |
+| 11 | 1 | Coordinate width in bytes, currently 8 |
+| 12 | 1 | Index layout, currently 1 for the median tree |
+| 13 | 1 | Flags. Bit 0 marks a source fingerprint. Bits 1–7 are zero. |
+| 14 | 2 | Reserved, zero |
+| 16 | 8 | Contig count |
+| 24 | 8 | Record count |
+| 32 | 8 | Directory offset, currently 96 |
+| 40 | 8 | Record offset, equal to directory offset plus 32 times contig count |
+| 48 | 8 | Text offset, equal to record offset plus 40 times record count |
+| 56 | 8 | Text length in bytes |
+| 64 | 8 | Assembly identity length in bytes |
+| 72 | 8 | Source provenance label length in bytes |
+| 80 | 8 | Source fingerprint length in bytes, if flagged |
+| 88 | 4 | Source fingerprint IEEE CRC-32, if flagged |
+| 92 | 4 | File IEEE CRC-32 |
+
+The file checksum covers bytes 0 through 91 followed by bytes 96 through EOF.
+Both source fingerprint fields are zero when bit 0 is clear.
+
+### Contig directory
+
+Each 32-byte entry consists of four unsigned 64-bit fields.
+
+| Offset within entry | Field |
+| ---: | --- |
+| 0 | Contig name offset, relative to the text section |
+| 8 | Contig name length in bytes |
+| 16 | First record index, zero-based within the record section |
+| 24 | Number of consecutive records |
+
+Names are unique and nonempty. Each directory entry owns a nonempty range of
+records. These ranges form one contiguous partition of the record section in
+directory order. An empty index has zero directory entries and zero records.
+
+### Records
+
+| Offset within entry | Width | Field |
+| ---: | ---: | --- |
+| 0 | 8 | Interval start |
+| 8 | 8 | Interval end |
+| 16 | 8 | Maximum nonempty interval end in the node's subtree |
+| 24 | 8 | Payload offset, relative to the text section |
+| 32 | 4 | Payload length in bytes |
+| 36 | 1 | Strand code, 0 for unknown, 1 for plus, or 2 for minus |
+| 37 | 3 | Reserved, zero |
+
+The start may equal the end. The maximum stored at a leaf containing an empty
+interval is zero. At an internal node, the maximum combines its nonempty end,
+if any, and the maxima of its child ranges. A subtree over record indices
+`[lo, hi)` uses node `lo + (hi - lo) / 2`, a left range up to that node, and
+a right range starting at the next record. Each contig's directory interval is
+the root range for its tree.
+
+### Text
+
+The text section consists of the assembly identity, the source provenance
+label, all contig names in directory order, and all payloads in record order.
+Each field is valid UTF-8 and has an explicit length. Strings have no NUL
+terminators or separators. Payloads may be empty. Zero-length metadata means
+that the writer supplied no label for that field.
+
+## Validation and use
+
+Opening validates lengths and offsets with checked arithmetic before traversing
+the sections. It then verifies the checksum, exact section boundaries, UTF-8,
+coordinate ordering, directory partitioning, encoding markers and every
+subtree maximum. Opening takes linear time in file size and reads the file to
+validate it in either mode.
+
+Buffered opening owns a snapshot. Use `PersistentIndex::open_with_limit` to
+bound the number of retained index bytes. The mapped API borrows directly from a
+file mapping without constructing a heap index. Its caller must ensure that the
+underlying file object cannot be modified or truncated by any writer throughout
+the mapping's lifetime. The kernel's page cache supplies mapped pages on
+demand. File checksum validation can fault in all of those pages during open.
+
+To detect an accidentally stale index, the producer can store a fingerprint of
+the same source byte stream used to make the indexed records. A consumer with
+the original source can call `PersistentIndex::verify_source` to compare the
+byte length and CRC-32. The source label is descriptive and is never opened
+automatically. CRC-32 detects accidental corruption and cannot establish
+cryptographic authenticity.
+
+Queries binary-search the contig directory and traverse the median tree in
+start order. A subtree with maximum end at or below the query start is pruned.
+Nodes starting at or after the query end and their right subtrees are skipped.
+Query cost is logarithmic in the number of contigs plus the number of tree
+nodes examined. Worst-case interval traversal is linear within one contig.
+The stack has a fixed bound derived from the address-space width and query
+results borrow the index's strings.
+
+Construction keeps the input records, a sort order, directory ranges, and
+subtree maxima in memory. The writer streams the serialized index into a
+temporary file in a trusted destination directory, flushes and syncs the file,
+then publishes it by atomic same-directory replacement. The directory itself
+is not synced, so survival of the replacement after abrupt power loss depends
+on the filesystem. Existing buffered snapshots remain valid. Existing file
+mappings remain valid where the platform permits replacement and the original
+file object stays immutable.

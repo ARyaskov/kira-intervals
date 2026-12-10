@@ -1,0 +1,481 @@
+//! Streaming readers for text interval formats.
+
+use crate::{Error, Hardware, Interval, Record, Strand};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader},
+    path::Path,
+    str::FromStr,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Format {
+    Bed,
+    BedGraph,
+    Gff,
+    Gtf,
+    Vcf,
+    Sam,
+}
+
+impl FromStr for Format {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self, Error> {
+        match value {
+            "bed" => Ok(Self::Bed),
+            "bedgraph" => Ok(Self::BedGraph),
+            "gff" | "gff3" => Ok(Self::Gff),
+            "gtf" => Ok(Self::Gtf),
+            "vcf" => Ok(Self::Vcf),
+            "sam" => Ok(Self::Sam),
+            _ => Err(invalid(format!("unsupported interval format {value:?}"))),
+        }
+    }
+}
+
+impl Format {
+    pub fn infer(path: &str) -> Result<Self, Error> {
+        let lower = path.to_ascii_lowercase();
+        let base = [".gz", ".bgz", ".bgzf"]
+            .into_iter()
+            .find_map(|suffix| lower.strip_suffix(suffix))
+            .unwrap_or(&lower);
+        match Path::new(base)
+            .extension()
+            .and_then(|suffix| suffix.to_str())
+        {
+            Some("bam" | "cram" | "bcf" | "bedpe" | "tsv" | "fasta" | "fa") => Err(invalid(
+                format!("unsupported interval input {path:?}; specify --format for text inputs"),
+            )),
+            Some("bedgraph" | "bdg") => Ok(Self::BedGraph),
+            Some("gtf") => Ok(Self::Gtf),
+            Some("gff" | "gff3") => Ok(Self::Gff),
+            Some("vcf") => Ok(Self::Vcf),
+            Some("sam") => Ok(Self::Sam),
+            _ => Ok(Self::Bed),
+        }
+    }
+}
+
+pub fn open_text(path: &str, buffer_size: usize) -> Result<Box<dyn BufRead>, Error> {
+    if buffer_size < 2 {
+        return Err(invalid("input buffer must be at least two bytes"));
+    }
+    let source: Box<dyn io::Read> = if matches!(path, "-" | "stdin") {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(
+            File::open(path)
+                .map_err(|error| io::Error::new(error.kind(), format!("{path}: {error}")))?,
+        )
+    };
+    let mut buffered = BufReader::with_capacity(buffer_size, source);
+    // Read up to two bytes explicitly: a pipe can return a one-byte short read.
+    let mut prefix = Vec::with_capacity(2);
+    io::Read::read_to_end(&mut io::Read::take(&mut buffered, 2), &mut prefix)?;
+    let gzip = prefix == [0x1f, 0x8b];
+    let restored = io::Read::chain(io::Cursor::new(prefix), buffered);
+    if gzip {
+        #[cfg(feature = "compression")]
+        return Ok(Box::new(BufReader::with_capacity(
+            buffer_size,
+            flate2::read::MultiGzDecoder::new(restored),
+        )));
+        #[cfg(not(feature = "compression"))]
+        return Err(invalid("gzip input requires the compression feature"));
+    }
+    Ok(Box::new(BufReader::with_capacity(buffer_size, restored)))
+}
+
+pub const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
+pub const DEFAULT_MAX_LINE: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+pub enum Entry {
+    Header(String),
+    Record(Record),
+}
+
+/// Iterates over validated records and original header lines in source order.
+pub struct IntervalReader<R> {
+    source: R,
+    format: Format,
+    hardware: Hardware,
+    buffer: Vec<u8>,
+    line: u64,
+    max_line: usize,
+    finished: bool,
+}
+
+impl<R: BufRead> IntervalReader<R> {
+    pub fn new(source: R, format: Format) -> Result<Self, Error> {
+        Ok(Self {
+            source,
+            format,
+            hardware: Hardware::detect()?,
+            buffer: Vec::new(),
+            line: 0,
+            max_line: DEFAULT_MAX_LINE,
+            finished: false,
+        })
+    }
+
+    pub fn with_max_line(mut self, max_line: usize) -> Self {
+        self.max_line = max_line;
+        self
+    }
+
+    fn next_entry(&mut self) -> Result<Option<Entry>, Error> {
+        loop {
+            self.buffer.clear();
+            loop {
+                let bytes = self.source.fill_buf()?;
+                if bytes.is_empty() {
+                    break;
+                }
+                let newline = self.hardware.find_byte(bytes, b'\n');
+                let length = newline.map_or(bytes.len(), |i| i + 1);
+                if length > self.max_line.saturating_sub(self.buffer.len()) {
+                    return Err(invalid(format!(
+                        "input line exceeds {} bytes",
+                        self.max_line
+                    )));
+                }
+                self.buffer.extend_from_slice(&bytes[..length]);
+                self.source.consume(length);
+                if newline.is_some() {
+                    break;
+                }
+            }
+            if self.buffer.is_empty() {
+                return Ok(None);
+            }
+            self.line += 1;
+            let line = std::str::from_utf8(&self.buffer)
+                .map_err(|_| invalid("input is not valid UTF-8"))?
+                .trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                continue;
+            }
+            if self.format == Format::Gff && line == "##FASTA" {
+                return Ok(None);
+            }
+            if line.starts_with('#')
+                || (matches!(self.format, Format::Bed | Format::BedGraph)
+                    && (line.starts_with("track ") || line.starts_with("browser ")))
+                || (self.format == Format::Sam
+                    && ["@HD", "@SQ", "@RG", "@PG", "@CO"].iter().any(|tag| {
+                        line.strip_prefix(tag)
+                            .is_some_and(|rest| rest.starts_with('\t'))
+                    }))
+            {
+                return Ok(Some(Entry::Header(line.to_owned())));
+            }
+            if let Some(record) = parse_record(line, self.format)? {
+                return Ok(Some(Entry::Record(record)));
+            }
+        }
+    }
+}
+
+impl<R: BufRead> Iterator for IntervalReader<R> {
+    type Item = Result<Entry, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        match self.next_entry() {
+            Ok(Some(entry)) => Some(Ok(entry)),
+            Ok(None) => {
+                self.finished = true;
+                None
+            }
+            Err(error) => {
+                self.finished = true;
+                let position = if self.buffer.ends_with(b"\n") {
+                    self.line
+                } else {
+                    self.line.max(1)
+                };
+                Some(Err(match error {
+                    Error::Invalid(message) => invalid(format!("near line {position}: {message}")),
+                    other => other,
+                }))
+            }
+        }
+    }
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::Invalid(message.into())
+}
+
+fn number(value: &str) -> Result<u64, Error> {
+    if !value.as_bytes().iter().all(u8::is_ascii_digit) {
+        return Err(invalid(format!("invalid unsigned integer {value:?}")));
+    }
+    value
+        .parse()
+        .map_err(|_| invalid(format!("invalid unsigned integer {value:?}")))
+}
+
+fn strand(value: &str) -> Result<Strand, Error> {
+    match value {
+        "+" => Ok(Strand::Plus),
+        "-" => Ok(Strand::Minus),
+        "." | "?" => Ok(Strand::Unknown),
+        _ => Err(invalid(format!("invalid strand {value:?}"))),
+    }
+}
+
+fn finite_number(value: &str) -> Result<f64, Error> {
+    match value.parse::<f64>() {
+        Ok(parsed) if parsed.is_finite() => Ok(parsed),
+        _ => Err(invalid(format!("invalid finite value {value:?}"))),
+    }
+}
+
+/// Parse one data line. Unmapped SAM records have no genomic interval.
+pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error> {
+    if line.bytes().any(|byte| matches!(byte, 0 | b'\n' | b'\r')) {
+        return Err(invalid("record contains a forbidden control character"));
+    }
+    let mut fields = line.split('\t');
+    let mut columns = [""; 12];
+    let mut count = 0;
+    for field in &mut columns {
+        let Some(value) = fields.next() else { break };
+        *field = value;
+        count += 1;
+    }
+    let required = match format {
+        Format::Bed => 3,
+        Format::BedGraph => 4,
+        Format::Gff | Format::Gtf => 9,
+        Format::Vcf => 8,
+        Format::Sam => 11,
+    };
+    if count < required {
+        return Err(invalid(format!(
+            "expected at least {required} tab-separated fields"
+        )));
+    }
+    let (contig, interval, strand) = match format {
+        Format::Bed | Format::BedGraph => {
+            let span = Interval::new(number(columns[1])?, number(columns[2])?)?;
+            if format == Format::BedGraph {
+                finite_number(columns[3])?;
+            }
+            if format == Format::Bed && count >= 12 {
+                bed_blocks(span, columns[9], columns[10], columns[11])?;
+            }
+            let orientation = if format == Format::Bed && count >= 6 {
+                strand(columns[5])?
+            } else {
+                Strand::Unknown
+            };
+            (columns[0], span, orientation)
+        }
+        Format::Gff | Format::Gtf => (
+            columns[0],
+            Interval::from_inclusive(number(columns[3])?, number(columns[4])?)?,
+            strand(columns[6])?,
+        ),
+        Format::Vcf => {
+            let position = number(columns[1])?;
+            let start = position
+                .checked_sub(1)
+                .ok_or_else(|| invalid("VCF POS must be positive"))?;
+            if columns[3].is_empty() || columns[3] == "." {
+                return Err(invalid("VCF REF must contain at least one base"));
+            }
+            let mut end = start
+                .checked_add(columns[3].len() as u64)
+                .ok_or_else(|| invalid("VCF REF span overflows u64"))?;
+            if !columns[4].contains(['[', ']']) {
+                let mut seen = false;
+                for field in columns[7]
+                    .split(';')
+                    .filter_map(|field| field.strip_prefix("END="))
+                {
+                    if seen {
+                        return Err(invalid("duplicate VCF INFO/END"));
+                    }
+                    seen = true;
+                    end = number(field)?;
+                    if end < position {
+                        return Err(invalid("VCF END is before POS"));
+                    }
+                }
+            }
+            (columns[0], Interval::new(start, end)?, Strand::Unknown)
+        }
+        Format::Sam => {
+            let flags = u16::try_from(number(columns[1])?)
+                .map_err(|_| invalid("SAM FLAG does not fit in u16"))?;
+            if flags & 4 != 0 {
+                return Ok(None);
+            }
+            if columns[2] == "*" {
+                return Err(invalid("mapped SAM record has no reference name"));
+            }
+            let start = number(columns[3])?
+                .checked_sub(1)
+                .ok_or_else(|| invalid("mapped SAM POS must be positive"))?;
+            let (end, _) = cigar(columns[5], start, false)?;
+            let direction = if flags & 16 == 0 {
+                Strand::Plus
+            } else {
+                Strand::Minus
+            };
+            (columns[2], Interval::new(start, end)?, direction)
+        }
+    };
+    if contig.is_empty() || contig.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(invalid(
+            "contig must be nonempty and contain no ASCII whitespace",
+        ));
+    }
+    Ok(Some(Record {
+        contig: contig.to_owned(),
+        interval,
+        strand,
+        payload: line.to_owned(),
+    }))
+}
+
+fn bed_blocks(
+    span: Interval,
+    declared: &str,
+    sizes: &str,
+    starts: &str,
+) -> Result<Vec<Interval>, Error> {
+    let declared = number(declared)?;
+    if declared == 0 {
+        return Err(invalid("BED12 block count must be positive"));
+    }
+    let mut blocks = Vec::new();
+    let mut previous_end = span.start();
+    let mut sizes = sizes.strip_suffix(',').unwrap_or(sizes).split(',');
+    let mut starts = starts.strip_suffix(',').unwrap_or(starts).split(',');
+    loop {
+        match (sizes.next(), starts.next()) {
+            (None, None) => break,
+            (Some(size), Some(relative_start)) => {
+                let start = span
+                    .start()
+                    .checked_add(number(relative_start)?)
+                    .ok_or_else(|| invalid("BED12 block start overflows u64"))?;
+                let length = number(size)?;
+                let end = start
+                    .checked_add(length)
+                    .ok_or_else(|| invalid("BED12 block end overflows u64"))?;
+                if length == 0 || start < previous_end || end > span.end() {
+                    return Err(invalid(
+                        "BED12 blocks must be nonempty, ordered, disjoint, and within the span",
+                    ));
+                }
+                blocks.push(Interval::new(start, end)?);
+                previous_end = end;
+            }
+            _ => return Err(invalid("BED12 lists have different lengths")),
+        }
+    }
+    if blocks.len() as u64 != declared {
+        return Err(invalid("BED12 lists do not match block count"));
+    }
+    Ok(blocks)
+}
+
+fn cigar(text: &str, start: u64, collect: bool) -> Result<(u64, Vec<Interval>), Error> {
+    let mut position = start;
+    let mut block_start = start;
+    let mut length = 0u64;
+    let mut blocks = Vec::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_digit() {
+            length = length
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(u64::from(byte - b'0')))
+                .ok_or_else(|| invalid("CIGAR length overflows u64"))?;
+            continue;
+        }
+        if length == 0
+            || !matches!(
+                byte,
+                b'M' | b'I' | b'D' | b'N' | b'S' | b'H' | b'P' | b'=' | b'X'
+            )
+        {
+            return Err(invalid(format!("invalid CIGAR {text:?}")));
+        }
+        if collect && byte == b'N' && block_start < position {
+            blocks.push(Interval::new(block_start, position)?);
+        }
+        if matches!(byte, b'M' | b'D' | b'N' | b'=' | b'X') {
+            position = position
+                .checked_add(length)
+                .ok_or_else(|| invalid("CIGAR span overflows u64"))?;
+        }
+        if byte == b'N' {
+            block_start = position;
+        }
+        length = 0;
+    }
+    if text.as_bytes().last().is_none_or(u8::is_ascii_digit) || length != 0 {
+        return Err(invalid(format!("invalid CIGAR {text:?}")));
+    }
+    if collect && block_start < position {
+        blocks.push(Interval::new(block_start, position)?);
+    }
+    Ok((position, blocks))
+}
+
+/// Return BED12 blocks or SAM reference blocks separated by CIGAR N operations.
+pub fn split_blocks(record: &Record, format: Format) -> Result<Vec<Interval>, Error> {
+    let mut fields = record.payload.split('\t');
+    if format == Format::Bed
+        && let Some(count) = fields.nth(9)
+        && let (Some(sizes), Some(starts)) = (fields.next(), fields.next())
+    {
+        return bed_blocks(record.interval, count, sizes, starts);
+    }
+    if format == Format::Sam {
+        let text = fields.nth(5).ok_or_else(|| invalid("missing SAM CIGAR"))?;
+        return Ok(cigar(text, record.interval.start(), true)?.1);
+    }
+    Ok(vec![record.interval])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coordinate_conversion_and_block_validation() {
+        let gff = parse_record(
+            "ctg\ts\tgene\t4294967297\t4294967301\t.\t+\t.\tID=g",
+            Format::Gff,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(gff.interval, Interval::new(4294967296, 4294967301).unwrap());
+        let sam = parse_record(
+            "r\t16\tctg\t11\t60\t5M10N3M2D2M\t*\t0\t0\t*\t*",
+            Format::Sam,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sam.interval, Interval::new(10, 32).unwrap());
+        assert_eq!(
+            split_blocks(&sam, Format::Sam).unwrap(),
+            [
+                Interval::new(10, 15).unwrap(),
+                Interval::new(25, 32).unwrap()
+            ]
+        );
+        assert!(parse_record("ctg\t0\t15\tn\t0\t+\t0\t15\t0\t2\t5,10\t0,4", Format::Bed).is_err());
+        assert!(parse_record("ctg\t0\t18446744073709551616", Format::Bed).is_err());
+        assert!(parse_record("ctg\t1\t.\tA\t<DEL>\t.\t.\tEND=0", Format::Vcf).is_err());
+    }
+}
