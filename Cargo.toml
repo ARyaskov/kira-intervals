@@ -33,3 +33,7 @@ debug = "line-tables-only"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+[[bench]]
+name = "queries"
+harness = false

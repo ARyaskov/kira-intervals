@@ -1,0 +1,41 @@
+name: Compatibility
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: '20 3 * * 4'
+permissions:
+  contents: read
+jobs:
+  bedtools:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build BEDTools 2.31.1 from pinned source
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://codeload.github.com/arq5x/bedtools2/tar.gz/refs/tags/v2.31.1 -o bedtools.tar.gz
+          echo '79a1ba318d309f4e74bfa74258b73ef578dccb1045e270998d7fe9da9f43a50e  bedtools.tar.gz' | sha256sum --check
+          mkdir reference
+          tar -xzf bedtools.tar.gz --strip-components=1 -C reference
+          make -C reference -j "$(nproc)"
+      - run: cargo build --release --locked --all-features
+      - run: python3 scripts/compatibility.py target/release/kira-intervals reference/bin/bedtools --alignment --report compatibility.json
+      - name: Measure a matched-output workload
+        env:
+          WORKLOAD: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '100000' || '1000' }}
+        run: |
+          python3 scripts/benchmark/run.py target/release/kira-intervals reference/bin/bedtools \
+            --count "$WORKLOAD" --queries "$WORKLOAD" --out benchmark.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bedtools-compatibility
+          path: |
+            compatibility.json
+            benchmark.json

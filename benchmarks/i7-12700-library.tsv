@@ -1,0 +1,12 @@
+backend	avx2	records	100000	queries	100000
+stage	min_seconds	median_seconds	max_seconds
+memory_build	0.005649	0.006504	0.006650
+endpoint_build	0.004148	0.004219	0.004227
+persistent_build	0.011665	0.013723	0.013974
+persistent_buffered_open	0.002093	0.003186	0.003648
+persistent_mapped_open	0.001704	0.001704	0.001738
+memory_enumeration	0.014970	0.015035	0.015177
+endpoint_count	0.007369	0.007394	0.007405
+persistent_buffered_enumeration	0.023716	0.024020	0.024138
+persistent_mapped_enumeration	0.023915	0.023960	0.024192
+persistent_bytes	5861263
