@@ -1,0 +1,39 @@
+# Hardware and execution
+
+The support baseline is x86-64 with AVX2 and OS support for the required
+register state, or AArch64 with Advanced SIMD. That includes Apple M1.
+The CLI checks availability before executing optimized routines.
+`Hardware::detect` exposes the same check through a typed error. Standard
+Rust architecture detection handles the x86 extended-state check.
+The build keeps target features isolated and does not set a global AVX2
+or x86-64-v3 target. The ARM scanner uses a NEON-targeted function and an
+ordinary tail loop. SIMD endpoint searches and AVX-512 are unimplemented.
+
+Legacy SSE-specific backends, AVX-only dispatch, scalar compatibility
+dispatch, 32-bit x86 and ARMv7 are outside the support matrix. Ordinary
+scalar arithmetic and remainder handling still serve supported processors.
+
+The reference workstation is an Intel Core i7-12700, 20 logical processors,
+approximately 32 GiB installed memory, and SSD storage. The minimum supported
+installation is 4 GiB. Linux uses total and available memory and discoverable
+cgroup v2 ancestor limits to choose an initial managed budget. Starting
+values are roughly 1 GiB, 3 GiB, 7 GiB and half of installed memory at the
+4, 8, 16 and larger GiB tiers. Other platforms currently use a 1 GiB default.
+`--memory-limit` overrides the CLI estimate. It is a managed budget, not an
+RSS guarantee. Reader buffers, allocation capacity, OS page cache and
+dependency allocations also consume memory.
+
+The sort command spills through `--tmp-dir` under pressure. Indexed text
+processing that cannot fit its managed allocation returns an error.
+`--buffer-size` controls initial I/O buffer sizing. Only `--threads 1` is
+accepted. The Linux x86-64 test host exercised AVX2. The minimal configurations
+type-checked for ARM64 macOS and Windows x86-64. They still require native
+execution and full-feature validation in CI.
+
+```sh
+cargo build --release --locked
+RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
+```
+
+Use the first build for redistribution. The second can use extra instructions
+from the local host and must stay on compatible computers.
