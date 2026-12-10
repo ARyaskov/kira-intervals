@@ -1,0 +1,533 @@
+use super::*;
+use kira_intervals::{
+    Strand,
+    algorithms::{EndpointIndex, IntervalIndex, SweepJoin},
+    formats::split_blocks,
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct Filter {
+    same: bool,
+    opposite: bool,
+    min_a: f64,
+    min_b: f64,
+    either: bool,
+    pub(super) split: bool,
+}
+
+impl Filter {
+    pub(super) fn new(args: &Args) -> Result<Self, Error> {
+        args.one_of(&["-s", "-S"])?;
+        args.one_of(&["-r", "-F"])?;
+        if args.has("-e") && args.has("-r") {
+            return Err(invalid("-e and -r cannot be combined"));
+        }
+        let fraction = |key| -> Result<f64, Error> {
+            let value: f64 = args.number(key, 0.0)?;
+            if args.has(key) && !(value > 0.0 && value <= 1.0) {
+                return Err(invalid(format!(
+                    "{key} must be greater than zero and at most one"
+                )));
+            }
+            Ok(value)
+        };
+        let min_a = fraction("-f")?;
+        Ok(Self {
+            same: args.has("-s"),
+            opposite: args.has("-S"),
+            min_a,
+            min_b: if args.has("-r") {
+                min_a
+            } else {
+                fraction("-F")?
+            },
+            either: args.has("-e"),
+            split: args.has("-split"),
+        })
+    }
+
+    pub(super) fn strand_matches(self, a: Strand, b: Strand) -> bool {
+        if !self.same && !self.opposite {
+            return true;
+        }
+        a != Strand::Unknown && b != Strand::Unknown && (a == b) == self.same
+    }
+
+    pub(super) fn matches(
+        self,
+        a: (&Record, &[Interval]),
+        b: &Record,
+        b_format: Format,
+    ) -> Result<Option<u64>, Error> {
+        if !self.strand_matches(a.0.strand, b.strand) {
+            return Ok(None);
+        }
+        if !self.split {
+            return Ok(a.0.interval.intersection(b.interval).and_then(|span| {
+                self.fractions(span.len(), a.0.interval.len(), b.interval.len())
+                    .then_some(span.len())
+            }));
+        }
+        let right = split_blocks(b, b_format)?;
+        Ok(self.matches_blocks(a.1, &right))
+    }
+
+    pub(super) fn matches_blocks(self, a: &[Interval], b: &[Interval]) -> Option<u64> {
+        let length = block_intersections(a, b).map(Interval::len).sum();
+        let left_len = a.iter().map(|part| part.len()).sum();
+        let right_len = b.iter().map(|part| part.len()).sum();
+        (length > 0 && self.fractions(length, left_len, right_len)).then_some(length)
+    }
+
+    fn fractions(self, overlap: u64, a: u64, b: u64) -> bool {
+        let passes_a = overlap as f64 / a as f64 >= self.min_a;
+        let passes_b = overlap as f64 / b as f64 >= self.min_b;
+        if self.either {
+            passes_a || passes_b
+        } else {
+            passes_a && passes_b
+        }
+    }
+}
+
+pub(super) fn block_intersections<'a>(
+    left: &'a [Interval],
+    right: &'a [Interval],
+) -> impl Iterator<Item = Interval> + 'a {
+    let mut left = left.iter().peekable();
+    let mut right = right.iter().peekable();
+    std::iter::from_fn(move || {
+        while let (Some(&a), Some(&b)) = (left.peek().copied(), right.peek().copied()) {
+            if a.end() <= b.end() {
+                left.next();
+            } else {
+                right.next();
+            }
+            if let Some(span) = a.intersection(b) {
+                return Some(span);
+            }
+        }
+        None
+    })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Plan {
+    Indexed,
+    Endpoint,
+    Sweep,
+    Persistent,
+}
+
+fn plan(args: &Args) -> Result<Plan, Error> {
+    let count = args.has("-c") || args.has("-C");
+    let eligible = count
+        && !["-s", "-S", "-split", "-f", "-F", "-r", "-e"]
+            .iter()
+            .any(|name| args.has(name));
+    let persistent = args.has("--index");
+    let sorted = args.has("-sorted");
+    if args.has("-g") && !sorted {
+        return Err(invalid("intersect -g requires -sorted"));
+    }
+    match args.get("--algorithm").unwrap_or("auto") {
+        "auto" if persistent => Ok(Plan::Persistent),
+        "auto" if sorted => Ok(Plan::Sweep),
+        "auto" if eligible => Ok(Plan::Endpoint),
+        "auto" | "indexed" if !sorted && !persistent => Ok(Plan::Indexed),
+        "indexed" if persistent && !sorted => Ok(Plan::Persistent),
+        "endpoint" if eligible && !persistent && !sorted => Ok(Plan::Endpoint),
+        "sweep" if sorted && !persistent => Ok(Plan::Sweep),
+        algorithm => Err(invalid(format!(
+            "algorithm {algorithm:?} is incompatible with these options"
+        ))),
+    }
+}
+
+type Sweep = SweepJoin<Box<dyn Iterator<Item = Result<Record, Error>>>>;
+
+struct DatabaseMeta {
+    label: String,
+    format: Format,
+    width: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Mode {
+    wa: bool,
+    wb: bool,
+    overlap: bool,
+    misses: bool,
+    presence: bool,
+    absence: bool,
+    total: bool,
+    per_file: bool,
+}
+
+impl Mode {
+    fn new(args: &Args) -> Result<Self, Error> {
+        args.one_of(&["-wo", "-wao", "-loj", "-u", "-v", "-c", "-C"])?;
+        if ["-wo", "-wao", "-loj", "-u", "-v", "-c", "-C"]
+            .iter()
+            .any(|flag| args.has(flag))
+            && (args.has("-wa") || args.has("-wb"))
+        {
+            return Err(invalid("-wa and -wb apply only to ordinary overlap output"));
+        }
+        Ok(Self {
+            wa: args.has("-wa"),
+            wb: args.has("-wb") || args.has("-wo") || args.has("-wao") || args.has("-loj"),
+            overlap: args.has("-wo") || args.has("-wao"),
+            misses: args.has("-wao") || args.has("-loj"),
+            presence: args.has("-u"),
+            absence: args.has("-v"),
+            total: args.has("-c"),
+            per_file: args.has("-C"),
+        })
+    }
+
+    fn hit(
+        self,
+        out: Output<'_>,
+        a: &Record,
+        a_format: Format,
+        b: &Record,
+        length: u64,
+        database: Option<&DatabaseMeta>,
+    ) -> Result<(), Error> {
+        if self.presence || self.absence || self.total || self.per_file {
+            return Ok(());
+        }
+        if self.wa || self.overlap || self.misses {
+            write!(out, "{}", a.payload)?;
+        } else {
+            let overlap = a
+                .interval
+                .intersection(b.interval)
+                .ok_or_else(|| invalid("inconsistent overlap"))?;
+            write_clipped(out, a, a_format, overlap)?;
+        }
+        if self.wb {
+            if let Some(database) = database {
+                write!(out, "\t{}", database.label)?;
+            }
+            write!(out, "\t{}", b.payload)?;
+        }
+        if self.overlap {
+            write!(out, "\t{length}")?;
+        }
+        writeln!(out)?;
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        out: Output<'_>,
+        a: &Record,
+        counts: &[usize],
+        metadata: &[DatabaseMeta],
+    ) -> Result<(), Error> {
+        let total: usize = counts.iter().sum();
+        if self.total || (self.per_file && counts.len() == 1) {
+            writeln!(out, "{}\t{total}", a.payload)?;
+        } else if self.per_file {
+            for (count, database) in counts.iter().zip(metadata) {
+                writeln!(out, "{}\t{}\t{count}", a.payload, database.label)?;
+            }
+        } else if (self.presence && total != 0) || (self.absence && total == 0) {
+            writeln!(out, "{}", a.payload)?;
+        } else if self.misses && total == 0 {
+            write!(out, "{}", a.payload)?;
+            if metadata.len() > 1 {
+                write!(out, "\t.")?;
+            }
+            let (format, width) = metadata
+                .iter()
+                .max_by_key(|entry| entry.width)
+                .map_or((Format::Bed, 3), |entry| (entry.format, entry.width));
+            write_null(out, format, width)?;
+            if self.overlap {
+                write!(out, "\t0")?;
+            }
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn write_null(out: Output<'_>, format: Format, width: usize) -> Result<(), Error> {
+    let (negative, minimum): (&[usize], usize) = match format {
+        Format::Bed if width >= 5 => (&[1, 2, 4], 3),
+        Format::Bed | Format::BedGraph | Format::Sam => (&[1, 2], 3),
+        Format::Gff | Format::Gtf => (&[3, 4], 9),
+        Format::Vcf => (&[1], 8),
+    };
+    for column in 0..width.max(minimum) {
+        let value = if negative.contains(&column) {
+            "-1"
+        } else {
+            "."
+        };
+        write!(out, "\t{value}")?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_clipped(
+    out: Output<'_>,
+    record: &Record,
+    format: Format,
+    span: Interval,
+) -> Result<(), Error> {
+    write!(out, "{}\t{}\t{}", record.contig, span.start(), span.end())?;
+    if matches!(format, Format::Bed | Format::BedGraph) {
+        // BED7+ fields describe the unmodified feature geometry. Keep the
+        // independent name, score, and strand, whose meanings survive clipping.
+        let tail = record.payload.split('\t').skip(3);
+        let limit = if span == record.interval {
+            usize::MAX
+        } else {
+            3
+        };
+        for field in tail.take(limit) {
+            write!(out, "\t{field}")?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run(
+    args: &Args,
+    backend: Backend,
+    explain: bool,
+    out: Output<'_>,
+) -> Result<(), Error> {
+    args.one_of(&["-b", "--index"])?;
+    args.one_of(&["-names", "-filenames"])?;
+    let a_path = args.require("-a")?;
+    let paths = args.list("-b");
+    if paths.is_empty() && !args.has("--index") {
+        return Err(invalid("intersect requires -b or --index"));
+    }
+    if args.has("-names") && args.list("-names").len() != paths.len() {
+        return Err(invalid("-names must contain one label for each B input"));
+    }
+    if args.has("--index")
+        && ["-sorted", "-split", "-filenames", "-names", "-sortout"]
+            .iter()
+            .any(|flag| args.has(flag))
+    {
+        return Err(invalid("this option is unsupported with --index"));
+    }
+    check_stdin(
+        std::iter::once(a_path)
+            .chain(paths.iter().map(String::as_str))
+            .chain(args.get("-g")),
+    )?;
+    let filter = Filter::new(args)?;
+    let mode = Mode::new(args)?;
+    let plan = plan(args)?;
+    if args.has("-sortout") && plan == Plan::Sweep {
+        return Err(invalid("-sortout with -sorted is unsupported"));
+    }
+    if explain {
+        let selected = match plan {
+            Plan::Indexed => "indexed",
+            Plan::Endpoint => "endpoint",
+            Plan::Sweep => "sweep",
+            Plan::Persistent => "persistent",
+        };
+        let bytes = |path: &str| {
+            std::fs::metadata(path)
+                .ok()
+                .map_or("unknown".to_owned(), |file| file.len().to_string())
+        };
+        writeln!(
+            out,
+            "algorithm\t{selected}\nsimd\t{backend}\nthreads\t1\nmemory_budget_bytes\t{}\na_file_bytes\t{}\nb_databases\t{}\npersistent_index\t{}\nsorted_input_required\t{}",
+            args.memory()?,
+            bytes(a_path),
+            paths.len(),
+            args.get("--index").unwrap_or("none"),
+            plan == Plan::Sweep
+        )?;
+        for path in paths {
+            writeln!(out, "b_file_bytes\t{}\t{path}", bytes(path))?;
+        }
+        return Ok(());
+    }
+
+    let contig_order = if args.has("-g") {
+        Some(std::sync::Arc::new(
+            super::operations::genome(args)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, _))| (name, index))
+                .collect(),
+        ))
+    } else {
+        None
+    };
+    let (a_reader, a_format) = args.reader(a_path, "--a-format")?;
+    let mut memory = args.memory()?;
+    let mut metadata = Vec::new();
+    let mut stored = Vec::new();
+    let mut endpoint = Vec::new();
+    let mut sweeps: Vec<Sweep> = Vec::new();
+    for (id, path) in paths.iter().enumerate() {
+        let (reader, format) = args.reader(path, "--b-format")?;
+        let mut rows = records(reader).peekable();
+        let width = rows
+            .peek()
+            .and_then(|result| result.as_ref().ok())
+            .map_or(3, |record| record.payload.split('\t').count());
+        let label = args.list("-names").get(id).cloned().unwrap_or_else(|| {
+            if args.has("-filenames") {
+                path.to_owned()
+            } else {
+                (id + 1).to_string()
+            }
+        });
+        metadata.push(DatabaseMeta {
+            label,
+            format,
+            width,
+        });
+        match plan {
+            Plan::Endpoint => {
+                endpoint.push(EndpointIndex::from_records(rows.map(|result| {
+                    let record = result?;
+                    if !record.interval.is_empty() {
+                        let estimate = 40usize
+                            .checked_add(record.contig.len())
+                            .ok_or_else(|| invalid("endpoint memory estimate overflow"))?;
+                        memory = memory
+                            .checked_sub(estimate)
+                            .ok_or_else(|| invalid("endpoint arrays exceed --memory-limit"))?;
+                    }
+                    Ok(record)
+                }))?);
+            }
+            Plan::Indexed => {
+                let mut data = Vec::new();
+                for record in rows {
+                    let record = record?;
+                    charge(&mut memory, &record)?;
+                    data.push(record);
+                }
+                stored.push(data);
+            }
+            Plan::Sweep => {
+                let stream: Box<dyn Iterator<Item = Result<Record, Error>>> = Box::new(rows);
+                let mut sweep = SweepJoin::new(stream).with_active_limit(memory / paths.len());
+                if let Some(order) = &contig_order {
+                    sweep = sweep.with_contig_order(std::sync::Arc::clone(order));
+                }
+                sweeps.push(sweep);
+            }
+            Plan::Persistent => unreachable!(),
+        }
+    }
+    let persistent = args
+        .get("--index")
+        .map(|path| PersistentIndex::open_with_limit(path, memory))
+        .transpose()?;
+    if persistent.is_some() {
+        metadata.push(DatabaseMeta {
+            label: "1".into(),
+            format: Format::Bed,
+            width: 3,
+        });
+    }
+    let indices: Vec<_> = stored.iter().map(|rows| IntervalIndex::new(rows)).collect();
+    let mut counts = vec![0; metadata.len()];
+    for entry in a_reader {
+        let a = match entry? {
+            Entry::Record(record) => record,
+            Entry::Header(header) => {
+                if args.has("-header") {
+                    writeln!(out, "{header}")?;
+                }
+                continue;
+            }
+        };
+        counts.fill(0);
+        let a_blocks = if filter.split {
+            split_blocks(&a, a_format)?
+        } else {
+            Vec::new()
+        };
+        if args.has("-sortout") && plan == Plan::Indexed && mode.wb {
+            let mut ordered = Vec::new();
+            for (database_id, index) in indices.iter().enumerate() {
+                index.visit(&a.contig, a.interval, |record_id, row| {
+                    ordered.push((row.interval, database_id, record_id, row));
+                });
+            }
+            ordered.sort_unstable_by_key(|&(interval, database_id, record_id, _)| {
+                (interval, database_id, record_id)
+            });
+            for (_, id, _, row) in ordered {
+                let database = &metadata[id];
+                if let Some(length) = filter.matches((&a, &a_blocks), row, database.format)? {
+                    counts[id] += 1;
+                    mode.hit(
+                        out,
+                        &a,
+                        a_format,
+                        row,
+                        length,
+                        (metadata.len() > 1).then_some(database),
+                    )?;
+                }
+            }
+            mode.finish(out, &a, &counts, &metadata)?;
+            continue;
+        }
+        for (id, database) in metadata.iter().enumerate() {
+            let mut visit = |b: &Record| -> Result<(), Error> {
+                if let Some(length) = filter.matches((&a, &a_blocks), b, database.format)? {
+                    counts[id] += 1;
+                    mode.hit(
+                        out,
+                        &a,
+                        a_format,
+                        b,
+                        length,
+                        (metadata.len() > 1).then_some(database),
+                    )?;
+                }
+                Ok(())
+            };
+            match plan {
+                Plan::Endpoint => counts[id] = endpoint[id].count(&a.contig, a.interval),
+                Plan::Sweep => sweeps[id].visit(&a, &mut visit)?,
+                Plan::Indexed => {
+                    let mut result = Ok(());
+                    indices[id].visit(&a.contig, a.interval, |_, b| {
+                        if result.is_ok() {
+                            result = visit(b);
+                        }
+                    });
+                    result?;
+                }
+                Plan::Persistent => {
+                    for hit in persistent.as_ref().unwrap().query(&a.contig, a.interval) {
+                        let b = Record {
+                            contig: hit.contig.to_owned(),
+                            interval: hit.interval,
+                            strand: hit.strand,
+                            payload: hit.payload.to_owned(),
+                        };
+                        visit(&b)?;
+                    }
+                }
+            }
+        }
+        mode.finish(out, &a, &counts, &metadata)?;
+    }
+    for sweep in sweeps {
+        sweep.finish()?;
+    }
+    Ok(())
+}

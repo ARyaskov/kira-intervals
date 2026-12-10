@@ -1,0 +1,1135 @@
+use super::{
+    intersect::{Filter, block_intersections, write_clipped, write_null},
+    *,
+};
+use kira_intervals::{
+    Strand,
+    algorithms::{IntervalIndex, coverage, merge, subtract},
+    formats::split_blocks,
+};
+use std::collections::BTreeMap;
+
+pub(super) fn genome(args: &Args) -> Result<Vec<(String, u64)>, Error> {
+    super::transforms::genome(args, args.require("-g")?)
+}
+
+fn load_pair(args: &Args) -> Result<(Reader, Format, Vec<Record>, Format), Error> {
+    let a = args.require("-a")?;
+    let b = args.require("-b")?;
+    check_stdin([a, b])?;
+    let mut memory = args.memory()?;
+    let (b, b_format) = args.load(b, "--b-format", &mut memory)?;
+    let (a, a_format) = args.reader(a, "--a-format")?;
+    Ok((a, a_format, b, b_format))
+}
+
+fn checked_start(record: &Record, previous: &Option<(String, u64)>) -> Result<(), Error> {
+    if previous.as_ref().is_some_and(|(contig, start)| {
+        (contig.as_str(), *start) > (&record.contig, record.interval.start())
+    }) {
+        return Err(invalid(format!(
+            "input is out of order at {}:{}",
+            record.contig,
+            record.interval.start()
+        )));
+    }
+    Ok(())
+}
+
+fn merge_cluster(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let (reader, _) = args.reader(args.input()?, "--format")?;
+    let distance = args.number("-d", 0u64)?;
+    let stranded = args.has("-s");
+    let mut previous = None;
+    let mut contig = String::new();
+    let mut active: [Option<(Interval, u64)>; 3] = [None; 3];
+    let mut cluster = 0u64;
+    let mut remaining = args.memory()?;
+    let mut pending = Vec::new();
+    for row in records(reader) {
+        let record = row?;
+        checked_start(&record, &previous)?;
+        previous = Some((record.contig.clone(), record.interval.start()));
+        if record.contig != contig {
+            if command == "merge" {
+                for (span, _) in active.into_iter().flatten() {
+                    pending.push(span);
+                }
+                pending.sort_unstable();
+                for span in pending.drain(..) {
+                    bed(out, &contig, span)?;
+                }
+                remaining = args.memory()?;
+            }
+            active = [None; 3];
+            contig.clone_from(&record.contig);
+        }
+        let bucket = if stranded {
+            match record.strand {
+                Strand::Plus => 0,
+                Strand::Minus => 1,
+                Strand::Unknown if command == "merge" => continue,
+                Strand::Unknown => 2,
+            }
+        } else {
+            0
+        };
+        let span = record.interval;
+        let id;
+        match active[bucket] {
+            Some((prior, cluster_id)) if span.start() <= prior.end().saturating_add(distance) => {
+                active[bucket] = Some((
+                    Interval::new(prior.start(), prior.end().max(span.end()))?,
+                    cluster_id,
+                ));
+                id = cluster_id;
+            }
+            prior => {
+                if command == "merge"
+                    && let Some((prior, _)) = prior
+                {
+                    if stranded {
+                        remaining = remaining
+                            .checked_sub(2 * std::mem::size_of::<Interval>())
+                            .ok_or_else(|| invalid("stranded merge exceeds --memory-limit"))?;
+                        pending.push(prior);
+                    } else {
+                        bed(out, &contig, prior)?;
+                    }
+                }
+                cluster += 1;
+                id = cluster;
+                active[bucket] = Some((span, id));
+            }
+        }
+        if command == "cluster" {
+            writeln!(out, "{}\t{id}", record.payload)?;
+        }
+    }
+    if command == "merge" {
+        pending.extend(active.into_iter().flatten().map(|(span, _)| span));
+        pending.sort_unstable();
+        for span in pending {
+            bed(out, &contig, span)?;
+        }
+    }
+    Ok(())
+}
+
+fn complement(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    check_stdin([args.input()?, args.require("-g")?])?;
+    let genome = genome(args)?;
+    let bounds: BTreeMap<_, _> = genome
+        .iter()
+        .map(|(name, len)| (name.as_str(), *len))
+        .collect();
+    let mut memory = args.memory()?;
+    let (rows, _) = args.load(args.input()?, "--format", &mut memory)?;
+    let mut by_contig: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
+    for record in rows {
+        validate_bounds(&bounds, &record)?;
+        by_contig
+            .entry(record.contig)
+            .or_default()
+            .push(record.interval);
+    }
+    for (name, len) in genome {
+        if args.has("-L") && !by_contig.contains_key(&name) {
+            continue;
+        }
+        for part in subtract(
+            Interval::new(0, len)?,
+            by_contig.remove(&name).unwrap_or_default(),
+        ) {
+            bed(out, &name, part)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_bounds(bounds: &BTreeMap<&str, u64>, record: &Record) -> Result<(), Error> {
+    let len = bounds
+        .get(record.contig.as_str())
+        .ok_or_else(|| invalid(format!("contig {:?} missing from genome", record.contig)))?;
+    if record.interval.end() > *len {
+        return Err(invalid(format!(
+            "interval exceeds genome length for {:?}",
+            record.contig
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "alignment")]
+fn load_alignment_spans(
+    args: &Args,
+    path: &str,
+) -> Result<(Vec<Record>, Vec<Vec<Interval>>), Error> {
+    let mut input = super::alignment::alignment_input(path, args.get("--reference"))?;
+    let mut memory = args.memory()?;
+    let mut rows = Vec::new();
+    let mut blocks = Vec::new();
+    while let Some(read) = input.next_mapped()? {
+        let row = Record {
+            contig: read.contig.to_owned(),
+            interval: read.interval(),
+            strand: read.strand,
+            payload: String::new(),
+        };
+        charge(&mut memory, &row)?;
+        if args.has("-split") {
+            let parts: Vec<_> = read.blocks(false).collect();
+            memory = memory
+                .checked_sub(parts.capacity().saturating_mul(16).saturating_add(32))
+                .ok_or_else(|| invalid("alignment blocks exceed --memory-limit"))?;
+            blocks.push(parts);
+        }
+        rows.push(row);
+    }
+    Ok((rows, blocks))
+}
+
+fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let a_path = args.require("-a")?;
+    let b_path = args.require("-b")?;
+    check_stdin([a_path, b_path])?;
+    let binary_alignment = command == "coverage"
+        && args
+            .get("--b-format")
+            .or_else(|| args.get("--format"))
+            .map_or_else(
+                || {
+                    Path::new(b_path)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| {
+                            ext.eq_ignore_ascii_case("bam") || ext.eq_ignore_ascii_case("cram")
+                        })
+                },
+                |format| matches!(format, "bam" | "cram"),
+            );
+    let (a, a_format, b, b_format, alignment_blocks) = if binary_alignment {
+        #[cfg(feature = "alignment")]
+        {
+            let (b, blocks) = load_alignment_spans(args, b_path)?;
+            let (a, a_format) = args.reader(a_path, "--a-format")?;
+            (a, a_format, b, Format::Bed, blocks)
+        }
+        #[cfg(not(feature = "alignment"))]
+        return Err(invalid(
+            "coverage from BAM/CRAM requires the alignment feature",
+        ));
+    } else {
+        if args.has("--reference") {
+            return Err(invalid("--reference requires BAM/CRAM B input"));
+        }
+        let (a, a_format, b, b_format) = load_pair(args)?;
+        (a, a_format, b, b_format, Vec::<Vec<Interval>>::new())
+    };
+    let index = IntervalIndex::new(&b);
+    let filter = Filter::new(args)?;
+    let hist = args.has("-hist");
+    let mut totals: BTreeMap<usize, u128> = BTreeMap::new();
+    let mut grand_length = 0u128;
+    for row in records(a) {
+        let row = row?;
+        let query_blocks = if filter.split {
+            std::borrow::Cow::Owned(split_blocks(&row, a_format)?)
+        } else {
+            std::borrow::Cow::Borrowed(std::slice::from_ref(&row.interval))
+        };
+        let mut hits = Vec::new();
+        index.visit(&row.contig, row.interval, |id, b| hits.push((id, b)));
+        let mut count = 0usize;
+        let mut spans = Vec::new();
+        for (id, other) in hits {
+            if !filter.strand_matches(row.strand, other.strand) {
+                continue;
+            }
+            let other_blocks = if filter.split {
+                if binary_alignment {
+                    std::borrow::Cow::Borrowed(alignment_blocks[id].as_slice())
+                } else {
+                    std::borrow::Cow::Owned(split_blocks(other, b_format)?)
+                }
+            } else {
+                std::borrow::Cow::Borrowed(std::slice::from_ref(&other.interval))
+            };
+            let matches = if filter.split {
+                filter.matches_blocks(&query_blocks, &other_blocks)
+            } else {
+                filter.matches((&row, &[]), other, b_format)?
+            };
+            if matches.is_none() {
+                continue;
+            }
+            count += 1;
+            if command != "coverage" || !args.has("-counts") {
+                spans.extend(block_intersections(&query_blocks, &other_blocks));
+            }
+        }
+        if command == "subtract" {
+            if args.has("-A") {
+                if count == 0 {
+                    writeln!(out, "{}", row.payload)?;
+                }
+            } else {
+                let domains = if filter.split {
+                    query_blocks.as_ref()
+                } else {
+                    std::slice::from_ref(&row.interval)
+                };
+                for &domain in domains {
+                    for part in subtract(domain, spans.iter().copied()) {
+                        write_clipped(out, &row, a_format, part)?;
+                        writeln!(out)?;
+                    }
+                }
+                if row.interval.is_empty() {
+                    writeln!(out, "{}", row.payload)?;
+                }
+            }
+            continue;
+        }
+        if args.has("-counts") {
+            writeln!(out, "{}\t{count}", row.payload)?;
+            continue;
+        }
+        let segments = coverage(spans);
+        let span_length = row.interval.len();
+        let breadth: u64 = segments.iter().map(|segment| segment.interval.len()).sum();
+        let area: u128 = segments
+            .iter()
+            .map(|segment| u128::from(segment.interval.len()) * segment.depth as u128)
+            .sum();
+        if hist || args.has("-d") {
+            let mut per_feature = BTreeMap::new();
+            for (part, depth) in with_zeros(row.interval, &segments)? {
+                if hist {
+                    *per_feature.entry(depth).or_insert(0u128) += u128::from(part.len());
+                } else {
+                    for position in part.start()..part.end() {
+                        writeln!(
+                            out,
+                            "{}\t{}\t{depth}",
+                            row.payload,
+                            position - row.interval.start() + 1
+                        )?;
+                    }
+                }
+            }
+            if hist {
+                grand_length += u128::from(span_length);
+                for (depth, bases) in per_feature {
+                    *totals.entry(depth).or_default() += bases;
+                    writeln!(
+                        out,
+                        "{}\t{depth}\t{bases}\t{span_length}\t{:.7}",
+                        row.payload,
+                        ratio(bases, u128::from(span_length))
+                    )?;
+                }
+            }
+        } else if args.has("-mean") {
+            writeln!(
+                out,
+                "{}\t{:.7}",
+                row.payload,
+                ratio(area, u128::from(span_length))
+            )?;
+        } else {
+            writeln!(
+                out,
+                "{}\t{count}\t{breadth}\t{span_length}\t{:.7}",
+                row.payload,
+                ratio(u128::from(breadth), u128::from(span_length))
+            )?;
+        }
+    }
+    if hist {
+        for (depth, bases) in totals {
+            writeln!(
+                out,
+                "all\t{depth}\t{bases}\t{grand_length}\t{:.7}",
+                ratio(bases, grand_length)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn ratio(numerator: u128, denominator: u128) -> f32 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f32 / denominator as f32
+    }
+}
+
+// The reference uses C++ defaultfloat with six significant digits here.
+fn report_ratio(numerator: u128, denominator: u128) -> String {
+    let value = ratio(numerator, denominator);
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let scientific = format!("{value:.5e}");
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("scientific format contains an exponent");
+    let exponent: i32 = exponent.parse().expect("scientific exponent is an integer");
+    if (-4..6).contains(&exponent) {
+        let precision = (5 - exponent) as usize;
+        format!("{value:.precision$}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    } else {
+        format!(
+            "{}e{exponent:+03}",
+            mantissa.trim_end_matches('0').trim_end_matches('.')
+        )
+    }
+}
+
+fn with_zeros(
+    domain: Interval,
+    segments: &[kira_intervals::algorithms::CoverageSegment],
+) -> Result<Vec<(Interval, usize)>, Error> {
+    let mut output = Vec::new();
+    let mut cursor = domain.start();
+    for segment in segments {
+        if cursor < segment.interval.start() {
+            output.push((Interval::new(cursor, segment.interval.start())?, 0));
+        }
+        output.push((segment.interval, segment.depth));
+        cursor = segment.interval.end();
+    }
+    if cursor < domain.end() {
+        output.push((Interval::new(cursor, domain.end())?, 0));
+    }
+    Ok(output)
+}
+
+type GenomeCoverageInput = (Vec<(String, u64)>, BTreeMap<String, Vec<Interval>>);
+
+fn add_coverage(
+    contigs: &mut BTreeMap<String, Vec<Interval>>,
+    remaining: &mut usize,
+    contig: &str,
+    intervals: impl IntoIterator<Item = Interval>,
+) -> Result<(), Error> {
+    if !contigs.contains_key(contig) {
+        *remaining = remaining
+            .checked_sub(128 + contig.len())
+            .ok_or_else(|| invalid("coverage contigs exceed --memory-limit"))?;
+        contigs.insert(contig.to_owned(), Vec::new());
+    }
+    let spans = contigs
+        .get_mut(contig)
+        .expect("coverage contig was inserted");
+    for span in intervals {
+        *remaining = remaining
+            .checked_sub(128)
+            .ok_or_else(|| invalid("coverage events exceed --memory-limit"))?;
+        spans.push(span);
+    }
+    Ok(())
+}
+
+fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
+    let mut remaining = args.memory()?;
+    let mut contigs = BTreeMap::new();
+    if let Some(path) = args.get("-ibam") {
+        args.one_of(&["-i", "-ibam"])?;
+        if args.has("-g") || args.has("--format") {
+            return Err(invalid(
+                "-ibam obtains format and reference dictionary from the alignment",
+            ));
+        }
+        #[cfg(feature = "alignment")]
+        {
+            let mut input = super::alignment::alignment_input(path, args.get("--reference"))?;
+            let genome = input
+                .header()
+                .reference_sequences()
+                .iter()
+                .map(|(name, reference)| {
+                    let name = std::str::from_utf8(name.as_ref())
+                        .map_err(|_| invalid("invalid UTF-8 reference name"))?;
+                    Ok((name.to_owned(), reference.length().get() as u64))
+                })
+                .collect::<Result<_, Error>>()?;
+            while let Some(read) = input.next_mapped()? {
+                if args.has("-split") {
+                    add_coverage(&mut contigs, &mut remaining, read.contig, read.blocks(true))?;
+                } else {
+                    add_coverage(&mut contigs, &mut remaining, read.contig, [read.interval()])?;
+                }
+            }
+            return Ok((genome, contigs));
+        }
+        #[cfg(not(feature = "alignment"))]
+        {
+            let _ = path;
+            return Err(invalid("genomecov -ibam requires the alignment feature"));
+        }
+    }
+    if args.has("--reference") {
+        return Err(invalid("--reference requires -ibam"));
+    }
+    check_stdin([args.input()?, args.require("-g")?])?;
+    let genome = genome(args)?;
+    let bounds: BTreeMap<_, _> = genome
+        .iter()
+        .map(|(name, len)| (name.as_str(), *len))
+        .collect();
+    let (reader, format) = args.reader(args.input()?, "--format")?;
+    for row in records(reader) {
+        let row = row?;
+        validate_bounds(&bounds, &row)?;
+        if args.has("-split") {
+            add_coverage(
+                &mut contigs,
+                &mut remaining,
+                &row.contig,
+                split_blocks(&row, format)?,
+            )?;
+        } else {
+            add_coverage(&mut contigs, &mut remaining, &row.contig, [row.interval])?;
+        }
+    }
+    Ok((genome, contigs))
+}
+
+fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    args.one_of(&["-bg", "-bga", "-d", "-dz"])?;
+    let (genome, mut contigs) = genomecov_input(args)?;
+    let mut total_counts = BTreeMap::new();
+    let mut grand_total = 0u128;
+    for (contig, len) in genome {
+        let spans = coverage(contigs.remove(&contig).unwrap_or_default());
+        let mut counts = BTreeMap::new();
+        for (span, depth) in with_zeros(Interval::new(0, len)?, &spans)? {
+            if args.has("-bg") || args.has("-bga") {
+                if depth != 0 || args.has("-bga") {
+                    writeln!(out, "{contig}\t{}\t{}\t{depth}", span.start(), span.end())?;
+                }
+            } else if args.has("-d") || args.has("-dz") {
+                if depth != 0 || args.has("-d") {
+                    for position in span.start()..span.end() {
+                        writeln!(
+                            out,
+                            "{contig}\t{}\t{depth}",
+                            position + u64::from(args.has("-d"))
+                        )?;
+                    }
+                }
+            } else {
+                *counts.entry(depth).or_insert(0u128) += u128::from(span.len());
+            }
+        }
+        grand_total += u128::from(len);
+        for (depth, count) in counts {
+            *total_counts.entry(depth).or_insert(0u128) += count;
+            writeln!(
+                out,
+                "{contig}\t{depth}\t{count}\t{len}\t{}",
+                report_ratio(count, u128::from(len))
+            )?;
+        }
+    }
+    for (depth, count) in total_counts {
+        writeln!(
+            out,
+            "genome\t{depth}\t{count}\t{grand_total}\t{}",
+            report_ratio(count, grand_total)
+        )?;
+    }
+    Ok(())
+}
+
+fn window(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    args.one_of(&["-c", "-u", "-v"])?;
+    if args.has("-w") && (args.has("-l") || args.has("-r")) {
+        return Err(invalid("-w cannot be used with -l or -r"));
+    }
+    args.one_of(&["-sm", "-Sm"])?;
+    let width = args.number("-w", 1000u64)?;
+    let left = args.number("-l", width)?;
+    let right = args.number("-r", width)?;
+    let (reader, _, b, _) = load_pair(args)?;
+    let index = IntervalIndex::new(&b);
+    for row in records(reader) {
+        let row = row?;
+        let (left, right) = if args.has("-sw") && row.strand == Strand::Minus {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        let span = Interval::new(
+            row.interval.start().saturating_sub(left),
+            row.interval.end().saturating_add(right),
+        )?;
+        let mut count = 0;
+        let mut result = Ok(());
+        index.visit(&row.contig, span, |_, other| {
+            let known = row.strand != Strand::Unknown && other.strand != Strand::Unknown;
+            if (args.has("-sm") && (!known || row.strand != other.strand))
+                || (args.has("-Sm") && (!known || row.strand == other.strand))
+            {
+                return;
+            }
+            count += 1;
+            if result.is_ok() && !args.has("-c") && !args.has("-u") && !args.has("-v") {
+                result = writeln!(out, "{}\t{}", row.payload, other.payload);
+            }
+        });
+        result?;
+        if args.has("-c") {
+            writeln!(out, "{}\t{count}", row.payload)?;
+        }
+        if (args.has("-u") && count != 0) || (args.has("-v") && count == 0) {
+            writeln!(out, "{}", row.payload)?;
+        }
+    }
+    Ok(())
+}
+
+struct Nearest<'a> {
+    row: &'a Record,
+    database: usize,
+    ordinal: usize,
+    distance: i128,
+    priority: u8,
+}
+
+impl Nearest<'_> {
+    fn rank(&self) -> (u8, u128) {
+        (self.priority, self.distance.unsigned_abs())
+    }
+}
+
+fn select_nearest(candidates: &mut Vec<Nearest<'_>>, limit: usize, ties: &str) {
+    candidates.sort_unstable_by_key(|hit| {
+        let ordinal = (hit.database, hit.ordinal);
+        let tie_order = if ties == "last" {
+            (usize::MAX - ordinal.0, usize::MAX - ordinal.1)
+        } else {
+            ordinal
+        };
+        (
+            hit.rank(),
+            if ties == "all" { hit.distance } else { 0 },
+            tie_order,
+        )
+    });
+    if ties == "all" {
+        if let Some(rank) = candidates.get(limit - 1).map(Nearest::rank) {
+            candidates.truncate(candidates.partition_point(|hit| hit.rank() <= rank));
+        }
+    } else {
+        candidates.dedup_by(|next, previous| next.rank() == previous.rank());
+        candidates.truncate(limit);
+    }
+}
+
+fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    args.one_of(&["-d", "-D"])?;
+    args.one_of(&["-names", "-filenames"])?;
+    let ties = args.get("-t").unwrap_or("all");
+    if !matches!(ties, "all" | "first" | "last") {
+        return Err(invalid("-t must be all, first, or last"));
+    }
+    let direction = args.get("-D").unwrap_or("ref");
+    if !matches!(direction, "ref" | "a" | "b") {
+        return Err(invalid("-D must be ref, a, or b"));
+    }
+    if !args.has("-D")
+        && ["-iu", "-id", "-fu", "-fd"]
+            .iter()
+            .any(|flag| args.has(flag))
+    {
+        return Err(invalid("directional flags require -D"));
+    }
+    let limit = args.number("-k", 1usize)?;
+    if limit == 0 {
+        return Err(invalid("-k must be positive"));
+    }
+    let min = args.number("--min-distance", 0u64)?;
+    let max = args.number("--max-distance", u64::MAX)?;
+    if min > max {
+        return Err(invalid("minimum distance exceeds maximum distance"));
+    }
+    let databases = args.get("-mdb").unwrap_or("each");
+    if !matches!(databases, "each" | "all") {
+        return Err(invalid("-mdb must be each or all"));
+    }
+
+    let a = args.require("-a")?;
+    let paths = args.list("-b");
+    if paths.is_empty() {
+        return Err(invalid("missing -b"));
+    }
+    if args.has("-names") && args.list("-names").len() != paths.len() {
+        return Err(invalid("-names must contain one label per B input"));
+    }
+    check_stdin(std::iter::once(a).chain(paths.iter().map(String::as_str)))?;
+    let mut memory = args.memory()?;
+    let data = paths
+        .iter()
+        .map(|path| args.load(path, "--b-format", &mut memory))
+        .collect::<Result<Vec<_>, _>>()?;
+    let indexed = limit == 1
+        && min == 0
+        && max == u64::MAX
+        && !["-io", "-iu", "-id", "-fu", "-fd", "-s", "-S"]
+            .iter()
+            .any(|flag| args.has(flag));
+    let indices: Vec<_> = if indexed {
+        data.iter()
+            .map(|(rows, _)| IntervalIndex::new(rows))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let filter = Filter::new(args)?;
+    let distance_column = args.has("-d") || args.has("-D");
+    let labels: Vec<_> = paths
+        .iter()
+        .enumerate()
+        .map(|(id, path)| {
+            args.list("-names").get(id).cloned().unwrap_or_else(|| {
+                if args.has("-filenames") {
+                    path.clone()
+                } else {
+                    (id + 1).to_string()
+                }
+            })
+        })
+        .collect();
+    let (reader, _) = args.reader(a, "--a-format")?;
+    for entry in reader {
+        let row = match entry? {
+            Entry::Record(row) => row,
+            Entry::Header(header) => {
+                if args.has("-header") {
+                    writeln!(out, "{header}")?;
+                }
+                continue;
+            }
+        };
+        let mut results = Vec::new();
+        for (database, (right, _)) in data.iter().enumerate() {
+            let hit = |ordinal: usize, other, distance: u64| {
+                let other: &Record = other;
+                let left = other.interval.end() <= row.interval.start();
+                let reversed = (direction == "a" && row.strand == Strand::Minus)
+                    || (direction == "b" && other.strand == Strand::Plus);
+                let upstream = distance != 0 && left != reversed;
+                let downstream = distance != 0 && !upstream;
+                let priority = if upstream && args.has("-fu") {
+                    0
+                } else if downstream && args.has("-fd") {
+                    1
+                } else {
+                    2
+                };
+                if distance < min
+                    || distance > max
+                    || (distance == 0 && args.has("-io"))
+                    || (upstream && args.has("-iu"))
+                    || (downstream && args.has("-id"))
+                {
+                    return None;
+                }
+                Some(Nearest {
+                    row: other,
+                    database,
+                    ordinal,
+                    priority,
+                    distance: if upstream {
+                        -i128::from(distance)
+                    } else {
+                        i128::from(distance)
+                    },
+                })
+            };
+            let mut candidates: Vec<_> = if indexed {
+                indices[database]
+                    .closest(&row.contig, row.interval)
+                    .into_iter()
+                    .filter_map(|(ordinal, other, distance)| hit(ordinal, other, distance))
+                    .collect()
+            } else {
+                right
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ordinal, other)| {
+                        if other.contig != row.contig
+                            || row.interval.is_empty()
+                            || other.interval.is_empty()
+                            || !filter.strand_matches(row.strand, other.strand)
+                        {
+                            return None;
+                        }
+                        let distance = if row.interval.overlaps(other.interval) {
+                            0
+                        } else if other.interval.end() <= row.interval.start() {
+                            row.interval.start() - other.interval.end() + 1
+                        } else {
+                            other.interval.start() - row.interval.end() + 1
+                        };
+                        hit(ordinal, other, distance)
+                    })
+                    .collect()
+            };
+            if databases == "each" {
+                select_nearest(&mut candidates, limit, ties);
+            }
+            results.extend(candidates);
+        }
+        if databases == "all" {
+            select_nearest(&mut results, limit, ties);
+        }
+        if results.is_empty() {
+            write!(out, "{}", row.payload)?;
+            if data.len() > 1 {
+                write!(out, "\t.")?;
+            }
+            let (right, format) = &data[0];
+            write_null(
+                out,
+                *format,
+                right
+                    .first()
+                    .map_or(3, |record| record.payload.split('\t').count()),
+            )?;
+            if distance_column {
+                write!(out, "\t-1")?;
+            }
+            writeln!(out)?;
+        }
+        for hit in results {
+            write!(out, "{}", row.payload)?;
+            if data.len() > 1 {
+                write!(out, "\t{}", labels[hit.database])?;
+            }
+            write!(out, "\t{}", hit.row.payload)?;
+            if distance_column {
+                let distance = if args.has("-D") {
+                    hit.distance
+                } else {
+                    hit.distance.abs()
+                };
+                write!(out, "\t{distance}")?;
+            }
+            writeln!(out)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn aggregate(operation: &str, values: &[&str]) -> Result<String, Error> {
+    match operation {
+        "count" => Ok(values.len().to_string()),
+        "distinct" => Ok(values
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(",")),
+        "collapse" => Ok(values.join(",")),
+        "sum" | "mean" | "median" | "min" | "max" => {
+            let mut values = values
+                .iter()
+                .map(|value| {
+                    value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .ok_or_else(|| invalid(format!("invalid finite numeric value {value:?}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = match operation {
+                "sum" => values.iter().sum(),
+                "mean" => values.iter().sum::<f64>() / values.len() as f64,
+                "min" => values.iter().copied().reduce(f64::min).unwrap(),
+                "max" => values.iter().copied().reduce(f64::max).unwrap(),
+                _ => {
+                    values.sort_by(f64::total_cmp);
+                    let middle = values.len() / 2;
+                    if values.len().is_multiple_of(2) {
+                        values[middle - 1] / 2.0 + values[middle] / 2.0
+                    } else {
+                        values[middle]
+                    }
+                }
+            };
+            if !result.is_finite() {
+                return Err(invalid("numeric aggregation overflow"));
+            }
+            Ok(result.to_string())
+        }
+        _ => Err(invalid(format!("unsupported aggregation {operation:?}"))),
+    }
+}
+
+fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let column = args
+        .number("-c", 5usize)?
+        .checked_sub(1)
+        .ok_or_else(|| invalid("-c must be positive"))?;
+    let operation = args.get("-o").unwrap_or("sum");
+    aggregate(operation, &["0"])?;
+    let (reader, _, b, _) = load_pair(args)?;
+    let index = IntervalIndex::new(&b);
+    let filter = Filter::new(args)?;
+    for row in records(reader) {
+        let row = row?;
+        let mut values = Vec::new();
+        let mut missing = false;
+        index.visit(&row.contig, row.interval, |_, b| {
+            if !filter.strand_matches(row.strand, b.strand) {
+                return;
+            }
+            match b.payload.split('\t').nth(column) {
+                Some(value) => values.push(value),
+                None => missing = true,
+            }
+        });
+        if missing {
+            return Err(invalid(format!("B input lacks column {}", column + 1)));
+        }
+        let value = if values.is_empty() {
+            args.get("-null").unwrap_or(".").to_owned()
+        } else {
+            aggregate(operation, &values)?
+        };
+        writeln!(out, "{}\t{value}", row.payload)?;
+    }
+    Ok(())
+}
+
+fn jaccard(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let (reader, _, b, _) = load_pair(args)?;
+    let mut memory = args.memory()?;
+    let mut left: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
+    let mut right: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
+    for record in records(reader) {
+        let record = record?;
+        charge(&mut memory, &record)?;
+        left.entry(record.contig).or_default().push(record.interval);
+    }
+    for record in b {
+        right
+            .entry(record.contig)
+            .or_default()
+            .push(record.interval);
+    }
+    let mut total = 0u128;
+    let mut overlap = 0u128;
+    let mut intersections = 0u128;
+    for (name, a) in left {
+        let a = merge(a, 0);
+        let b = merge(right.remove(&name).unwrap_or_default(), 0);
+        total += a
+            .iter()
+            .chain(&b)
+            .map(|span| u128::from(span.len()))
+            .sum::<u128>();
+        let mut a = a.iter().peekable();
+        let mut b = b.iter().peekable();
+        while let (Some(&left), Some(&right)) = (a.peek().copied(), b.peek().copied()) {
+            if let Some(span) = left.intersection(right) {
+                overlap += u128::from(span.len());
+                intersections += 1;
+            }
+            if left.end() <= right.end() {
+                a.next();
+            } else {
+                b.next();
+            }
+        }
+    }
+    for b in right.into_values() {
+        total += merge(b, 0)
+            .iter()
+            .map(|span| u128::from(span.len()))
+            .sum::<u128>();
+    }
+    let union = total - overlap;
+    writeln!(
+        out,
+        "intersection\tunion\tjaccard\tn_intersections\n{overlap}\t{union}\t{}\t{intersections}",
+        report_ratio(overlap, union)
+    )?;
+    Ok(())
+}
+
+type Events = BTreeMap<u64, Vec<(usize, Option<String>)>>;
+
+fn multitrack(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let paths = args.list("-i");
+    if paths.len() < 2 {
+        return Err(invalid("-i requires at least two inputs"));
+    }
+    check_stdin(paths.iter().map(String::as_str).chain(args.get("-g")))?;
+    let names = args.list("-names");
+    if !names.is_empty() && names.len() != paths.len() {
+        return Err(invalid("-names must contain one label per input"));
+    }
+    if args.has("-empty") != args.has("-g") {
+        return Err(invalid("-empty and -g must be used together"));
+    }
+    let union = command == "unionbedg";
+    if !union && args.has("-filler") {
+        return Err(invalid("-filler applies only to unionbedg"));
+    }
+    let genome = if args.has("-g") {
+        genome(args)?
+    } else {
+        Vec::new()
+    };
+    let bounds: BTreeMap<_, _> = genome
+        .iter()
+        .map(|(name, len)| (name.as_str(), *len))
+        .collect();
+    let mut memory = args.memory()?;
+    let mut contigs: BTreeMap<String, Events> = BTreeMap::new();
+    let labels: Vec<_> = (0..paths.len())
+        .map(|id| {
+            names
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| (id + 1).to_string())
+        })
+        .collect();
+    for (id, path) in paths.iter().enumerate() {
+        let (reader, _) = args.reader(path, "--format")?;
+        let mut last: Option<(String, u64, u64)> = None;
+        for row in records(reader) {
+            let row = row?;
+            if args.has("-g") {
+                validate_bounds(&bounds, &row)?;
+            }
+            if row.interval.is_empty() {
+                continue;
+            }
+            if last.as_ref().is_some_and(|(name, start, end)| {
+                (name.as_str(), *start) > (row.contig.as_str(), row.interval.start())
+                    || (name == &row.contig && *end > row.interval.start())
+            }) {
+                return Err(invalid(
+                    "multi-track inputs require sorted, nonoverlapping records within each file",
+                ));
+            }
+            let value = if union {
+                let value = row
+                    .payload
+                    .split('\t')
+                    .nth(3)
+                    .ok_or_else(|| invalid("unionbedg requires bedGraph values"))?;
+                if !value.parse::<f64>().is_ok_and(f64::is_finite) {
+                    return Err(invalid("invalid bedGraph value"));
+                }
+                value.to_owned()
+            } else {
+                String::new()
+            };
+            charge(&mut memory, &row)?;
+            last = Some((row.contig.clone(), row.interval.start(), row.interval.end()));
+            let events = contigs.entry(row.contig).or_default();
+            events
+                .entry(row.interval.start())
+                .or_default()
+                .push((id, Some(value)));
+            events
+                .entry(row.interval.end())
+                .or_default()
+                .push((id, None));
+        }
+    }
+    let contig_order: Vec<_> = if args.has("-g") {
+        genome
+    } else {
+        contigs.keys().map(|name| (name.clone(), 0)).collect()
+    };
+    if args.has("-header") {
+        write!(out, "chrom\tstart\tend")?;
+        if !union {
+            write!(out, "\tnum\tlist")?;
+        }
+        for label in &labels {
+            write!(out, "\t{label}")?;
+        }
+        writeln!(out)?;
+    }
+    for (contig, length) in contig_order {
+        let mut events = contigs.remove(&contig).unwrap_or_default();
+        if args.has("-empty") {
+            events.entry(length).or_default();
+        }
+        let mut values = vec![None; paths.len()];
+        let mut start = 0;
+        for (end, changes) in events {
+            let count = values.iter().filter(|value| value.is_some()).count();
+            if end > start && (count != 0 || args.has("-empty")) {
+                write!(out, "{contig}\t{start}\t{end}")?;
+                if !union {
+                    let names = labels
+                        .iter()
+                        .zip(&values)
+                        .filter(|(_, value)| value.is_some())
+                        .map(|(label, _)| label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    write!(
+                        out,
+                        "\t{count}\t{}",
+                        if count == 0 { "none" } else { &names }
+                    )?;
+                }
+                for value in &values {
+                    write!(
+                        out,
+                        "\t{}",
+                        if union {
+                            value
+                                .as_deref()
+                                .unwrap_or(args.get("-filler").unwrap_or("0"))
+                        } else if value.is_some() {
+                            "1"
+                        } else {
+                            "0"
+                        }
+                    )?;
+                }
+                writeln!(out)?;
+            }
+            for (id, value) in changes {
+                values[id] = value;
+            }
+            start = end;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
+    match command {
+        "merge" | "cluster" => merge_cluster(command, args, out),
+        "complement" => complement(args, out),
+        "subtract" | "coverage" => {
+            args.one_of(&["-counts", "-mean", "-d", "-hist"])?;
+            join(command, args, out)
+        }
+        "genomecov" => genomecov(args, out),
+        "window" => window(args, out),
+        "closest" => closest(args, out),
+        "map" => map(args, out),
+        "jaccard" => jaccard(args, out),
+        "multiinter" | "unionbedg" => multitrack(command, args, out),
+        _ => Err(invalid(format!("unsupported command {command:?}"))),
+    }
+}

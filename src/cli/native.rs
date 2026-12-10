@@ -1,0 +1,223 @@
+use super::{operations::aggregate, *};
+use std::io::Read;
+
+fn fields(args: &Args, key: &str, default: &str) -> Result<Vec<usize>, Error> {
+    let list = args.get(key).unwrap_or(default);
+    list.split(',')
+        .map(|column| {
+            column
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or_else(|| invalid(format!("{key} requires positive comma-separated columns")))
+        })
+        .collect()
+}
+
+fn rows(args: &Args, path: &str) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {
+    let memory = args
+        .memory()?
+        .min(kira_intervals::formats::DEFAULT_MAX_LINE);
+    let mut reader = open_text(path, args.buffer()?)?;
+    let mut finished = false;
+    Ok(std::iter::from_fn(move || {
+        if finished {
+            return None;
+        }
+        let mut text = String::new();
+        match (&mut reader).take(memory as u64 + 1).read_line(&mut text) {
+            Ok(0) => None,
+            Ok(n) if n > memory => {
+                finished = true;
+                Some(Err(invalid("TSV line exceeds input limit")))
+            }
+            Ok(_) => {
+                text.truncate(text.trim_end_matches(['\r', '\n']).len());
+                Some(Ok(text))
+            }
+            Err(error) => {
+                finished = true;
+                Some(Err(error.into()))
+            }
+        }
+    }))
+}
+
+fn take_field<'a>(row: &[&'a str], column: usize) -> Result<&'a str, Error> {
+    row.get(column)
+        .copied()
+        .ok_or_else(|| invalid(format!("TSV input lacks column {}", column + 1)))
+}
+
+fn flush_group(
+    key: &[String],
+    values: &mut [Vec<String>],
+    ops: &[&str],
+    out: Output<'_>,
+) -> Result<(), Error> {
+    write!(out, "{}", key.join("\t"))?;
+    for (values, op) in values.iter_mut().zip(ops) {
+        let refs: Vec<_> = values.iter().map(String::as_str).collect();
+        write!(out, "\t{}", aggregate(op, &refs)?)?;
+        values.clear();
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+fn groupby(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let groups = fields(args, "-g", "1,2,3")?;
+    let mut columns = fields(args, "-c", "5")?;
+    let mut ops: Vec<_> = args.get("-o").unwrap_or("sum").split(',').collect();
+    if columns.len() == 1 {
+        columns.resize(ops.len(), columns[0]);
+    }
+    if ops.len() == 1 {
+        ops.resize(columns.len(), ops[0]);
+    }
+    if columns.len() != ops.len() {
+        return Err(invalid(
+            "list lengths for -c and -o must match, or one must contain a single entry",
+        ));
+    }
+    for op in &ops {
+        aggregate(op, &["0"])?;
+    }
+    let budget = args.memory()?;
+    let mut remaining = budget;
+    let mut key: Vec<String> = Vec::new();
+    let mut values = vec![Vec::new(); ops.len()];
+    for (index, line) in rows(args, args.input()?)?.enumerate() {
+        let line = line?;
+        let row: Vec<_> = line.split('\t').collect();
+        if index == 0 && args.has("-inheader") {
+            if args.has("-outheader") {
+                let headings = groups
+                    .iter()
+                    .map(|&column| take_field(&row, column))
+                    .collect::<Result<Vec<_>, _>>()?;
+                write!(out, "{}", headings.join("\t"))?;
+                for (&column, op) in columns.iter().zip(&ops) {
+                    write!(out, "\t{op}({})", take_field(&row, column)?)?;
+                }
+                writeln!(out)?;
+            }
+            continue;
+        }
+        if index == 0 && args.has("-outheader") {
+            for (id, group) in groups.iter().enumerate() {
+                if id != 0 {
+                    write!(out, "\t")?;
+                }
+                write!(out, "col_{}", group + 1)?;
+            }
+            for (&column, op) in columns.iter().zip(&ops) {
+                write!(out, "\t{op}(col_{})", column + 1)?;
+            }
+            writeln!(out)?;
+        }
+        let current = groups
+            .iter()
+            .map(|&column| take_field(&row, column))
+            .collect::<Result<Vec<_>, _>>()?;
+        if key != current {
+            if !key.is_empty() {
+                flush_group(&key, &mut values, &ops, out)?;
+            }
+            key = current.into_iter().map(str::to_owned).collect();
+            remaining = budget.saturating_sub(key.iter().map(String::len).sum());
+        }
+        for (&column, values) in columns.iter().zip(&mut values) {
+            let field = take_field(&row, column)?;
+            remaining = remaining
+                .checked_sub(field.len() + 64)
+                .ok_or_else(|| invalid("group exceeds --memory-limit"))?;
+            values.push(field.to_owned());
+        }
+    }
+    if !key.is_empty() {
+        flush_group(&key, &mut values, &ops, out)?;
+    }
+    Ok(())
+}
+
+fn expand(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    args.require("-c")?;
+    let columns = fields(args, "-c", "")?;
+    if columns.iter().collect::<BTreeSet<_>>().len() != columns.len() {
+        return Err(invalid("duplicate expansion column"));
+    }
+    for row in rows(args, args.input()?)? {
+        let row = row?;
+        let mut fields: Vec<_> = row.split('\t').collect();
+        let mut lists = columns
+            .iter()
+            .map(|&column| take_field(&fields, column).map(|text| text.split(',')))
+            .collect::<Result<Vec<_>, _>>()?;
+        let count = lists[0].clone().count();
+        if lists.iter().any(|list| list.clone().count() != count) {
+            return Err(invalid(
+                "expanded columns must have equal numbers of values",
+            ));
+        }
+        for _ in 0..count {
+            for (&column, list) in columns.iter().zip(&mut lists) {
+                fields[column] = list.next().unwrap();
+            }
+            writeln!(out, "{}", fields.join("\t"))?;
+        }
+    }
+    Ok(())
+}
+
+fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let index = PersistentIndex::open_with_limit(args.require("--index")?, args.memory()?)?;
+    let path = args.require("--manifest")?;
+    let mut rows = rows(args, path)?;
+    if rows.next().transpose()?.as_deref() != Some("kira-intervals-batch\t1") {
+        return Err(invalid(
+            "expected manifest header kira-intervals-batch<TAB>1",
+        ));
+    }
+    for row in rows {
+        let row = row?;
+        if row.is_empty() || row.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<_> = row.split('\t').collect();
+        let [id, operation, region] = fields.as_slice() else {
+            return Err(invalid(
+                "batch rows must have three fields: ID, operation, region",
+            ));
+        };
+        if id.is_empty() {
+            return Err(invalid("batch operation ID is empty"));
+        }
+        let (contig, span) = parse_region(region)?;
+        let mut hits = index.query(contig, span);
+        match *operation {
+            "count" => writeln!(out, "{id}\t{}", hits.count())?,
+            "exists" => writeln!(out, "{id}\t{}", u8::from(hits.next().is_some()))?,
+            "query" => {
+                for hit in hits {
+                    writeln!(out, "{id}\t{}", hit.payload)?;
+                }
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "unsupported batch operation {operation:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
+    match command {
+        "batch" => batch(args, out),
+        "groupby" => groupby(args, out),
+        "expand" => expand(args, out),
+        _ => unreachable!(),
+    }
+}

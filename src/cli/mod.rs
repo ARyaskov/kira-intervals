@@ -1,0 +1,563 @@
+#[cfg(feature = "alignment")]
+mod alignment;
+mod intersect;
+mod native;
+mod operations;
+mod sequence;
+mod sort;
+mod transforms;
+
+use kira_intervals::{
+    Backend, Error, Interval, Record,
+    formats::{DEFAULT_BUFFER_SIZE, Entry, Format, IntervalReader, open_text},
+    persistent::{IndexBuilder, PersistentIndex},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{BufRead, Write},
+    path::Path,
+};
+
+type Output<'a> = &'a mut dyn Write;
+type Reader = IntervalReader<Box<dyn BufRead>>;
+
+const HELP: &str = "kira-intervals: genomic interval processing\n\
+Usage: kira-intervals COMMAND [OPTIONS]\n\
+Commands: intersect, merge, subtract, complement, closest, window, coverage,\n\
+          genomecov, sort, cluster, multiinter, unionbedg, map, jaccard, slop,\n\
+          flank, shift, makewindows, random, shuffle, sample, groupby, expand,\n\
+          getfasta, maskfasta, nuc, bamtobed, bedtobam, multicov, index, query, validate, convert, stats,\n\
+          inspect, batch, explain\n\
+Use kira-intervals COMMAND --help for accepted options.\n";
+
+struct Schema {
+    values: &'static str,
+    switches: &'static str,
+    lists: &'static str,
+}
+
+fn schema(command: &str) -> Option<Schema> {
+    let (values, switches, lists) = match command {
+        "intersect" | "explain" => (
+            "-a -f -F -g --index --algorithm --a-format --b-format",
+            "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --explain",
+            "-b -names",
+        ),
+        "sort" => ("-i -g --tmp-dir --algorithm", "-header", ""),
+        "merge" | "cluster" => ("-i -d", "-s", ""),
+        "subtract" => (
+            "-a -b -f -F --a-format --b-format",
+            "-A -s -S -r -e -split",
+            "",
+        ),
+        "complement" => ("-i -g", "-L", ""),
+        "closest" => (
+            "-a -D -k -t -mdb --min-distance --max-distance --a-format --b-format",
+            "-d -io -iu -id -fu -fd -s -S -header -filenames",
+            "-b -names",
+        ),
+        "window" => (
+            "-a -b -w -l -r --a-format --b-format",
+            "-sw -sm -Sm -c -u -v",
+            "",
+        ),
+        "coverage" => (
+            "-a -b --a-format --b-format --reference",
+            "-counts -mean -d -hist -s -S -split",
+            "",
+        ),
+        "genomecov" => ("-i -g -ibam --reference", "-bg -bga -d -dz -split", ""),
+        "multiinter" | "unionbedg" => ("-g -filler", "-header -empty", "-i -names"),
+        "map" => ("-a -b -c -o -null --a-format --b-format", "-s -S", ""),
+        "jaccard" => ("-a -b --a-format --b-format", "", ""),
+        "slop" | "flank" => ("-i -g -b -l -r", "-s -pct -header", ""),
+        "shift" => ("-i -g -s -p -m", "-pct -header", ""),
+        "makewindows" => ("-b -g -w -s -n -i", "-reverse", ""),
+        "sample" => ("-i -n -seed --seed", "-header", ""),
+        "random" => ("-g -l -n -seed --seed", "", ""),
+        "shuffle" => ("-i -g -excl -seed --seed", "-chrom -chromFirst -header", ""),
+        "groupby" => ("-i -g -c -o", "-inheader -outheader", ""),
+        "expand" => ("-i -c", "", ""),
+        "batch" => ("--index --manifest", "", ""),
+        "getfasta" => (
+            "-fi -bed -fo",
+            "-s -name -name+ -nameOnly -split -tab -bedOut -fullHeader -rna",
+            "",
+        ),
+        "maskfasta" => ("-fi -bed -fo -mc", "-soft -fullHeader", ""),
+        "nuc" => ("-fi -bed -pattern", "-s -seq -C -fullHeader", ""),
+        "bamtobed" => ("-i --reference", "-split -splitD -bed12 -cigar", ""),
+        "bedtobam" => ("-i -g -mapq", "-bed12 -ubam", ""),
+        "multicov" => (
+            "-bed -q -f --reference",
+            "-split -s -S -r -D -F -p",
+            "-bams",
+        ),
+        "index" => ("-i --input --output --assembly", "", ""),
+        "query" => ("--index --region", "--bed", ""),
+        "inspect" => ("--index", "", ""),
+        "validate" | "stats" => ("-i --input", "", ""),
+        "convert" => ("-i --input --to", "-split", ""),
+        _ => return None,
+    };
+    Some(Schema {
+        values,
+        switches,
+        lists,
+    })
+}
+
+struct Args {
+    switches: BTreeSet<String>,
+    values: BTreeMap<String, Vec<String>>,
+}
+
+impl Args {
+    fn parse(schema: &Schema, raw: Vec<String>) -> Result<Self, Error> {
+        let shared = "--format --memory-limit --buffer-size --threads";
+        let mut args = Self {
+            switches: BTreeSet::new(),
+            values: BTreeMap::new(),
+        };
+        let mut raw = raw.into_iter().peekable();
+        while let Some(flag) = raw.next() {
+            if args.switches.contains(&flag) || args.values.contains_key(&flag) {
+                return Err(invalid(format!("duplicate option {flag}")));
+            }
+            if schema
+                .switches
+                .split_whitespace()
+                .chain(["--quiet", "--verbose", "--stats", "--gzip"])
+                .any(|item| item == flag)
+            {
+                args.switches.insert(flag);
+            } else if schema
+                .values
+                .split_whitespace()
+                .chain(shared.split_whitespace())
+                .any(|item| item == flag)
+            {
+                let value = raw
+                    .next()
+                    .filter(|value| !looks_like_flag(value))
+                    .ok_or_else(|| invalid(format!("{flag} requires a value")))?;
+                args.values.insert(flag, vec![value]);
+            } else if schema.lists.split_whitespace().any(|item| item == flag) {
+                let mut values = Vec::new();
+                while raw.peek().is_some_and(|value| !looks_like_flag(value)) {
+                    values.push(raw.next().unwrap());
+                }
+                if values.is_empty() {
+                    return Err(invalid(format!("{flag} requires at least one value")));
+                }
+                args.values.insert(flag, values);
+            } else {
+                return Err(invalid(format!("unsupported option {flag:?}")));
+            }
+        }
+        if args.get("--threads").is_some_and(|value| value != "1") {
+            return Err(invalid("only --threads 1 is supported"));
+        }
+        args.memory()?;
+        args.buffer()?;
+        Ok(args)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.switches.contains(name) || self.values.contains_key(name)
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(|values| values[0].as_str())
+    }
+
+    fn list(&self, name: &str) -> &[String] {
+        self.values.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    fn require(&self, name: &str) -> Result<&str, Error> {
+        self.get(name)
+            .ok_or_else(|| invalid(format!("missing {name}")))
+    }
+
+    fn one_of(&self, names: &[&str]) -> Result<(), Error> {
+        if names.iter().filter(|name| self.has(name)).count() > 1 {
+            return Err(invalid(format!(
+                "options are mutually exclusive: {}",
+                names.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    fn input(&self) -> Result<&str, Error> {
+        self.one_of(&["-i", "--input"])?;
+        Ok(self
+            .get("-i")
+            .or_else(|| self.get("--input"))
+            .unwrap_or("-"))
+    }
+
+    fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T, Error> {
+        self.get(name).map_or(Ok(default), |value| {
+            value
+                .parse()
+                .map_err(|_| invalid(format!("invalid value for {name}: {value:?}")))
+        })
+    }
+
+    fn memory(&self) -> Result<usize, Error> {
+        self.get("--memory-limit")
+            .map_or_else(default_memory, |value| size(value, "--memory-limit"))
+    }
+
+    fn buffer(&self) -> Result<usize, Error> {
+        let bytes = self
+            .get("--buffer-size")
+            .map_or(Ok(DEFAULT_BUFFER_SIZE), |value| {
+                size(value, "--buffer-size")
+            })?;
+        if !(2..=16 * 1024 * 1024).contains(&bytes) {
+            return Err(invalid("--buffer-size must be between 2 bytes and 16 MiB"));
+        }
+        Ok(bytes)
+    }
+
+    fn reader(&self, path: &str, format_option: &str) -> Result<(Reader, Format), Error> {
+        let format = self
+            .get(format_option)
+            .or_else(|| self.get("--format"))
+            .map_or_else(|| Format::infer(path), str::parse)?;
+        let reader = IntervalReader::new(open_text(path, self.buffer()?)?, format)?.with_max_line(
+            self.memory()?
+                .min(kira_intervals::formats::DEFAULT_MAX_LINE),
+        );
+        Ok((reader, format))
+    }
+
+    fn load(
+        &self,
+        path: &str,
+        format_option: &str,
+        remaining: &mut usize,
+    ) -> Result<(Vec<Record>, Format), Error> {
+        let (reader, format) = self.reader(path, format_option)?;
+        let mut loaded = Vec::new();
+        for record in records(reader) {
+            let record = record?;
+            charge(remaining, &record)?;
+            loaded.push(record);
+        }
+        Ok((loaded, format))
+    }
+}
+
+fn looks_like_flag(value: &str) -> bool {
+    value
+        .strip_prefix('-')
+        .and_then(|rest| rest.as_bytes().first())
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'-')
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::Invalid(message.into())
+}
+
+fn size(value: &str, option: &str) -> Result<usize, Error> {
+    let (digits, scale) = match value.as_bytes().last() {
+        Some(b'k' | b'K') => (&value[..value.len() - 1], 1024usize),
+        Some(b'm' | b'M') => (&value[..value.len() - 1], 1024usize.pow(2)),
+        Some(b'g' | b'G') => (&value[..value.len() - 1], 1024usize.pow(3)),
+        _ => (value, 1),
+    };
+    digits
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| invalid(format!("invalid byte size for {option}: {value:?}")))
+}
+
+fn default_memory() -> Result<usize, Error> {
+    const GIB: u64 = 1024u64.pow(3);
+    #[cfg(target_os = "linux")]
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        let field = |name: &str| {
+            meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix(name))?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        };
+        if let (Some(total), Some(available)) = (field("MemTotal:"), field("MemAvailable:")) {
+            let nominal = match total / GIB {
+                0..=5 => GIB,
+                6..=11 => 3 * GIB,
+                12..=23 => 7 * GIB,
+                _ => (total / 2).min(64 * GIB),
+            };
+            let cgroup = cgroup_memory_available();
+            return Ok(nominal.min(available / 2).min(cgroup / 2).max(1) as usize);
+        }
+    }
+    Ok(GIB as usize)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_memory_available() -> u64 {
+    let root = Path::new("/sys/fs/cgroup");
+    let mut current = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|groups| {
+            groups.lines().find_map(|line| {
+                line.strip_prefix("0::/")
+                    .filter(|path| {
+                        Path::new(path)
+                            .components()
+                            .all(|part| matches!(part, std::path::Component::Normal(_)))
+                    })
+                    .map(|path| root.join(path))
+            })
+        })
+        .unwrap_or_else(|| root.to_path_buf());
+    let read = |path: &Path, name: &str| -> Option<u64> {
+        std::fs::read_to_string(path.join(name))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let mut remaining = u64::MAX;
+    loop {
+        if let Some((cap, used)) =
+            read(&current, "memory.max").zip(read(&current, "memory.current"))
+        {
+            remaining = remaining.min(cap.saturating_sub(used));
+        }
+        if current == root || !current.pop() {
+            break;
+        }
+    }
+    remaining
+}
+
+fn charge(remaining: &mut usize, record: &Record) -> Result<(), Error> {
+    // Account approximately for the owned payload, index metadata, and vector slack.
+    let estimate = 2 * std::mem::size_of::<Record>()
+        + 96
+        + record.payload.capacity()
+        + record.contig.capacity();
+    *remaining = remaining.checked_sub(estimate).ok_or_else(|| {
+        invalid("input exceeds managed memory budget; use sorted input or raise --memory-limit")
+    })?;
+    Ok(())
+}
+
+fn records(reader: Reader) -> impl Iterator<Item = Result<Record, Error>> {
+    reader.filter_map(|entry| match entry {
+        Ok(Entry::Record(record)) => Some(Ok(record)),
+        Ok(Entry::Header(_)) => None,
+        Err(error) => Some(Err(error)),
+    })
+}
+
+fn check_stdin<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), Error> {
+    if paths
+        .into_iter()
+        .filter(|path| matches!(*path, "-" | "stdin"))
+        .count()
+        > 1
+    {
+        return Err(invalid("stdin can be used for only one input"));
+    }
+    Ok(())
+}
+
+fn bed(out: Output<'_>, contig: &str, interval: Interval) -> Result<(), Error> {
+    writeln!(out, "{contig}\t{}\t{}", interval.start(), interval.end())?;
+    Ok(())
+}
+
+fn parse_region(value: &str) -> Result<(&str, Interval), Error> {
+    let (contig, coordinates) = value
+        .rsplit_once(':')
+        .ok_or_else(|| invalid("region must be CONTIG:START-END"))?;
+    let (start, end) = coordinates
+        .split_once('-')
+        .ok_or_else(|| invalid("region must be CONTIG:START-END"))?;
+    if contig.is_empty() {
+        return Err(invalid("empty region contig"));
+    }
+    Ok((
+        contig,
+        Interval::new(
+            start.parse().map_err(|_| invalid("invalid region start"))?,
+            end.parse().map_err(|_| invalid("invalid region end"))?,
+        )?,
+    ))
+}
+
+pub fn run(
+    mut raw: impl Iterator<Item = String>,
+    backend: Backend,
+    out: Output<'_>,
+) -> Result<(), Error> {
+    let Some(command) = raw.next() else {
+        write!(out, "{HELP}")?;
+        return Ok(());
+    };
+    match command.as_str() {
+        "--version" | "-V" => {
+            if raw.next().is_some() {
+                return Err(invalid("--version accepts no arguments"));
+            }
+            writeln!(out, "kira-intervals {}", env!("CARGO_PKG_VERSION"))?;
+            return Ok(());
+        }
+        "--help" | "-h" => {
+            write!(out, "{HELP}")?;
+            return Ok(());
+        }
+        _ => {}
+    }
+    let schema = schema(&command).ok_or_else(|| invalid(format!("unknown command {command:?}")))?;
+    let raw: Vec<_> = raw.collect();
+    if raw.as_slice() == ["--help"] || raw.as_slice() == ["-h"] {
+        writeln!(
+            out,
+            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip",
+            schema.values, schema.lists, schema.switches
+        )?;
+        return Ok(());
+    }
+    let args = Args::parse(&schema, raw)?;
+    let start = std::time::Instant::now();
+    let diagnostics = !args.has("--quiet")
+        && (args.has("--stats")
+            || args.has("--verbose")
+            || std::env::var("KIRA_STATS").is_ok_and(|value| value == "1"));
+    let result = if args.has("--gzip") {
+        #[cfg(feature = "compression")]
+        {
+            if args.has("-fo") || command == "index" || command == "bedtobam" {
+                return Err(invalid(
+                    "--gzip applies only to text output written to stdout",
+                ));
+            }
+            let mut encoder = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+            execute(&command, &args, backend, &mut encoder)?;
+            encoder.finish()?;
+            Ok(())
+        }
+        #[cfg(not(feature = "compression"))]
+        return Err(invalid("--gzip requires the compression feature"));
+    } else {
+        execute(&command, &args, backend, out)
+    };
+    if diagnostics && result.is_ok() {
+        eprintln!(
+            "command={command} simd={backend} elapsed_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    result
+}
+
+fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Result<(), Error> {
+    match command {
+        "intersect" | "explain" => intersect::run(
+            args,
+            backend,
+            command == "explain" || args.has("--explain"),
+            out,
+        ),
+        "slop" | "flank" | "shift" | "makewindows" | "random" | "shuffle" | "sample" => {
+            transforms::run(command, args, out)
+        }
+        "batch" | "groupby" | "expand" => native::run(command, args, out),
+        "getfasta" | "maskfasta" | "nuc" => sequence::run(command, args, out),
+        #[cfg(feature = "alignment")]
+        "bamtobed" => alignment::bamtobed(args, out),
+        #[cfg(feature = "alignment")]
+        "multicov" => alignment::multicov(args, out),
+        #[cfg(feature = "alignment")]
+        "bedtobam" => alignment::bedtobam(args, out),
+        #[cfg(not(feature = "alignment"))]
+        "bamtobed" | "bedtobam" | "multicov" => {
+            Err(invalid(format!("{command} requires the alignment feature")))
+        }
+        "sort" => sort::run(args, out),
+        "index" => {
+            let input = args.input()?;
+            let output = args.require("--output")?;
+            if Path::new(input) == Path::new(output)
+                || std::fs::canonicalize(input)
+                    .ok()
+                    .zip(std::fs::canonicalize(output).ok())
+                    .is_some_and(|(a, b)| a == b)
+            {
+                return Err(invalid("index output must differ from input"));
+            }
+            let mut memory = args.memory()?;
+            let (records, _) = args.load(input, "--format", &mut memory)?;
+            let mut builder = IndexBuilder::new().with_source(input);
+            if let Some(assembly) = args.get("--assembly") {
+                builder = builder.with_assembly(assembly);
+            }
+            builder.build(output, &records)
+        }
+        "query" | "inspect" => {
+            let index = PersistentIndex::open_with_limit(args.require("--index")?, args.memory()?)?;
+            if command == "inspect" {
+                writeln!(
+                    out,
+                    "records\t{}\nassembly\t{}\nsource\t{}",
+                    index.record_count(),
+                    index.assembly(),
+                    index.source()
+                )?;
+            } else {
+                let (contig, region) = parse_region(args.require("--region")?)?;
+                for hit in index.query(contig, region) {
+                    if args.has("--bed") {
+                        bed(out, hit.contig, hit.interval)?;
+                    } else {
+                        writeln!(out, "{}", hit.payload)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        "validate" | "stats" | "convert" => {
+            let (reader, format) = args.reader(args.input()?, "--format")?;
+            let to = args.get("--to").unwrap_or("bed");
+            if command == "convert" && to != "bed" {
+                return Err(invalid("convert supports only --to bed"));
+            }
+            let mut count = 0u128;
+            let mut bases = 0u128;
+            for record in records(reader) {
+                let record = record?;
+                if command == "convert" {
+                    if args.has("-split") {
+                        for part in kira_intervals::formats::split_blocks(&record, format)? {
+                            bed(out, &record.contig, part)?;
+                        }
+                    } else {
+                        bed(out, &record.contig, record.interval)?;
+                    }
+                }
+                count += 1;
+                bases += u128::from(record.interval.len());
+            }
+            if command == "stats" {
+                writeln!(out, "records\t{count}\nspan_bases\t{bases}")?;
+            }
+            Ok(())
+        }
+        _ => operations::run(command, args, out),
+    }
+}
