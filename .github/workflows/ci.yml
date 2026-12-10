@@ -28,7 +28,14 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
-      - run: cargo package --locked
+      - name: Verify the package and its locked dependencies
+        shell: bash
+        run: |
+          cargo package --locked --all-features 2>&1 | tee "$RUNNER_TEMP/package-check.log"
+          if grep -Eq 'in Cargo.lock is yanked in registry' "$RUNNER_TEMP/package-check.log"; then
+            echo "The package contains a yanked locked dependency." >&2
+            exit 1
+          fi
   tests:
     needs: lint
     strategy:
