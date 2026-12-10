@@ -9,13 +9,14 @@ mod transforms;
 
 use kira_intervals::{
     Backend, Error, Interval, Record,
-    formats::{DEFAULT_BUFFER_SIZE, Entry, Format, IntervalReader, open_text},
+    formats::{DEFAULT_BUFFER_SIZE, Entry, Format, IntervalReader, TsvColumns, open_text},
     persistent::{IndexBuilder, PersistentIndex},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{BufRead, Write},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io::{BufRead, Read, Write},
     path::Path,
+    sync::Arc,
 };
 
 type Output<'a> = &'a mut dyn Write;
@@ -39,7 +40,7 @@ struct Schema {
 fn schema(command: &str) -> Option<Schema> {
     let (values, switches, lists) = match command {
         "intersect" | "explain" => (
-            "-a -f -F -g --index --algorithm --a-format --b-format",
+            "-a -f -F -g --index --algorithm --tmp-dir --a-format --b-format",
             "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --explain",
             "-b -names",
         ),
@@ -97,7 +98,7 @@ fn schema(command: &str) -> Option<Schema> {
         "query" => ("--index --region", "--bed", ""),
         "inspect" => ("--index", "", ""),
         "validate" | "stats" => ("-i --input", "", ""),
-        "convert" => ("-i --input --to", "-split", ""),
+        "convert" => ("-i --input --to --ends", "-split", ""),
         _ => return None,
     };
     Some(Schema {
@@ -107,17 +108,22 @@ fn schema(command: &str) -> Option<Schema> {
     })
 }
 
+#[derive(Clone)]
 struct Args {
     switches: BTreeSet<String>,
     values: BTreeMap<String, Vec<String>>,
+    aliases: Option<Arc<HashMap<String, String>>>,
+    tsv_columns: TsvColumns,
 }
 
 impl Args {
     fn parse(schema: &Schema, raw: Vec<String>) -> Result<Self, Error> {
-        let shared = "--format --memory-limit --buffer-size --threads";
+        let shared = "--format --memory-limit --buffer-size --threads --columns --aliases";
         let mut args = Self {
             switches: BTreeSet::new(),
             values: BTreeMap::new(),
+            aliases: None,
+            tsv_columns: TsvColumns::default(),
         };
         let mut raw = raw.into_iter().peekable();
         while let Some(flag) = raw.next() {
@@ -158,8 +164,34 @@ impl Args {
         if args.get("--threads").is_some_and(|value| value != "1") {
             return Err(invalid("only --threads 1 is supported"));
         }
-        args.memory()?;
-        args.buffer()?;
+        let budget = args.memory()?;
+        let buffer = args.buffer()?;
+        if let Some(columns) = args.get("--columns") {
+            let columns = columns
+                .split(',')
+                .map(|value| {
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|value| value.checked_sub(1))
+                        .ok_or_else(|| {
+                            invalid("--columns expects positive one-based column numbers")
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            args.tsv_columns = match columns.as_slice() {
+                [contig, start, end] | [contig, start, end, _] => TsvColumns {
+                    contig: *contig,
+                    start: *start,
+                    end: *end,
+                    strand: columns.get(3).copied(),
+                },
+                _ => return Err(invalid("--columns expects CONTIG,START,END[,STRAND]")),
+            };
+        }
+        if let Some(path) = args.get("--aliases") {
+            args.aliases = Some(Arc::new(read_aliases(path, buffer, budget)?));
+        }
         Ok(args)
     }
 
@@ -228,10 +260,15 @@ impl Args {
             .get(format_option)
             .or_else(|| self.get("--format"))
             .map_or_else(|| Format::infer(path), str::parse)?;
-        let reader = IntervalReader::new(open_text(path, self.buffer()?)?, format)?.with_max_line(
-            self.memory()?
-                .min(kira_intervals::formats::DEFAULT_MAX_LINE),
-        );
+        let mut reader = IntervalReader::new(open_text(path, self.buffer()?)?, format)?
+            .with_tsv_columns(self.tsv_columns)
+            .with_max_line(
+                self.memory()?
+                    .min(kira_intervals::formats::DEFAULT_MAX_LINE),
+            );
+        if let Some(aliases) = &self.aliases {
+            reader = reader.with_contig_aliases(Arc::clone(aliases));
+        }
         Ok((reader, format))
     }
 
@@ -250,6 +287,59 @@ impl Args {
         }
         Ok((loaded, format))
     }
+}
+
+fn read_aliases(
+    path: &str,
+    buffer: usize,
+    mut budget: usize,
+) -> Result<HashMap<String, String>, Error> {
+    if matches!(path, "-" | "stdin") {
+        return Err(invalid("--aliases requires a separate file"));
+    }
+    let mut reader = open_text(path, buffer)?;
+    let mut aliases = HashMap::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bound = budget.min(kira_intervals::formats::DEFAULT_MAX_LINE);
+        let bytes = (&mut reader).take(bound as u64 + 1).read_line(&mut line)?;
+        if bytes == 0 {
+            break;
+        }
+        if bytes > bound {
+            return Err(invalid(
+                "aliases exceed --memory-limit or maximum line size",
+            ));
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (source, canonical) = line
+            .split_once('\t')
+            .ok_or_else(|| invalid("alias rows require two tab-separated contig names"))?;
+        if [source, canonical].iter().any(|name| {
+            name.is_empty()
+                || name
+                    .bytes()
+                    .any(|byte| byte.is_ascii_whitespace() || byte == 0)
+        }) {
+            return Err(invalid(
+                "alias contigs must be nonempty and free of ASCII whitespace",
+            ));
+        }
+        budget = budget
+            .checked_sub(bytes + 96)
+            .ok_or_else(|| invalid("aliases exceed --memory-limit"))?;
+        if aliases
+            .insert(source.to_owned(), canonical.to_owned())
+            .is_some()
+        {
+            return Err(invalid(format!("duplicate alias {source:?}")));
+        }
+    }
+    Ok(aliases)
 }
 
 fn looks_like_flag(value: &str) -> bool {
@@ -428,7 +518,7 @@ pub fn run(
     if raw.as_slice() == ["--help"] || raw.as_slice() == ["-h"] {
         writeln!(
             out,
-            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip",
+            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --columns --aliases --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip",
             schema.values, schema.lists, schema.switches
         )?;
         return Ok(());
@@ -532,7 +622,23 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             Ok(())
         }
         "validate" | "stats" | "convert" => {
-            let (reader, format) = args.reader(args.input()?, "--format")?;
+            let input = args.input()?;
+            let bedpe = args.get("--format").map_or_else(
+                || {
+                    let path = input.to_ascii_lowercase();
+                    [".bedpe", ".bedpe.gz", ".bedpe.bgz", ".bedpe.bgzf"]
+                        .iter()
+                        .any(|suffix| path.ends_with(suffix))
+                },
+                |format| format == "bedpe",
+            );
+            if bedpe {
+                return native::bedpe(command, args, out);
+            }
+            if args.has("--ends") {
+                return Err(invalid("--ends is for BEDPE input"));
+            }
+            let (reader, format) = args.reader(input, "--format")?;
             let to = args.get("--to").unwrap_or("bed");
             if command == "convert" && to != "bed" {
                 return Err(invalid("convert supports only --to bed"));

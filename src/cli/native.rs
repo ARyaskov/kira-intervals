@@ -221,3 +221,44 @@ pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Err
         _ => unreachable!(),
     }
 }
+
+pub(super) fn bedpe(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
+    if args.has("-split") || args.get("--to").is_some_and(|format| format != "bed") {
+        return Err(invalid("BEDPE conversion supports only unsplit BED output"));
+    }
+    let ends = args.get("--ends").unwrap_or("both");
+    if !matches!(ends, "first" | "second" | "both") {
+        return Err(invalid("--ends must be first, second, or both"));
+    }
+    let mut count = 0u128;
+    let mut bases = 0u128;
+    for row in rows(args, args.input()?)? {
+        let row = row?;
+        if row.is_empty()
+            || row.starts_with('#')
+            || row.starts_with("track ")
+            || row.starts_with("browser ")
+        {
+            continue;
+        }
+        let pair = kira_intervals::formats::parse_bedpe(&row)?;
+        count += 1;
+        for (orientation, data) in [("first", pair.first), ("second", pair.second)] {
+            if let Some(end) = data {
+                bases += u128::from(end.interval.len());
+                if command == "convert" && (ends == "both" || ends == orientation) {
+                    let contig = args
+                        .aliases
+                        .as_ref()
+                        .and_then(|map| map.get(end.contig))
+                        .map_or(end.contig, String::as_str);
+                    bed(out, contig, end.interval)?;
+                }
+            }
+        }
+    }
+    if command == "stats" {
+        writeln!(out, "records\t{count}\nspan_bases\t{bases}")?;
+    }
+    Ok(())
+}

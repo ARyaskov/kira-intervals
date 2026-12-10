@@ -2,10 +2,12 @@
 
 use crate::{Error, Hardware, Interval, Record, Strand};
 use std::{
+    collections::HashMap,
     fs::File,
     io::{self, BufRead, BufReader},
     path::Path,
     str::FromStr,
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -16,6 +18,7 @@ pub enum Format {
     Gtf,
     Vcf,
     Sam,
+    Tsv,
 }
 
 impl FromStr for Format {
@@ -28,6 +31,7 @@ impl FromStr for Format {
             "gtf" => Ok(Self::Gtf),
             "vcf" => Ok(Self::Vcf),
             "sam" => Ok(Self::Sam),
+            "tsv" => Ok(Self::Tsv),
             _ => Err(invalid(format!("unsupported interval format {value:?}"))),
         }
     }
@@ -44,15 +48,36 @@ impl Format {
             .extension()
             .and_then(|suffix| suffix.to_str())
         {
-            Some("bam" | "cram" | "bcf" | "bedpe" | "tsv" | "fasta" | "fa") => Err(invalid(
-                format!("unsupported interval input {path:?}; specify --format for text inputs"),
-            )),
+            Some("bam" | "cram" | "bcf" | "bedpe" | "fasta" | "fa") => Err(invalid(format!(
+                "unsupported interval input {path:?}; specify --format for text inputs"
+            ))),
             Some("bedgraph" | "bdg") => Ok(Self::BedGraph),
             Some("gtf") => Ok(Self::Gtf),
             Some("gff" | "gff3") => Ok(Self::Gff),
             Some("vcf") => Ok(Self::Vcf),
             Some("sam") => Ok(Self::Sam),
+            Some("tsv") => Ok(Self::Tsv),
             _ => Ok(Self::Bed),
+        }
+    }
+}
+
+/// Zero-based source columns for a headerless TSV interval.
+#[derive(Clone, Copy, Debug)]
+pub struct TsvColumns {
+    pub contig: usize,
+    pub start: usize,
+    pub end: usize,
+    pub strand: Option<usize>,
+}
+
+impl Default for TsvColumns {
+    fn default() -> Self {
+        Self {
+            contig: 0,
+            start: 1,
+            end: 2,
+            strand: None,
         }
     }
 }
@@ -104,6 +129,8 @@ pub struct IntervalReader<R> {
     buffer: Vec<u8>,
     line: u64,
     max_line: usize,
+    tsv_columns: TsvColumns,
+    aliases: Option<Arc<HashMap<String, String>>>,
     finished: bool,
 }
 
@@ -116,12 +143,25 @@ impl<R: BufRead> IntervalReader<R> {
             buffer: Vec::new(),
             line: 0,
             max_line: DEFAULT_MAX_LINE,
+            tsv_columns: TsvColumns::default(),
+            aliases: None,
             finished: false,
         })
     }
 
     pub fn with_max_line(mut self, max_line: usize) -> Self {
         self.max_line = max_line;
+        self
+    }
+
+    pub fn with_tsv_columns(mut self, columns: TsvColumns) -> Self {
+        self.tsv_columns = columns;
+        self
+    }
+
+    /// Remap the match key in one lookup. The original payload is preserved.
+    pub fn with_contig_aliases(mut self, aliases: Arc<HashMap<String, String>>) -> Self {
+        self.aliases = Some(aliases);
         self
     }
 
@@ -171,7 +211,14 @@ impl<R: BufRead> IntervalReader<R> {
             {
                 return Ok(Some(Entry::Header(line.to_owned())));
             }
-            if let Some(record) = parse_record(line, self.format)? {
+            if let Some(mut record) = parse_with_columns(line, self.format, self.tsv_columns)? {
+                if let Some(name) = self
+                    .aliases
+                    .as_ref()
+                    .and_then(|aliases| aliases.get(&record.contig))
+                {
+                    record.contig.clone_from(name);
+                }
                 return Ok(Some(Entry::Record(record)));
             }
         }
@@ -238,8 +285,49 @@ fn finite_number(value: &str) -> Result<f64, Error> {
 
 /// Parse one data line. Unmapped SAM records have no genomic interval.
 pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error> {
+    parse_with_columns(line, format, TsvColumns::default())
+}
+
+fn parse_with_columns(
+    line: &str,
+    format: Format,
+    tsv_columns: TsvColumns,
+) -> Result<Option<Record>, Error> {
     if line.bytes().any(|byte| matches!(byte, 0 | b'\n' | b'\r')) {
         return Err(invalid("record contains a forbidden control character"));
+    }
+    if format == Format::Tsv {
+        let requested = [
+            Some(tsv_columns.contig),
+            Some(tsv_columns.start),
+            Some(tsv_columns.end),
+            tsv_columns.strand,
+        ];
+        let mut selected = [None; 4];
+        for (index, value) in line.split('\t').enumerate() {
+            for (slot, expected) in requested.iter().enumerate() {
+                if *expected == Some(index) {
+                    selected[slot] = Some(value);
+                }
+            }
+        }
+        let [Some(name), Some(start), Some(end), orientation] = selected else {
+            return Err(invalid(
+                "input lacks one or more requested TSV interval columns",
+            ));
+        };
+        let orientation = match (tsv_columns.strand, orientation) {
+            (None, _) => Strand::Unknown,
+            (Some(_), Some(value)) => strand(value)?,
+            (Some(_), None) => return Err(invalid("input lacks the requested TSV strand column")),
+        };
+        return make_record(
+            line,
+            name,
+            Interval::new(number(start)?, number(end)?)?,
+            orientation,
+        )
+        .map(Some);
     }
     let mut fields = line.split('\t');
     let mut columns = [""; 12];
@@ -255,6 +343,7 @@ pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error>
         Format::Gff | Format::Gtf => 9,
         Format::Vcf => 8,
         Format::Sam => 11,
+        Format::Tsv => unreachable!(),
     };
     if count < required {
         return Err(invalid(format!(
@@ -331,18 +420,28 @@ pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error>
             };
             (columns[2], Interval::new(start, end)?, direction)
         }
+        Format::Tsv => unreachable!(),
     };
+    make_record(line, contig, interval, strand).map(Some)
+}
+
+fn make_record(
+    line: &str,
+    contig: &str,
+    interval: Interval,
+    strand: Strand,
+) -> Result<Record, Error> {
     if contig.is_empty() || contig.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return Err(invalid(
             "contig must be nonempty and contain no ASCII whitespace",
         ));
     }
-    Ok(Some(Record {
+    Ok(Record {
         contig: contig.to_owned(),
         interval,
         strand,
         payload: line.to_owned(),
-    }))
+    })
 }
 
 fn bed_blocks(
@@ -445,6 +544,68 @@ pub fn split_blocks(record: &Record, format: Format) -> Result<Vec<Interval>, Er
         return Ok(cigar(text, record.interval.start(), true)?.1);
     }
     Ok(vec![record.interval])
+}
+
+/// One mapped end of a BEDPE record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PairedEnd<'a> {
+    pub contig: &'a str,
+    pub interval: Interval,
+    pub strand: Strand,
+}
+
+/// Both ends and the unchanged BEDPE payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PairedRecord<'a> {
+    pub first: Option<PairedEnd<'a>>,
+    pub second: Option<PairedEnd<'a>>,
+    pub payload: &'a str,
+}
+
+/// Parse a BEDPE data row without flattening its endpoints.
+///
+/// The conventional unmapped sentinel is `.\t-1\t-1`. Strands are optional.
+pub fn parse_bedpe(line: &str) -> Result<PairedRecord<'_>, Error> {
+    if line.bytes().any(|byte| matches!(byte, 0 | b'\n' | b'\r')) {
+        return Err(invalid(
+            "BEDPE record contains a forbidden control character",
+        ));
+    }
+    let mut fields = line.split('\t');
+    let coordinates: [&str; 6] = std::array::from_fn(|_| fields.next().unwrap_or(""));
+    if coordinates.contains(&"") {
+        return Err(invalid("BEDPE requires six nonempty coordinate fields"));
+    }
+    let first_strand = fields.nth(2).map(strand).transpose()?.unwrap_or_default();
+    let second_strand = fields.next().map(strand).transpose()?.unwrap_or_default();
+    fn endpoint<'a>(
+        contig: &'a str,
+        start: &str,
+        end: &str,
+        strand: Strand,
+    ) -> Result<Option<PairedEnd<'a>>, Error> {
+        if [contig, start, end] == [".", "-1", "-1"] {
+            return Ok(None);
+        }
+        if contig == "." || contig.bytes().any(|byte| byte.is_ascii_whitespace()) {
+            return Err(invalid("invalid BEDPE contig"));
+        }
+        Ok(Some(PairedEnd {
+            contig,
+            interval: Interval::new(number(start)?, number(end)?)?,
+            strand,
+        }))
+    }
+    Ok(PairedRecord {
+        first: endpoint(coordinates[0], coordinates[1], coordinates[2], first_strand)?,
+        second: endpoint(
+            coordinates[3],
+            coordinates[4],
+            coordinates[5],
+            second_strand,
+        )?,
+        payload: line,
+    })
 }
 
 #[cfg(test)]

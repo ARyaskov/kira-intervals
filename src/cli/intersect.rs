@@ -117,6 +117,7 @@ enum Plan {
     Endpoint,
     Sweep,
     Persistent,
+    External,
 }
 
 fn plan(args: &Args) -> Result<Plan, Error> {
@@ -127,8 +128,10 @@ fn plan(args: &Args) -> Result<Plan, Error> {
             .any(|name| args.has(name));
     let persistent = args.has("--index");
     let sorted = args.has("-sorted");
-    if args.has("-g") && !sorted {
-        return Err(invalid("intersect -g requires -sorted"));
+    if args.has("-g") && !sorted && args.get("--algorithm") != Some("external") {
+        return Err(invalid(
+            "intersect -g requires -sorted or --algorithm external",
+        ));
     }
     match args.get("--algorithm").unwrap_or("auto") {
         "auto" if persistent => Ok(Plan::Persistent),
@@ -138,6 +141,7 @@ fn plan(args: &Args) -> Result<Plan, Error> {
         "indexed" if persistent && !sorted => Ok(Plan::Persistent),
         "endpoint" if eligible && !persistent && !sorted => Ok(Plan::Endpoint),
         "sweep" if sorted && !persistent => Ok(Plan::Sweep),
+        "external" if !persistent && !sorted => Ok(Plan::External),
         algorithm => Err(invalid(format!(
             "algorithm {algorithm:?} is incompatible with these options"
         ))),
@@ -258,7 +262,7 @@ impl Mode {
 pub(super) fn write_null(out: Output<'_>, format: Format, width: usize) -> Result<(), Error> {
     let (negative, minimum): (&[usize], usize) = match format {
         Format::Bed if width >= 5 => (&[1, 2, 4], 3),
-        Format::Bed | Format::BedGraph | Format::Sam => (&[1, 2], 3),
+        Format::Bed | Format::BedGraph | Format::Sam | Format::Tsv => (&[1, 2], 3),
         Format::Gff | Format::Gtf => (&[3, 4], 9),
         Format::Vcf => (&[1], 8),
     };
@@ -327,8 +331,11 @@ pub(super) fn run(
     let filter = Filter::new(args)?;
     let mode = Mode::new(args)?;
     let plan = plan(args)?;
-    if args.has("-sortout") && plan == Plan::Sweep {
-        return Err(invalid("-sortout with -sorted is unsupported"));
+    if args.has("-sortout") && matches!(plan, Plan::Sweep | Plan::External) {
+        return Err(invalid("-sortout requires indexed text inputs"));
+    }
+    if args.has("--tmp-dir") && plan != Plan::External {
+        return Err(invalid("intersect --tmp-dir requires --algorithm external"));
     }
     if explain {
         let selected = match plan {
@@ -336,6 +343,7 @@ pub(super) fn run(
             Plan::Endpoint => "endpoint",
             Plan::Sweep => "sweep",
             Plan::Persistent => "persistent",
+            Plan::External => "external",
         };
         let bytes = |path: &str| {
             std::fs::metadata(path)
@@ -357,6 +365,9 @@ pub(super) fn run(
         return Ok(());
     }
 
+    if plan == Plan::External {
+        return external_join(args, backend, out);
+    }
     let contig_order = if args.has("-g") {
         Some(std::sync::Arc::new(
             super::operations::genome(args)?
@@ -425,7 +436,7 @@ pub(super) fn run(
                 }
                 sweeps.push(sweep);
             }
-            Plan::Persistent => unreachable!(),
+            Plan::Persistent | Plan::External => unreachable!(),
         }
     }
     let persistent = args
@@ -511,6 +522,7 @@ pub(super) fn run(
                     });
                     result?;
                 }
+                Plan::External => unreachable!(),
                 Plan::Persistent => {
                     for hit in persistent.as_ref().unwrap().query(&a.contig, a.interval) {
                         let b = Record {
@@ -530,4 +542,92 @@ pub(super) fn run(
         sweep.finish()?;
     }
     Ok(())
+}
+
+fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), Error> {
+    if args
+        .get("-g")
+        .is_some_and(|path| matches!(path, "-" | "stdin"))
+    {
+        return Err(invalid(
+            "external intersection requires a reusable file for -g",
+        ));
+    }
+    let mut temporary = tempfile::Builder::new();
+    temporary.prefix("kira-intersect-");
+    let directory = match args.get("--tmp-dir") {
+        Some(path) => temporary.tempdir_in(path)?,
+        None => temporary.tempdir()?,
+    };
+    let mut sorted = args.clone();
+    sorted.values.remove("--tmp-dir");
+    sorted.values.remove("--a-format");
+    sorted.values.remove("--b-format");
+    sorted.values.remove("--format");
+    sorted
+        .values
+        .insert("--algorithm".into(), vec!["sweep".into()]);
+    sorted.switches.insert("-sorted".into());
+    let paths = args.list("-b");
+    if sorted.switches.remove("-filenames") {
+        sorted.values.insert("-names".into(), paths.to_vec());
+    }
+
+    let spool = |side, path, number, header| -> Result<String, Error> {
+        let format: Format = args
+            .get(side)
+            .or_else(|| args.get("--format"))
+            .map_or_else(|| Format::infer(path), str::parse)?;
+        let extension = match format {
+            Format::Bed => "bed",
+            Format::BedGraph => "bedgraph",
+            Format::Gff => "gff",
+            Format::Gtf => "gtf",
+            Format::Vcf => "vcf",
+            Format::Sam => "sam",
+            Format::Tsv => "tsv",
+        };
+        let file = directory.path().join(format!("{number}.{extension}"));
+        let mut sink = std::io::BufWriter::new(std::fs::File::create(&file)?);
+        let mut options = Args {
+            switches: BTreeSet::new(),
+            values: BTreeMap::from([
+                ("-i".into(), vec![path.to_owned()]),
+                ("--format".into(), vec![extension.into()]),
+                ("--algorithm".into(), vec!["external".into()]),
+            ]),
+            aliases: args.aliases.clone(),
+            tsv_columns: args.tsv_columns,
+        };
+        for key in ["-g", "--tmp-dir", "--memory-limit", "--buffer-size"] {
+            if let Some(value) = args.get(key) {
+                options.values.insert(key.into(), vec![value.to_owned()]);
+            }
+        }
+        if header {
+            options.switches.insert("-header".into());
+        }
+        super::sort::run(&options, &mut sink)?;
+        sink.flush()?;
+        file.into_os_string()
+            .into_string()
+            .map_err(|_| invalid("temporary directory path must be valid UTF-8"))
+    };
+
+    sorted.values.insert(
+        "-a".into(),
+        vec![spool(
+            "--a-format",
+            args.require("-a")?,
+            0,
+            args.has("-header"),
+        )?],
+    );
+    let inputs = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| spool("--b-format", path.as_str(), index + 1, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    sorted.values.insert("-b".into(), inputs);
+    run(&sorted, backend, false, out)
 }
