@@ -13,15 +13,16 @@ fn framed_mode_marks_empty_queries_and_preserves_completed_rows_on_failure() {
             .output()
             .unwrap()
     };
-    {
-        let options = vec!["index", "-i", "a.bed", "--output", "index"];
+    for flag in [None, Some("--sectioned")] {
+        let mut options = vec!["index", "-i", "a.bed", "--output", "index"];
+        options.extend(flag);
         let built = run(&options);
         assert!(
             built.status.success(),
             "{}",
             String::from_utf8_lossy(&built.stderr)
         );
-        let options = vec![
+        let mut options = vec![
             "batch",
             "--index",
             "index",
@@ -29,6 +30,7 @@ fn framed_mode_marks_empty_queries_and_preserves_completed_rows_on_failure() {
             "jobs",
             "--framed",
         ];
+        options.extend(flag);
         let output = run(&options);
         assert!(!output.status.success());
         assert_eq!(output.stdout, b"x\thit\tc\t1\t3\nx\tcomplete\ny\tcomplete\nz\tcount\t0\nz\tcomplete\nw\texists\t0\nw\tcomplete\n");

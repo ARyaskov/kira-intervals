@@ -116,7 +116,7 @@ fn schema(command: &str) -> Option<Schema> {
         ),
         "groupby" => ("-i -g -c -o", "-inheader -outheader", ""),
         "expand" => ("-i -c", "", ""),
-        "batch" => ("--index --manifest", "--framed", ""),
+        "batch" => ("--index --manifest", "--sectioned --framed", ""),
         "getfasta" => (
             "-fi -bed -fo --verify-reference",
             "-s -name -name+ -nameOnly -split -tab -bedOut -fullHeader -rna",
@@ -136,7 +136,7 @@ fn schema(command: &str) -> Option<Schema> {
             "-bams",
         ),
         "index" => (
-            "-i --input --output --assembly",
+            "-i --input --output --assembly --section-page-bytes",
             "--compact --sectioned",
             "",
         ),
@@ -863,6 +863,26 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             {
                 return Err(invalid("index output must differ from input"));
             }
+            let page_bytes = args
+                .get("--section-page-bytes")
+                .map(|text| {
+                    if !args.has("--sectioned")
+                        || args.has("-sorted")
+                        || args.has("--algorithm")
+                        || args.has("--tmp-dir")
+                    {
+                        return Err(invalid(
+                            "--section-page-bytes requires a standard --sectioned build",
+                        ));
+                    }
+                    text.parse::<usize>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| {
+                            invalid("--section-page-bytes requires a positive byte count")
+                        })
+                })
+                .transpose()?;
             let (records, format, fingerprint) = native::index_input(args, input)?;
             let mut builder = IndexBuilder::new()
                 .with_source(input)
@@ -879,7 +899,9 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             if let Some(assembly) = &assembly {
                 builder = builder.with_assembly(assembly);
             }
-            if args.has("--sectioned") {
+            if let Some(bytes) = page_bytes {
+                builder.build_paged(output, &records, bytes)
+            } else if args.has("--sectioned") {
                 builder.build_sectioned(output, &records)
             } else {
                 builder.build(output, &records)

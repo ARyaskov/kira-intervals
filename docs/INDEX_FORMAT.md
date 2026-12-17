@@ -239,8 +239,7 @@ for them separately.
 
 The block size depends on the number of records on a contig. A regional
 query still reads the entire selected contig. Section containers use a
-separate magic value, so older readers reject them. Use a regular KINT for
-indexed joins or batch manifests.
+separate magic value, so older readers reject them. Use a regular KINT for indexed joins.
 
 ### Section container encoding
 
@@ -272,3 +271,10 @@ result or borrowed hit. Complete marks the end of every successful
 request, including zero-hit queries. A consumer error stops processing
 immediately. Previously delivered events remain visible. The version 1
 CLI manifest retains its original tabular format and omits Complete.
+
+Use `batch --index variants.ksec --sectioned --manifest queries.tsv` to
+query a sectioned container in manifest order. Visited contigs are validated
+and cached within the command's managed budget. The cache evicts the least
+recently used sections before loading another contig. Missing contigs
+produce zero counts and no hits. Use `inspect --sectioned` to validate
+sections that a particular batch does not visit.

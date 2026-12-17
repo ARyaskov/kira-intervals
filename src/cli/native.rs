@@ -248,6 +248,9 @@ pub(super) fn batch_event(
 }
 
 fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    if args.has("--sectioned") {
+        return super::sectioned::batch(args, out);
+    }
     let start = std::time::Instant::now();
     let index = PersistentIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
     let open = start.elapsed();
