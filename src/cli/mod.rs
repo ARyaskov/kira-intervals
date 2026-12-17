@@ -106,7 +106,7 @@ fn schema(command: &str) -> Option<Schema> {
             "-split -s -S -r -D -F -p --bedtools --primary-only --exclude-secondary --exclude-supplementary",
             "-bams",
         ),
-        "index" => ("-i --input --output --assembly", "", ""),
+        "index" => ("-i --input --output --assembly", "--compact", ""),
         "query" => ("--index --region", "--bed", ""),
         "inspect" => ("--index --verify-source", "", ""),
         "validate" | "stats" => ("-i --input", "", ""),
@@ -623,6 +623,9 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 .with_source(input)
                 .with_format(format)
                 .with_fingerprint(fingerprint);
+            if !args.has("--compact") {
+                builder = builder.with_endpoints();
+            }
             let assembly = args.references.assembly()?;
             if let Some(assembly) = &assembly {
                 builder = builder.with_assembly(assembly);

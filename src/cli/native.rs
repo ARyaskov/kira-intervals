@@ -195,12 +195,12 @@ fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
             return Err(invalid("batch operation ID is empty"));
         }
         let (contig, span) = parse_region(region)?;
-        let mut hits = index.query(keys.lookup(args.references.canonical(contig)), span);
+        let key = keys.lookup(args.references.canonical(contig));
         match *operation {
-            "count" => writeln!(out, "{id}\t{}", hits.count())?,
-            "exists" => writeln!(out, "{id}\t{}", u8::from(hits.next().is_some()))?,
+            "count" => writeln!(out, "{id}\t{}", index.count(key, span))?,
+            "exists" => writeln!(out, "{id}\t{}", u8::from(index.exists(key, span)))?,
             "query" => {
-                for hit in hits {
+                for hit in index.query(key, span) {
                     writeln!(out, "{id}\t{}", hit.payload)?;
                 }
             }

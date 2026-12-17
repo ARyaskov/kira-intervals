@@ -195,7 +195,7 @@ impl Mode {
         out: Output<'_>,
         a: &Record,
         a_format: Format,
-        b: &Record,
+        b: (Interval, &str),
         length: u64,
         database: Option<&DatabaseMeta>,
     ) -> Result<(), Error> {
@@ -207,7 +207,7 @@ impl Mode {
         } else {
             let overlap = a
                 .interval
-                .intersection(b.interval)
+                .intersection(b.0)
                 .ok_or_else(|| invalid("inconsistent overlap"))?;
             write_clipped(out, a, a_format, overlap)?;
         }
@@ -215,7 +215,7 @@ impl Mode {
             if let Some(database) = database {
                 write!(out, "\t{}", database.label)?;
             }
-            write!(out, "\t{}", b.payload)?;
+            write!(out, "\t{}", b.1)?;
         }
         if self.overlap {
             write!(out, "\t{length}")?;
@@ -500,7 +500,7 @@ pub(super) fn run(
                         out,
                         &a,
                         a_format,
-                        row,
+                        (row.interval, &row.payload),
                         length,
                         (metadata.len() > 1).then_some(database),
                     )?;
@@ -517,7 +517,7 @@ pub(super) fn run(
                         out,
                         &a,
                         a_format,
-                        b,
+                        (b.interval, &b.payload),
                         length,
                         (metadata.len() > 1).then_some(database),
                     )?;
@@ -538,18 +538,33 @@ pub(super) fn run(
                 }
                 Plan::External => unreachable!(),
                 Plan::Persistent => {
-                    for hit in persistent
-                        .as_ref()
-                        .unwrap()
-                        .query(keys.as_ref().unwrap().lookup(&a.contig), a.interval)
-                    {
-                        let b = Record {
-                            contig: hit.contig.to_owned(),
-                            interval: hit.interval,
-                            strand: hit.strand,
-                            payload: hit.payload.to_owned(),
-                        };
-                        visit(&b)?;
+                    let index = persistent.as_ref().unwrap();
+                    let key = keys.as_ref().unwrap().lookup(&a.contig);
+                    let unfiltered = !filter.same
+                        && !filter.opposite
+                        && filter.min_a == 0.0
+                        && filter.min_b == 0.0;
+                    if unfiltered && (mode.total || mode.per_file) {
+                        counts[id] = index.count(key, a.interval);
+                    } else if unfiltered && (mode.presence || mode.absence) {
+                        counts[id] = usize::from(index.exists(key, a.interval));
+                    } else {
+                        for hit in index.overlapping(key, a.interval) {
+                            let length = a.interval.intersection(hit.interval).unwrap().len();
+                            if !filter.strand_matches(a.strand, hit.strand())
+                                || !filter.fractions(length, a.interval.len(), hit.interval.len())
+                            {
+                                continue;
+                            }
+                            counts[id] += 1;
+                            if mode.presence || mode.absence {
+                                break;
+                            }
+                            if !mode.total && !mode.per_file {
+                                let payload = if mode.wb { hit.payload() } else { "" };
+                                mode.hit(out, &a, a_format, (hit.interval, payload), length, None)?;
+                            }
+                        }
                     }
                 }
             }

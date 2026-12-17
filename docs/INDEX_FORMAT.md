@@ -1,4 +1,4 @@
-# KINT versions 1 and 2
+# KINT versions 1, 2 and 3
 
 A KINT file stores immutable, exact-contig interval queries over zero-based,
 half-open ranges. Coordinates use unsigned 64-bit integers. The writer retains
@@ -23,7 +23,7 @@ The first 96 bytes of the header have the following fields.
 | Offset | Width | Field |
 | ---: | ---: | --- |
 | 0 | 8 | Magic bytes `4b 49 4e 54 0d 0a 1a 0a` |
-| 8 | 2 | Version, 1 without source schema or 2 with source schema |
+| 8 | 2 | Version, 1 without schema, 2 with schema, 3 with endpoints |
 | 10 | 1 | Encoding marker, currently 1 for little-endian |
 | 11 | 1 | Coordinate width in bytes, currently 8 |
 | 12 | 1 | Index layout, currently 1 for the median tree |
@@ -31,9 +31,9 @@ The first 96 bytes of the header have the following fields.
 | 14 | 2 | Reserved, zero |
 | 16 | 8 | Contig count |
 | 24 | 8 | Record count |
-| 32 | 8 | Directory offset, 96 in version 1 or 104 in version 2 |
+| 32 | 8 | Directory offset, 96 in version 1 or 104 in versions 2 and 3 |
 | 40 | 8 | Record offset, equal to directory offset plus 32 times contig count |
-| 48 | 8 | Text offset, equal to record offset plus 40 times record count |
+| 48 | 8 | Text offset, equal to record offset plus 40 times record count (56 times in version 3) |
 | 56 | 8 | Text length in bytes |
 | 64 | 8 | Assembly identity length in bytes |
 | 72 | 8 | Source provenance label length in bytes |
@@ -53,12 +53,12 @@ Version 2 adds these checksummed fields before the contig directory.
 | 100 | 4 | Shared number of tab-separated fields in source payloads. Zero denotes mixed widths or an index with no records. |
 
 The reader checks the declared field count against the stored payloads.
-The library reader supports both versions. The library builder writes version 1
+The library reader supports all three versions. The library builder writes version 1
 by default for consumers using older readers, and version 2 when configured
-with `with_format`. The CLI `index` writes version 2. To use an indexed
+with `with_format`. The CLI writes version 3 by default. Use `index --compact` to produce version 2 for older readers. To use an indexed
 database for `intersect -wao` or `-loj`, build an index with a fixed-width
-schema from the original source. Both versions support query and count
-operations. Version 1 readers reject version 2 indexes.
+schema from the original source. All versions support query and count
+operations. Older readers reject newer versions.
 
 ### Contig directory
 
@@ -146,3 +146,17 @@ and any embedded GFF3 FASTA section. Use
 `inspect --index FILE --verify-source ORIGINAL` to check a local file.
 A matching fingerprint covers the bytes only. Aliases, coordinate policies
 and other parser options are separate inputs to reproducibility.
+
+## Version 3 endpoints
+
+The header extends version 2 with version number 3. Zero schema bytes
+indicate unavailable schema information for library writers. Enable this
+layout through IndexBuilder::with_endpoints. Readers still accept v1 and v2.
+
+Between records and text, each contig of N records has N sorted starts
+followed by N sorted ends (little-endian u64). Both arrays exclude empty
+intervals and use u64::MAX padding. The arrays cost 16 bytes per record.
+Opening verifies these arrays against the actual records using a scratch
+vector up to eight bytes per record of the largest contig and a sort of
+its ends. An unfiltered count then uses two binary searches. For one-off
+or space-sensitive workloads the compact layout avoids this extra work.

@@ -14,6 +14,8 @@ use crate::{Error, Interval, Record, Strand, formats::Format};
 const MAGIC: &[u8; 8] = b"KINT\r\n\x1a\n";
 const VERSION_WITHOUT_SCHEMA: u16 = 1;
 const VERSION_WITH_SCHEMA: u16 = 2;
+const VERSION_WITH_ENDPOINTS: u16 = 3;
+const ENDPOINT_WIDTH: usize = 16;
 const HEADER_SIZE: usize = 96;
 const SCHEMA_HEADER_SIZE: usize = 104;
 const DIRECTORY_ROW_SIZE: usize = 32;
@@ -61,6 +63,7 @@ pub struct IndexBuilder<'a> {
     source: &'a str,
     fingerprint: Option<SourceFingerprint>,
     format: Option<Format>,
+    endpoints: bool,
 }
 
 impl<'a> IndexBuilder<'a> {
@@ -84,9 +87,15 @@ impl<'a> IndexBuilder<'a> {
     }
 
     /// Store the source text format and the common tab-separated payload width.
-    /// Without this option, the writer emits a version 1 index.
+    /// By itself, this option selects version 2.
     pub fn with_format(mut self, format: Format) -> Self {
         self.format = Some(format);
+        self
+    }
+
+    /// Store sorted endpoints for logarithmic unfiltered counts and select version 3.
+    pub fn with_endpoints(mut self) -> Self {
+        self.endpoints = true;
         self
     }
 
@@ -136,12 +145,20 @@ impl<'a> IndexBuilder<'a> {
                 observe_width(&mut width, &record.payload);
             }
         }
-        let (version, header_size) = if self.format.is_some() {
+        let (version, header_size) = if self.endpoints {
+            (VERSION_WITH_ENDPOINTS, SCHEMA_HEADER_SIZE)
+        } else if self.format.is_some() {
             (VERSION_WITH_SCHEMA, SCHEMA_HEADER_SIZE)
         } else {
             (VERSION_WITHOUT_SCHEMA, HEADER_SIZE)
         };
-        let layout = Layout::new(header_size, groups.len(), sorted.len(), text_len)?;
+        let layout = Layout::new(
+            header_size,
+            groups.len(),
+            sorted.len(),
+            text_len,
+            self.endpoints,
+        )?;
 
         let mut maxima = Vec::new();
         maxima
@@ -213,6 +230,31 @@ impl<'a> IndexBuilder<'a> {
                 checked.write(&row)?;
                 text_offset += record.payload.len();
             }
+            if self.endpoints {
+                let mut ends = Vec::new();
+                for (_, range) in &groups {
+                    ends.clear();
+                    ends.try_reserve_exact(range.len())
+                        .map_err(|_| invalid("could not allocate sorted ends"))?;
+                    for (_, record) in &sorted[range.clone()] {
+                        if !record.interval.is_empty() {
+                            checked.write(&record.interval.start().to_le_bytes())?;
+                            ends.push(record.interval.end());
+                        }
+                    }
+                    let padding = range.len() - ends.len();
+                    for _ in 0..padding {
+                        checked.write(&u64::MAX.to_le_bytes())?;
+                    }
+                    ends.sort_unstable();
+                    for end in &ends {
+                        checked.write(&end.to_le_bytes())?;
+                    }
+                    for _ in 0..padding {
+                        checked.write(&u64::MAX.to_le_bytes())?;
+                    }
+                }
+            }
             checked.write(self.assembly.as_bytes())?;
             checked.write(self.source.as_bytes())?;
             for (name, _) in groups {
@@ -269,6 +311,7 @@ struct Layout {
     records: usize,
     text: usize,
     text_len: usize,
+    endpoints: Option<usize>,
     size: usize,
 }
 
@@ -278,14 +321,21 @@ impl Layout {
         contigs: usize,
         records: usize,
         text_len: usize,
+        endpoints: bool,
     ) -> Result<Self, Error> {
         let records_offset = add(directory, multiply(contigs, DIRECTORY_ROW_SIZE)?)?;
-        let text = add(records_offset, multiply(records, RECORD_ROW_SIZE)?)?;
+        let end_records = add(records_offset, multiply(records, RECORD_ROW_SIZE)?)?;
+        let text = if endpoints {
+            add(end_records, multiply(records, ENDPOINT_WIDTH)?)?
+        } else {
+            end_records
+        };
         Ok(Self {
             directory,
             records: records_offset,
             text,
             text_len,
+            endpoints: endpoints.then_some(end_records),
             size: add(text, text_len)?,
         })
     }
@@ -411,6 +461,28 @@ pub struct IntervalRef<'a> {
     pub payload: &'a str,
 }
 
+/// An overlapping record with lazily accessed payload and contig name.
+#[derive(Clone, Copy)]
+pub struct IndexHit<'a> {
+    index: &'a PersistentIndex,
+    contig: &'a [u8],
+    row: &'a [u8],
+    pub interval: Interval,
+}
+
+impl<'a> IndexHit<'a> {
+    pub fn strand(self) -> Strand {
+        decode_strand(self.row[36]).expect("strand validated when opening the index")
+    }
+
+    pub fn payload(self) -> &'a str {
+        self.index.text(
+            read_u64(self.row, 24) as usize,
+            read_u32(self.row, 32) as usize,
+        )
+    }
+}
+
 impl PersistentIndex {
     /// Opens a validated in-memory snapshot of a regular file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -510,12 +582,25 @@ impl PersistentIndex {
         contig: &str,
         interval: Interval,
     ) -> impl Iterator<Item = IntervalRef<'a>> + use<'a> {
+        self.overlapping(contig, interval).map(|hit| IntervalRef {
+            contig: hit.index.contig_name(hit.contig),
+            interval: hit.interval,
+            strand: hit.strand(),
+            payload: hit.payload(),
+        })
+    }
+
+    /// Iterate geometry in query order, borrowing text only on demand.
+    pub fn overlapping<'a>(
+        &'a self,
+        contig: &str,
+        interval: Interval,
+    ) -> impl Iterator<Item = IndexHit<'a>> + use<'a> {
         let directory = (!interval.is_empty())
             .then(|| self.find_contig(contig))
             .flatten();
-        let (contig, current) = directory.map_or(("", 0..0), |row| {
-            (self.contig_name(row), self.contig_records(row))
-        });
+        let (contig, current) =
+            directory.map_or((&[][..], 0..0), |row| (row, self.contig_records(row)));
         Query {
             index: self,
             contig,
@@ -526,6 +611,40 @@ impl PersistentIndex {
         }
     }
 
+    /// Visit overlapping records in query order. Break to stop visiting early.
+    pub fn visit<B>(
+        &self,
+        contig: &str,
+        interval: Interval,
+        mut visitor: impl FnMut(IndexHit<'_>) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        for hit in self.overlapping(contig, interval) {
+            visitor(hit)?;
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// Count overlapping nonempty records. Version 3 uses two endpoint searches.
+    pub fn count(&self, contig: &str, interval: Interval) -> usize {
+        if interval.is_empty() {
+            return 0;
+        }
+        if self.layout.endpoints.is_none() {
+            return self.overlapping(contig, interval).count();
+        }
+        let Some(row) = self.find_contig(contig) else {
+            return 0;
+        };
+        let (starts, ends) = self.endpoint_bytes(self.contig_records(row));
+        partition_endpoints(starts, |start| start < interval.end())
+            - partition_endpoints(ends, |end| end <= interval.start())
+    }
+
+    /// Stop at the first overlapping record without reading its payload.
+    pub fn exists(&self, contig: &str, interval: Interval) -> bool {
+        self.overlapping(contig, interval).next().is_some()
+    }
+
     fn validate(storage: Storage) -> Result<Self, Error> {
         let bytes = storage.as_ref();
         if bytes.len() < HEADER_SIZE || &bytes[..8] != MAGIC {
@@ -534,15 +653,19 @@ impl PersistentIndex {
         let version = u16::from_le_bytes(bytes[8..10].try_into().expect("two bytes"));
         let (header_size, schema) = match version {
             VERSION_WITHOUT_SCHEMA => (HEADER_SIZE, None),
-            VERSION_WITH_SCHEMA => {
+            VERSION_WITH_SCHEMA | VERSION_WITH_ENDPOINTS => {
                 if bytes.len() < SCHEMA_HEADER_SIZE || bytes[97..100] != [0; 3] {
                     return Err(invalid("truncated or invalid schema header"));
                 }
-                let format = decode_format(bytes[96])?;
-                (
-                    SCHEMA_HEADER_SIZE,
-                    Some((format, read_u32(bytes, 100) as usize)),
-                )
+                if version == VERSION_WITH_ENDPOINTS && bytes[96..104] == [0; 8] {
+                    (SCHEMA_HEADER_SIZE, None)
+                } else {
+                    let format = decode_format(bytes[96])?;
+                    (
+                        SCHEMA_HEADER_SIZE,
+                        Some((format, read_u32(bytes, 100) as usize)),
+                    )
+                }
             }
             _ => return Err(invalid("unsupported format version")),
         };
@@ -554,7 +677,13 @@ impl PersistentIndex {
         }
         let contigs = read_size(bytes, 16)?;
         let records = read_size(bytes, 24)?;
-        let layout = Layout::new(header_size, contigs, records, read_size(bytes, 56)?)?;
+        let layout = Layout::new(
+            header_size,
+            contigs,
+            records,
+            read_size(bytes, 56)?,
+            version == VERSION_WITH_ENDPOINTS,
+        )?;
         if read_size(bytes, 32)? != layout.directory
             || read_size(bytes, 40)? != layout.records
             || read_size(bytes, 48)? != layout.text
@@ -629,6 +758,7 @@ impl PersistentIndex {
             return Err(invalid("contig record ranges do not cover all records"));
         }
 
+        let mut ends = Vec::new();
         for index in 0..self.contigs {
             let row = self.directory_row(index);
             let range = self.contig_records(row);
@@ -654,6 +784,9 @@ impl PersistentIndex {
                     return Err(invalid("nonzero reserved record bytes"));
                 }
             }
+            if self.layout.endpoints.is_some() {
+                self.validate_endpoints(range.clone(), &mut ends)?;
+            }
             self.validate_maxima(range)?;
         }
         if text_offset != self.layout.text_len {
@@ -665,6 +798,50 @@ impl PersistentIndex {
             return Err(invalid("source field count does not match record payloads"));
         }
         Ok(())
+    }
+
+    fn validate_endpoints(&self, range: Range<usize>, ends: &mut Vec<u64>) -> Result<(), Error> {
+        let (starts_bytes, ends_bytes) = self.endpoint_bytes(range.clone());
+        let mut starts = starts_bytes.as_chunks::<8>().0.iter();
+        ends.clear();
+        ends.try_reserve_exact(range.len())
+            .map_err(|_| invalid("could not allocate endpoint validation scratch space"))?;
+        for id in range {
+            let record = self.record_row(id);
+            let start = read_u64(record, 0);
+            let end = read_u64(record, 8);
+            if start != end {
+                if starts.next().map(|bytes| read_u64(bytes, 0)) != Some(start) {
+                    return Err(invalid("sorted start does not match indexed records"));
+                }
+                ends.push(end);
+            }
+        }
+        if starts.any(|bytes| read_u64(bytes, 0) != u64::MAX) {
+            return Err(invalid("invalid start endpoint padding"));
+        }
+        ends.sort_unstable();
+        if !ends_bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|bytes| read_u64(bytes, 0))
+            .eq(ends
+                .iter()
+                .copied()
+                .chain(std::iter::repeat(u64::MAX))
+                .take(ends_bytes.len() / 8))
+        {
+            return Err(invalid("sorted ends do not match indexed records"));
+        }
+        Ok(())
+    }
+
+    fn endpoint_bytes(&self, range: Range<usize>) -> (&[u8], &[u8]) {
+        let base = self.layout.endpoints.expect("version 3 endpoint section");
+        self.storage.as_ref()
+            [base + range.start * ENDPOINT_WIDTH..base + range.end * ENDPOINT_WIDTH]
+            .split_at(range.len() * 8)
     }
 
     fn validate_maxima(&self, range: Range<usize>) -> Result<u64, Error> {
@@ -708,8 +885,11 @@ impl PersistentIndex {
 
     fn text(&self, offset: usize, length: usize) -> &str {
         let start = self.layout.text + offset;
-        std::str::from_utf8(&self.storage.as_ref()[start..start + length])
-            .expect("text validated when opening the index")
+        let bytes = &self.storage.as_ref()[start..start + length];
+        // SAFETY: Validation checked UTF-8 for this exact directory, metadata, or
+        // payload slice. Buffered storage is private and mapped storage requires
+        // an immutable underlying file.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
     }
 
     fn contig_name(&self, row: &[u8]) -> &str {
@@ -736,6 +916,19 @@ impl PersistentIndex {
     }
 }
 
+fn partition_endpoints(bytes: &[u8], predicate: impl Fn(u64) -> bool) -> usize {
+    let mut range = 0..bytes.len() / 8;
+    while !range.is_empty() {
+        let mid = midpoint(&range);
+        if predicate(read_u64(bytes, 8 * mid)) {
+            range.start = mid + 1;
+        } else {
+            range.end = mid;
+        }
+    }
+    range.start
+}
+
 fn file_size(file: &File) -> Result<usize, Error> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -751,7 +944,7 @@ fn file_size(file: &File) -> Result<usize, Error> {
 
 struct Query<'a> {
     index: &'a PersistentIndex,
-    contig: &'a str,
+    contig: &'a [u8],
     interval: Interval,
     current: Range<usize>,
     stack: [(usize, usize); usize::BITS as usize],
@@ -759,7 +952,7 @@ struct Query<'a> {
 }
 
 impl<'a> Iterator for Query<'a> {
-    type Item = IntervalRef<'a>;
+    type Item = IndexHit<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -782,14 +975,11 @@ impl<'a> Iterator for Query<'a> {
             let interval = Interval::new(read_u64(row, 0), read_u64(row, 8))
                 .expect("coordinates validated when opening the index");
             if interval.overlaps(self.interval) {
-                return Some(IntervalRef {
+                return Some(IndexHit {
+                    index: self.index,
                     contig: self.contig,
+                    row,
                     interval,
-                    strand: decode_strand(row[36])
-                        .expect("strand validated when opening the index"),
-                    payload: self
-                        .index
-                        .text(read_u64(row, 24) as usize, read_u32(row, 32) as usize),
                 });
             }
         }
