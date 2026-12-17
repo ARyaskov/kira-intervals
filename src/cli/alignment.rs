@@ -296,6 +296,42 @@ fn validate_bin(span: Interval) -> Result<(), Error> {
     Ok(())
 }
 
+enum Assignment {
+    All,
+    None,
+    Fractional,
+}
+
+impl Assignment {
+    fn parse(args: &Args) -> Result<Self, Error> {
+        let policy = match args.get("--assignment") {
+            None | Some("all") => Self::All,
+            Some("none") => Self::None,
+            Some("fractional") => Self::Fractional,
+            _ => return Err(invalid("--assignment expects all, none or fractional")),
+        };
+        if args.has("--bedtools") && !matches!(policy, Self::All) {
+            return Err(invalid("--bedtools requires --assignment all"));
+        }
+        Ok(policy)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FractionalCount {
+    sum: f64,
+    correction: f64,
+}
+
+impl FractionalCount {
+    fn add(&mut self, weight: f64) {
+        let corrected = weight - self.correction;
+        let next = self.sum + corrected;
+        self.correction = (next - self.sum) - corrected;
+        self.sum = next;
+    }
+}
+
 pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let regions_path = args.require("-bed")?;
     let paths = args.list("-bams");
@@ -309,6 +345,7 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let split = args.has("-split");
     let reciprocal = args.has("-r");
     let bedtools = args.has("--bedtools");
+    let assignment = Assignment::parse(args)?;
     let fraction_literal = args.get("-f").unwrap_or("1e-9");
     let fraction = super::numeric::Threshold::parse(fraction_literal, true)
         .ok_or_else(|| invalid("-f must be between zero and one"))?;
@@ -323,8 +360,15 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .len()
         .checked_mul(columns)
         .ok_or_else(|| invalid("multicov count matrix size overflow"))?;
-    take_memory(&mut remaining, count_cells, size_of::<u128>())?;
-    let mut counters = vec![0_u128; count_cells];
+    let mut counters = Vec::new();
+    let mut fractional = Vec::new();
+    if matches!(assignment, Assignment::Fractional) {
+        take_memory(&mut remaining, count_cells, size_of::<FractionalCount>())?;
+        fractional.resize(count_cells, FractionalCount::default());
+    } else {
+        take_memory(&mut remaining, count_cells, size_of::<u128>())?;
+        counters.resize(count_cells, 0_u128);
+    }
     let mut region_blocks = Vec::new();
     if split {
         take_memory(&mut remaining, regions.len(), size_of::<Vec<Interval>>())?;
@@ -342,13 +386,13 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
         let mut budget = remaining;
         super::counting::visit(args, path, false, true, &mut budget, |read, _| {
             let read_length = read.blocks.iter().map(|b| b.len()).sum::<u64>();
-            region_index.visit(read.contig, read.span, |row, region| {
+            let passes = |row: usize, region: &kira_intervals::Record| {
                 if (same_strand && read.strand != region.strand)
                     || (other_strand
                         && (read.strand == region.strand
                             || (!bedtools && region.strand == Strand::Unknown)))
                 {
-                    return;
+                    return false;
                 }
                 let region_intervals = if split {
                     region_blocks[row].as_slice()
@@ -360,12 +404,12 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                         .map(Interval::len)
                         .sum::<u64>();
                 if overlap == 0 {
-                    return;
+                    return false;
                 }
                 let region_length = region_intervals.iter().map(|b| b.len()).sum::<u64>();
                 // BEDTools 2.31.1 uses the alignment footprint and a strict
                 // threshold only on its split path. Native thresholds are inclusive.
-                let passes = if bedtools {
+                if bedtools {
                     let a = overlap as f32 / region_length as f32;
                     let b = overlap as f32 / read_length as f32;
                     let f = bedtools_fraction;
@@ -377,19 +421,58 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 } else {
                     fraction.accepts(overlap, region_length)
                         && (!reciprocal || fraction.accepts(overlap, read_length))
-                };
-                if passes {
-                    counters[row * columns + column] += 1;
                 }
-            });
+            };
+            match assignment {
+                Assignment::All => region_index.visit(read.contig, read.span, |row, region| {
+                    if passes(row, region) {
+                        counters[row * columns + column] += 1;
+                    }
+                }),
+                Assignment::None => {
+                    let mut recipient = None;
+                    let multiple = region_index.any(read.contig, read.span, |row, region| {
+                        passes(row, region) && recipient.replace(row).is_some()
+                    });
+                    if !multiple && let Some(row) = recipient {
+                        counters[row * columns + column] += 1;
+                    }
+                }
+                Assignment::Fractional => {
+                    let mut count = 0u64;
+                    let mut recipient = 0;
+                    region_index.visit(read.contig, read.span, |row, region| {
+                        if passes(row, region) {
+                            count += 1;
+                            recipient = row;
+                        }
+                    });
+                    if count == 1 {
+                        fractional[recipient * columns + column].add(1.0);
+                    } else if count > 1 {
+                        let weight = 1.0 / count as f64;
+                        // Revisit candidates without retaining a list proportional
+                        // to the number of overlapping regions for this unit.
+                        region_index.visit(read.contig, read.span, |row, region| {
+                            if passes(row, region) {
+                                fractional[row * columns + column].add(weight);
+                            }
+                        });
+                    }
+                }
+            }
             Ok(())
         })?;
     }
 
-    for (region, counts) in regions.iter().zip(counters.chunks_exact(columns)) {
+    for (row, region) in regions.iter().enumerate() {
         write!(out, "{}", region.payload)?;
-        for count in counts {
-            write!(out, "\t{count}")?;
+        for position in row * columns..(row + 1) * columns {
+            if matches!(assignment, Assignment::Fractional) {
+                write!(out, "\t{}", fractional[position].sum)?;
+            } else {
+                write!(out, "\t{}", counters[position])?;
+            }
         }
         writeln!(out)?;
     }
