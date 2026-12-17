@@ -7,6 +7,7 @@ license = "MIT"
 description = "Genomic interval arithmetic, queries, and persistent indexes"
 repository = "https://github.com/ARyaskov/kira-intervals"
 readme = "README.md"
+exclude = ["**/__pycache__/**", "/dist/"]
 categories = ["science::bioinformatics", "command-line-utilities"]
 keywords = ["genomics", "intervals", "bed", "bioinformatics"]
 

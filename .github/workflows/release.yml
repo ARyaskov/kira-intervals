@@ -1,7 +1,9 @@
 name: Release
 on:
   push:
-    tags: ['v*']
+    tags: ['v[0-9]*.[0-9]*.[0-9]*', '[0-9]*.[0-9]*.[0-9]*']
+  release:
+    types: [published]
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -9,6 +11,11 @@ permissions:
   contents: read
 jobs:
   validate:
+    if: github.repository == 'ARyaskov/kira-intervals' && github.ref_type == 'tag' && !github.event.deleted
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      checksum: ${{ steps.check.outputs.checksum }}
+      published: ${{ steps.check.outputs.published }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -16,13 +23,13 @@ jobs:
           persist-credentials: false
       - run: |
           test "$(rustc -V | cut -d' ' -f2)" = 1.100.1
-          python3 - <<'PY'
-          import os
-          import pathlib
-          import tomllib
-          package = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]
-          assert os.environ["GITHUB_REF_NAME"] == "v" + package["version"], "version mismatch"
-          PY
+      - run: cargo package --locked --all-features --no-verify
+      - name: Verify tag, checkout and registry state
+        id: check
+        run: python3 -B scripts/check_release.py
+      - name: Verify the package without publication credentials
+        if: steps.check.outputs.published == 'false'
+        run: cargo publish --dry-run --locked --all-features --registry crates-io
   ci:
     needs: validate
     uses: ./.github/workflows/ci.yml
@@ -79,10 +86,11 @@ jobs:
           name: release-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
-  publish:
+  assets:
     needs: build
     runs-on: ubuntu-24.04
-    environment: crates-io
+    outputs:
+      draft: ${{ steps.upload.outputs.draft }}
     permissions:
       contents: write
       id-token: write
@@ -104,13 +112,17 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
       - name: Upload verified assets to the GitHub Release
+        id: upload
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
           if ! gh release view "$tag" >/dev/null; then
+            test "$GITHUB_EVENT_NAME" = push
             gh release create "$tag" --verify-tag --draft --generate-notes
           fi
+          draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
           mkdir -p existing
           for file in dist/*; do
             filename="${file##*/}"
@@ -120,26 +132,48 @@ jobs:
               gh release upload "$tag" "$file"
             fi
           done
-      - run: cargo publish --dry-run --locked --all-features
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+  publish:
+    needs: [validate, assets]
+    if: needs.validate.outputs.published == 'false'
+    runs-on: ubuntu-24.04
+    environment: crates-io
+    env:
+      EXPECTED_CHECKSUM: ${{ needs.validate.outputs.checksum }}
+    concurrency:
+      group: crates-io-${{ needs.validate.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo package --locked --all-features --no-verify
+      - name: Recheck the tag and package after environment approval
+        id: check
+        run: python3 -B scripts/check_release.py
+      - name: Exchange GitHub OIDC identity for a short-lived crates.io token
+        if: steps.check.outputs.published == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: crates
-      - name: Publish or verify the existing immutable version
+      - name: Publish the verified crate
+        if: steps.check.outputs.published == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates.outputs.token }}
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          status=$(curl --silent --show-error --location --retry 3 --output response.json --write-out '%{http_code}' \
-            "https://crates.io/api/v1/crates/kira-intervals/$version")
-          case "$status" in
-            404) cargo publish --locked --all-features ;;
-            200)
-              curl --fail --silent --show-error --location --retry 3 \
-                "https://static.crates.io/crates/kira-intervals/kira-intervals-$version.crate" -o published.crate
-              tar -xOzf published.crate "kira-intervals-$version/.cargo_vcs_info.json" |
-                python3 -c 'import json,os,sys; assert json.load(sys.stdin)["git"]["sha1"] == os.environ["GITHUB_SHA"]'
-              ;;
-            *) echo "Registry lookup returned HTTP $status" >&2; exit 1 ;;
-          esac
-      - run: gh release edit "$GITHUB_REF_NAME" --draft=false
+        run: cargo publish --locked --all-features --registry crates-io --no-verify
+      - name: Confirm the published checksum
+        run: python3 -B scripts/check_release.py --wait
+  finalize:
+    needs: [validate, assets, publish]
+    if: >-
+      !cancelled() && needs.assets.result == 'success' && needs.assets.outputs.draft == 'true' &&
+      (needs.validate.outputs.published == 'true' || needs.publish.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the verified GitHub draft
         env:
           GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

@@ -16,7 +16,8 @@ BCF, binary tracks, transcript projection and optional runtime dependencies.
 Use Rust **1.100.1**, x86-64 with **AVX2** or ARM64 with **Advanced SIMD**
 (including Apple M1), and at least **4 GiB RAM**. The target platforms are
 Linux, Windows and macOS. The release artifacts and crates.io package are
-prepared for publication through the release workflow.
+prepared by the [release workflow](docs/RELEASING.md) on version tags and
+published GitHub Releases.
 
 ```sh
 cargo install --path . --locked

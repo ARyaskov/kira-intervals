@@ -10,6 +10,8 @@ import subprocess
 import tarfile
 import zipfile
 
+from check_release import release_version
+
 
 def component(package):
     source = package["source"]
@@ -40,8 +42,7 @@ def main():
     root_id = metadata["resolve"]["root"]
     packages = {package["id"]: package for package in metadata["packages"]}
     root = packages[root_id]
-    if args.tag != f"v{root['version']}":
-        parser.error("tag must match the manifest version exactly")
+    release_version(root, args.tag)
     windows = "windows" in args.target
     executable = f"kira-intervals{'.exe' if windows else ''}"
     binary = args.target_dir / args.target / "release" / executable
@@ -84,7 +85,7 @@ def main():
                     output.addfile(info, io.BytesIO(data))
     with archive.open("rb") as stream:
         checksum = hashlib.file_digest(stream, "sha256").hexdigest()
-    (args.output / f"{archive.name}.sha256").write_text(f"{checksum}  {archive.name}\n", encoding="ascii")
+    (args.output / f"{archive.name}.sha256").write_bytes(f"{checksum}  {archive.name}\n".encode("ascii"))
 
 
 if __name__ == "__main__":
