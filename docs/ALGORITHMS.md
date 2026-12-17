@@ -10,7 +10,7 @@
 | Learned and endpoint layouts | [PGM-index](https://doi.org/10.14778/3389133.3389135) addresses ordered-key position search with error bounds. It cannot determine arbitrary overlaps without end information. Eytzinger and learned layouts remain potential replacements for individual ordered endpoint searches. |
 | Nearest neighbors | End-ordered predecessor and start-ordered successor search both sides once overlaps are ruled out. Signed direction and distance bounds select eligible cursors. Strand partitions preserve source ordinals. Enumeration stops after the requested number of ranks, retaining ties. |
 | Coverage | Sparse signed events and a prefix sum yield run-length segments, with O(n log n) event sorting and no whole-genome array. Adjacent equal-depth runs are coalesced. |
-| External sorting | Stable in-memory runs plus bounded-fan-in multiway merge. Peak open run files are bounded by merge fan-in. The implementation uses comparison sorting. Radix sorting, parallel run production and asynchronous I/O are unmeasured candidates. |
+| External sorting | Stable in-memory runs plus bounded-fan-in multiway merge. Peak open run files are bounded by merge fan-in. The implementation uses comparison sorting. Workers can write disjoint parts of a chunk as separate runs with global tie ordinals. |
 
 The reference implementation for the CLI is [BEDTools](https://doi.org/10.1093/bioinformatics/btq033),
 pinned to v2.31.1. Other relevant implementations include

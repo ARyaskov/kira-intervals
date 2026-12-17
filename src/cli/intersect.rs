@@ -3,6 +3,7 @@ use kira_intervals::{
     Strand,
     algorithms::{EndpointBuilder, IntervalIndex, SweepJoin},
     blocks::{BlockedInterval, Blocks, Projected},
+    formats::RecordView,
 };
 
 #[derive(Clone, Copy)]
@@ -160,7 +161,7 @@ impl Mode {
     fn hit(
         self,
         out: Output<'_>,
-        a: &Record,
+        a: RecordView<'_>,
         a_format: Format,
         b: (Interval, &str),
         length: u64,
@@ -247,7 +248,7 @@ pub(super) fn write_null(out: Output<'_>, format: Format, width: usize) -> Resul
 
 pub(super) fn write_clipped(
     out: Output<'_>,
-    record: &Record,
+    record: RecordView<'_>,
     format: Format,
     span: Interval,
 ) -> Result<(), Error> {
@@ -320,7 +321,8 @@ pub(super) fn run(
         };
         writeln!(
             out,
-            "algorithm\t{selected}\nsimd\t{backend}\nthreads\t1\nmemory_budget_bytes\t{}\na_file_bytes\t{}\nb_databases\t{}\npersistent_index\t{}\nsorted_input_required\t{}",
+            "algorithm\t{selected}\nsimd\t{backend}\nthreads\t{}\nmemory_budget_bytes\t{}\na_file_bytes\t{}\nb_databases\t{}\npersistent_index\t{}\nsorted_input_required\t{}",
+            args.threads,
             args.budget.remaining,
             bytes(a_path),
             paths.len(),
@@ -383,7 +385,7 @@ pub(super) fn run(
                 }
                 Ok(())
             })?;
-            endpoint.push(builder.finish());
+            endpoint.push(builder.finish_with_threads(args.threads));
             metadata.push(DatabaseMeta {
                 label,
                 format,
@@ -464,41 +466,100 @@ pub(super) fn run(
             width,
         });
     }
-    let indices: Vec<_> = stored.iter().map(|rows| IntervalIndex::new(rows)).collect();
+    let indices: Vec<_> = stored
+        .iter()
+        .map(|rows| IntervalIndex::with_threads(rows, args.threads, |_| true))
+        .collect();
     let mut counts = vec![0; metadata.len()];
-    if plan == Plan::Endpoint
-        || (plan == Plan::Persistent
-            && (mode.total || mode.per_file || mode.presence || mode.absence)
-            && !filter.same
-            && !filter.opposite
-            && filter.min_a == 0.
-            && filter.min_b == 0.)
-    {
-        return a_reader.visit_views(|entry| {
-            match entry {
-                EntryView::Header(line) => {
-                    if args.has("-header") {
-                        writeln!(out, "{line}")?;
-                    }
-                }
-                EntryView::Record(a) => {
-                    if let Some(index) = &persistent {
-                        let key = keys.as_ref().unwrap().lookup(a.contig);
-                        counts[0] = if mode.total || mode.per_file {
-                            index.count(key, a.interval)
-                        } else {
-                            usize::from(index.exists(key, a.interval))
-                        };
-                    } else {
-                        for (n, index) in counts.iter_mut().zip(&endpoint) {
-                            *n = index.count(a.contig, a.interval);
+    if matches!(plan, Plan::Endpoint | Plan::Persistent) {
+        let unfiltered =
+            !filter.same && !filter.opposite && filter.min_a == 0. && filter.min_b == 0.;
+        let render =
+            |entry: EntryView<'_>, out: Output<'_>, counts: &mut [usize]| -> Result<(), Error> {
+                match entry {
+                    EntryView::Header(line) => {
+                        if args.has("-header") {
+                            writeln!(out, "{line}")?;
                         }
                     }
-                    mode.finish(out, a.payload, &counts, &metadata)?;
+                    EntryView::Record(a) => {
+                        if let Some(index) = &persistent {
+                            let key = keys.as_ref().unwrap().lookup(a.contig);
+                            if unfiltered && (mode.total || mode.per_file) {
+                                counts[0] = index.count(key, a.interval);
+                            } else if unfiltered && (mode.presence || mode.absence) {
+                                counts[0] = usize::from(index.exists(key, a.interval));
+                            } else {
+                                counts[0] = 0;
+                                for hit in index.overlapping(key, a.interval) {
+                                    let length =
+                                        a.interval.intersection(hit.interval).unwrap().len();
+                                    if !filter.strand_matches(a.strand, hit.strand())
+                                        || !filter.fractions(
+                                            length,
+                                            a.interval.len(),
+                                            hit.interval.len(),
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    counts[0] += 1;
+                                    if mode.presence || mode.absence {
+                                        break;
+                                    }
+                                    if !mode.total && !mode.per_file {
+                                        let payload = if mode.wb { hit.payload() } else { "" };
+                                        mode.hit(
+                                            out,
+                                            a,
+                                            a_format,
+                                            (hit.interval, payload),
+                                            length,
+                                            None,
+                                        )?;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (n, index) in counts.iter_mut().zip(&endpoint) {
+                                *n = index.count(a.contig, a.interval);
+                            }
+                        }
+                        mode.finish(out, a.payload, counts, &metadata)?;
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            };
+        if args.threads == 1 {
+            return a_reader.visit_views(|entry| render(entry, out, &mut counts));
+        }
+        return parallel::ordered(
+            args.threads,
+            memory,
+            4096,
+            a_reader,
+            |entry| {
+                (
+                    match entry {
+                        Entry::Header(line) => line.capacity(),
+                        Entry::Record(row) => row.contig.capacity() + row.payload.capacity(),
+                    },
+                    metadata.len() * size_of::<usize>(),
+                )
+            },
+            |entry, out, _| {
+                let borrowed = match &entry {
+                    Entry::Header(line) => EntryView::Header(line),
+                    Entry::Record(row) => EntryView::Record(row.into()),
+                };
+                if metadata.len() == 1 {
+                    render(borrowed, out, &mut [0])
+                } else {
+                    render(borrowed, out, &mut vec![0; metadata.len()])
+                }
+            },
+            out,
+        );
     }
     for entry in a_reader.with_blocks(filter.split) {
         let (entry, parts) = entry?;
@@ -541,7 +602,7 @@ pub(super) fn run(
                     counts[id] += 1;
                     mode.hit(
                         out,
-                        &a,
+                        (&a).into(),
                         a_format,
                         (row.interval, &row.payload),
                         length,
@@ -558,7 +619,7 @@ pub(super) fn run(
                     counts[id] += 1;
                     mode.hit(
                         out,
-                        &a,
+                        (&a).into(),
                         a_format,
                         (b.interval, &b.payload),
                         length,
@@ -580,26 +641,7 @@ pub(super) fn run(
                     result?;
                 }
                 Plan::External => unreachable!(),
-                Plan::Persistent => {
-                    let index = persistent.as_ref().unwrap();
-                    let key = keys.as_ref().unwrap().lookup(&a.contig);
-                    for hit in index.overlapping(key, a.interval) {
-                        let length = a.interval.intersection(hit.interval).unwrap().len();
-                        if !filter.strand_matches(a.strand, hit.strand())
-                            || !filter.fractions(length, a.interval.len(), hit.interval.len())
-                        {
-                            continue;
-                        }
-                        counts[id] += 1;
-                        if mode.presence || mode.absence {
-                            break;
-                        }
-                        if !mode.total && !mode.per_file {
-                            let payload = if mode.wb { hit.payload() } else { "" };
-                            mode.hit(out, &a, a_format, (hit.interval, payload), length, None)?;
-                        }
-                    }
-                }
+                Plan::Persistent => unreachable!(),
             }
         }
         mode.finish(out, &a.payload, &counts, &metadata)?;
@@ -659,6 +701,7 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
         let file = directory.path().join(format!("{number}.{extension}"));
         let mut sink = std::io::BufWriter::new(std::fs::File::create(&file)?);
         let mut options = Args {
+            threads: args.threads,
             budget: args.budget,
             switches: BTreeSet::new(),
             values: BTreeMap::from([

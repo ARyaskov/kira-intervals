@@ -186,38 +186,45 @@ fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
             "expected manifest header kira-intervals-batch<TAB>1",
         ));
     }
-    for row in rows {
-        let row = row?;
-        if row.is_empty() || row.starts_with('#') {
-            continue;
-        }
-        let fields: Vec<_> = row.split('\t').collect();
-        let [id, operation, region] = fields.as_slice() else {
-            return Err(invalid(
-                "batch rows must have three fields: ID, operation, region",
-            ));
-        };
-        if id.is_empty() {
-            return Err(invalid("batch operation ID is empty"));
-        }
-        let (contig, span) = parse_region(region)?;
-        let key = keys.lookup(args.references.canonical(contig));
-        match *operation {
-            "count" => writeln!(out, "{id}\t{}", index.count(key, span))?,
-            "exists" => writeln!(out, "{id}\t{}", u8::from(index.exists(key, span)))?,
-            "query" => {
-                for hit in index.query(key, span) {
-                    writeln!(out, "{id}\t{}", hit.payload)?;
+    parallel::ordered(
+        args.threads,
+        manifest_args.budget.remaining,
+        4096,
+        rows,
+        |row| (row.capacity(), 0),
+        |row, out, _| {
+            if row.is_empty() || row.starts_with('#') {
+                return Ok(());
+            }
+            let fields: Vec<_> = row.split('\t').collect();
+            let [id, operation, region] = fields.as_slice() else {
+                return Err(invalid(
+                    "batch rows must have three fields: ID, operation, region",
+                ));
+            };
+            if id.is_empty() {
+                return Err(invalid("batch operation ID is empty"));
+            }
+            let (contig, span) = parse_region(region)?;
+            let key = keys.lookup(args.references.canonical(contig));
+            match *operation {
+                "count" => writeln!(out, "{id}\t{}", index.count(key, span))?,
+                "exists" => writeln!(out, "{id}\t{}", u8::from(index.exists(key, span)))?,
+                "query" => {
+                    for hit in index.query(key, span) {
+                        writeln!(out, "{id}\t{}", hit.payload)?;
+                    }
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "unsupported batch operation {operation:?}"
+                    )));
                 }
             }
-            _ => {
-                return Err(invalid(format!(
-                    "unsupported batch operation {operation:?}"
-                )));
-            }
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+        out,
+    )
 }
 
 pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {

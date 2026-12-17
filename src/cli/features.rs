@@ -55,7 +55,7 @@ pub(super) fn pairs(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
         rows.push(row);
     }
-    let index = IntervalIndex::new(&endpoints);
+    let index = IntervalIndex::with_threads(&endpoints, args.threads, |_| true);
     for row in pair_rows(args, a)? {
         let row = row?;
         let pair = parse_bedpe(&row)?;

@@ -99,10 +99,10 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
                     line_limit,
                 )?);
             }
-            runs.as_ref()
+            run_count += runs
+                .as_ref()
                 .expect("sort spill directory has been created")
-                .spill(run_count, &mut chunk)?;
-            run_count += 1;
+                .spill(run_count, &mut chunk, args.threads)?;
             used = 0;
         }
         longest_name = longest_name.max(record.contig.len());
@@ -133,16 +133,16 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
         )?);
     }
     if let Some(runs) = runs {
-        runs.spill(run_count, &mut chunk)?;
+        run_count += runs.spill(run_count, &mut chunk, args.threads)?;
         drop(chunk);
         let per_run = buffer + longest_name + 2 * size_of::<Head>() + size_of::<BufReader<File>>();
         let max_fan_in = (target / per_run).min(MAX_FAN_IN);
-        if max_fan_in < 2 && run_count > 0 {
+        if max_fan_in < 2 && run_count > 1 {
             return Err(invalid(
                 "sort budget cannot hold two merge inputs; raise --memory-limit",
             ));
         }
-        runs.finish(run_count + 1, max_fan_in.max(2), out)
+        runs.finish(run_count, max_fan_in.max(2), out)
     } else {
         sort_chunk(&mut chunk);
         for record in chunk {
@@ -235,11 +235,43 @@ impl<'a> Runs<'a> {
         self.directory.path().join(format!("{pass}-{run}"))
     }
 
-    fn spill(&self, run: usize, chunk: &mut Vec<SortRecord>) -> Result<(), Error> {
+    fn spill(
+        &self,
+        first: usize,
+        chunk: &mut Vec<SortRecord>,
+        threads: usize,
+    ) -> Result<usize, Error> {
+        // Split an already budgeted chunk. Only the merge pass compares
+        // across partitions, using the original ordinal to break ties.
+        let n = threads.min(MAX_FAN_IN).min((chunk.len() / 1024).max(1));
+        let step = chunk.len().div_ceil(n);
+        let count = chunk.len().div_ceil(step);
+        if n == 1 {
+            self.write_run(first, chunk)?;
+        } else {
+            std::thread::scope(|scope| -> Result<(), Error> {
+                let mut jobs = Vec::new();
+                for (offset, part) in chunk.chunks_mut(step).enumerate() {
+                    jobs.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || self.write_run(first + offset, part))?,
+                    );
+                }
+                for job in jobs {
+                    job.join().map_err(|_| invalid("sort worker panicked"))??;
+                }
+                Ok(())
+            })?;
+        }
+        chunk.clear();
+        Ok(count)
+    }
+
+    fn write_run(&self, run: usize, chunk: &mut [SortRecord]) -> Result<(), Error> {
         sort_chunk(chunk);
         let mut output =
             BufWriter::with_capacity(self.buffer, File::create_new(self.path(0, run))?);
-        for record in chunk.drain(..) {
+        for record in chunk {
             write_header(&mut output, &record.key, record.payload.len() as u64)?;
             output.write_all(record.payload.as_bytes())?;
         }

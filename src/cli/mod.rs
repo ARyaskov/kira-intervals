@@ -7,6 +7,7 @@ mod features;
 mod intersect;
 mod native;
 mod operations;
+mod parallel;
 mod reference;
 mod tracks_io;
 use kira_intervals::reference::ReferenceDictionary;
@@ -163,6 +164,7 @@ impl MemoryBudget {
 
 #[derive(Clone)]
 struct Args {
+    threads: usize,
     budget: MemoryBudget,
     switches: BTreeSet<String>,
     values: BTreeMap<String, Vec<String>>,
@@ -174,6 +176,7 @@ impl Args {
     fn parse(schema: &Schema, raw: Vec<String>) -> Result<Self, Error> {
         let shared = "--format --variant-overlap --memory-limit --buffer-size --threads --columns --aliases --assembly";
         let mut args = Self {
+            threads: 1,
             budget: MemoryBudget::default(),
             switches: BTreeSet::new(),
             values: BTreeMap::new(),
@@ -216,8 +219,9 @@ impl Args {
                 return Err(invalid(format!("unsupported option {flag:?}")));
             }
         }
-        if args.get("--threads").is_some_and(|value| value != "1") {
-            return Err(invalid("only --threads 1 is supported"));
+        args.threads = args.number("--threads", 1)?;
+        if !(1..=256).contains(&args.threads) {
+            return Err(invalid("--threads must be between 1 and 256"));
         }
         args.budget.remaining = args
             .get("--memory-limit")

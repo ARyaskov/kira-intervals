@@ -143,6 +143,17 @@ pub struct RecordView<'a> {
     pub payload: &'a str,
 }
 
+impl<'a> From<&'a Record> for RecordView<'a> {
+    fn from(row: &'a Record) -> Self {
+        Self {
+            contig: &row.contig,
+            interval: row.interval,
+            strand: row.strand,
+            payload: &row.payload,
+        }
+    }
+}
+
 impl From<RecordView<'_>> for Record {
     fn from(row: RecordView<'_>) -> Self {
         Self {

@@ -334,7 +334,7 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
     }
 
-    let region_index = IntervalIndex::new(&regions);
+    let region_index = IntervalIndex::with_threads(&regions, args.threads, |_| true);
     for (column, path) in paths.iter().enumerate() {
         let mut budget = remaining;
         super::counting::visit(args, path, false, true, &mut budget, |read, _| {

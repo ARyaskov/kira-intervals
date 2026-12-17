@@ -29,8 +29,15 @@ thread stacks and dependency allocations can raise actual RSS further.
 
 The sort command spills through `--tmp-dir` under pressure. Indexed text
 processing that cannot fit its managed allocation returns an error.
-`--buffer-size` controls initial I/O buffer sizing. Only `--threads 1` is
-accepted. The Linux x86-64 test host exercised AVX2. The minimal configurations
+`--buffer-size` controls initial I/O buffer sizing. The default is one worker.
+Use `--threads` with a positive integer up to 256 to request concurrent
+index construction by contig, endpoint and KINT queries, batch queries,
+unsorted coverage, genome depth by contig and external sort run generation.
+The decoder and final writer stay on the calling thread. The worker count
+can be lower under memory pressure or when only a few contigs are present.
+Sorted sweeps and commands without independent work stay sequential.
+
+The Linux x86-64 test host exercised AVX2. The minimal configurations
 type-checked for ARM64 macOS and Windows x86-64. They still require native
 execution and full-feature validation in CI.
 

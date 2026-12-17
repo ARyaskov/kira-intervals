@@ -22,6 +22,12 @@ index.visit("chr1", Interval::new(18, 23)?, |_, hit| {
 assert_eq!(covered, 2);
 ```
 
+- `IntervalReader::next_view` projects one validated line while borrowing
+  the payload and canonical name. Use `visit_views` for the entire stream
+  and the owned iterator to retain records.
+- `IntervalIndex::with_threads` and `EndpointBuilder::finish_with_threads`
+  build independent contigs concurrently. The secondary end array of an
+  `IntervalIndex` is constructed on demand per contig.
 - `IntervalIndex` borrows indexed records and emits borrowed hits with source
   ordinals. Use `EndpointIndex::from_records` when the record identities and
   payloads are unnecessary.

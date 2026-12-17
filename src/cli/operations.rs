@@ -323,169 +323,206 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         (a, a_format, rows, blocks)
     };
     let fragment = args.get("--unit") == Some("fragment");
-    let index = IntervalIndex::new(&b);
+    let index = IntervalIndex::with_threads(&b, args.threads, |_| true);
     let filter = Filter::new(args)?;
     let hist = args.has("-hist");
-    let event_cost = if hist || args.has("-d") { 320 } else { 160 };
+    let event_cost: usize = if hist || args.has("-d") { 320 } else { 160 };
     let need_spans = command != "coverage" || !args.has("-counts");
-    let mut totals: BTreeMap<usize, u128> = BTreeMap::new();
-    let mut grand_length = 0u128;
-    for item in a.projected(filter.split) {
-        let (row, parts) = item?;
-        let query = kira_intervals::blocks::BlockedInterval::new(&row.interval, parts.as_ref());
-        let query_blocks = query.parts;
-        let mut count = 0usize;
-        let mut spans = Vec::new();
-        let mut scratch = MemoryBudget { remaining: budget };
-        scratch.reserve(
-            parts
+    let summary = std::sync::Mutex::new((BTreeMap::<usize, u128>::new(), 0u128));
+    let max_parts = blocks.iter().map(Vec::len).max().unwrap_or(1);
+    parallel::ordered(
+        args.threads,
+        budget,
+        2048,
+        a.projected(filter.split),
+        |(row, parts)| {
+            let heap = parts
                 .as_ref()
-                .map_or(0, kira_intervals::blocks::Blocks::heap_bytes),
-            "query blocks",
-        )?;
-        let mut status = Ok(());
-        index.visit(&row.contig, row.interval, |id, other| {
-            if status.is_err() {
-                return;
-            }
-            if !filter.strand_matches(row.strand, other.strand) {
-                return;
-            }
-            let other_blocks = if filter.split || fragment {
-                blocks[id].as_slice()
-            } else {
-                std::slice::from_ref(&other.interval)
-            };
-            let metrics = query.overlap(kira_intervals::blocks::BlockedInterval::from_parts(
-                other_blocks,
-            ));
-            if metrics.shared_bases == 0
-                || !filter.fractions(
-                    metrics.shared_bases,
-                    metrics.left_bases,
-                    metrics.right_bases,
-                )
-            {
-                return;
-            }
-            count += 1;
+                .map_or(0, kira_intervals::blocks::Blocks::heap_bytes);
+            let mut needed = heap;
             if need_spans {
-                for span in block_intersections(query_blocks, other_blocks) {
-                    // Includes vector slack, sorted events, segments and optional zero runs.
-                    status = scratch.reserve(event_cost, "overlap events");
-                    if status.is_err() {
-                        return;
-                    }
-                    spans.push(span);
-                }
+                // A pair of ordered block lists creates at most m + n - 1 spans.
+                let per_hit = event_cost.saturating_mul(
+                    max_parts.saturating_sub(1) + parts.as_ref().map_or(1, |p| p.parts().len()),
+                );
+                let worst = per_hit.saturating_mul(b.len());
+                let estimate = if worst > budget / (2 * (args.threads + 1)) {
+                    per_hit.saturating_mul(index.count(&row.contig, row.interval))
+                } else {
+                    worst
+                };
+                needed = needed.saturating_add(estimate);
             }
-        });
-        status?;
-        if command == "subtract" {
-            if args.has("-A") {
-                if count == 0 {
-                    writeln!(out, "{}", row.payload)?;
+            (
+                row.contig.capacity() + row.payload.capacity() + heap,
+                needed,
+            )
+        },
+        |(row, parts), out, budget| {
+            let query = kira_intervals::blocks::BlockedInterval::new(&row.interval, parts.as_ref());
+            let query_blocks = query.parts;
+            let mut count = 0usize;
+            let mut spans = Vec::new();
+            let mut scratch = MemoryBudget { remaining: budget };
+            scratch.reserve(
+                parts
+                    .as_ref()
+                    .map_or(0, kira_intervals::blocks::Blocks::heap_bytes),
+                "query blocks",
+            )?;
+            let mut status = Ok(());
+            index.visit(&row.contig, row.interval, |id, other| {
+                if status.is_err() {
+                    return;
                 }
+                if !filter.strand_matches(row.strand, other.strand) {
+                    return;
+                }
+                let other_blocks = if filter.split || fragment {
+                    blocks[id].as_slice()
+                } else {
+                    std::slice::from_ref(&other.interval)
+                };
+                let metrics = query.overlap(kira_intervals::blocks::BlockedInterval::from_parts(
+                    other_blocks,
+                ));
+                if metrics.shared_bases == 0
+                    || !filter.fractions(
+                        metrics.shared_bases,
+                        metrics.left_bases,
+                        metrics.right_bases,
+                    )
+                {
+                    return;
+                }
+                count += 1;
+                if need_spans {
+                    for span in block_intersections(query_blocks, other_blocks) {
+                        // Includes vector slack, sorted events, segments and optional zero runs.
+                        status = scratch.reserve(event_cost, "overlap events");
+                        if status.is_err() {
+                            return;
+                        }
+                        spans.push(span);
+                    }
+                }
+            });
+            status?;
+            if command == "subtract" {
+                if args.has("-A") {
+                    if count == 0 {
+                        writeln!(out, "{}", row.payload)?;
+                    }
+                } else {
+                    let domains = if filter.split {
+                        query_blocks
+                    } else {
+                        std::slice::from_ref(&row.interval)
+                    };
+                    for &domain in domains {
+                        for part in subtract(domain, spans.iter().copied()) {
+                            write_clipped(out, (&row).into(), a_format, part)?;
+                            writeln!(out)?;
+                        }
+                    }
+                    if row.interval.is_empty() {
+                        writeln!(out, "{}", row.payload)?;
+                    }
+                }
+                return Ok(());
+            }
+            if args.has("-counts") {
+                writeln!(out, "{}\t{count}", row.payload)?;
+                return Ok(());
+            }
+            let segments = coverage(spans);
+            let span_length = if by_block {
+                query_blocks.iter().map(|b| b.len()).sum()
             } else {
-                let domains = if filter.split {
+                row.interval.len()
+            };
+            let breadth: u64 = segments.iter().map(|segment| segment.interval.len()).sum();
+            let area: u128 = segments
+                .iter()
+                .map(|segment| u128::from(segment.interval.len()) * segment.depth as u128)
+                .sum();
+            if hist || args.has("-d") {
+                let mut per_feature = BTreeMap::new();
+                let runs = with_zeros(row.interval, &segments)?;
+                let domains = if by_block {
                     query_blocks
                 } else {
                     std::slice::from_ref(&row.interval)
                 };
-                for &domain in domains {
-                    for part in subtract(domain, spans.iter().copied()) {
-                        write_clipped(out, &row, a_format, part)?;
-                        writeln!(out)?;
-                    }
-                }
-                if row.interval.is_empty() {
-                    writeln!(out, "{}", row.payload)?;
-                }
-            }
-            continue;
-        }
-        if args.has("-counts") {
-            writeln!(out, "{}\t{count}", row.payload)?;
-            continue;
-        }
-        let segments = coverage(spans);
-        let span_length = if by_block {
-            query_blocks.iter().map(|b| b.len()).sum()
-        } else {
-            row.interval.len()
-        };
-        let breadth: u64 = segments.iter().map(|segment| segment.interval.len()).sum();
-        let area: u128 = segments
-            .iter()
-            .map(|segment| u128::from(segment.interval.len()) * segment.depth as u128)
-            .sum();
-        if hist || args.has("-d") {
-            let mut per_feature = BTreeMap::new();
-            let runs = with_zeros(row.interval, &segments)?;
-            let domains = if by_block {
-                query_blocks
-            } else {
-                std::slice::from_ref(&row.interval)
-            };
-            let mut remaining = domains;
-            for (run, depth) in runs {
-                // Walk both sorted partitions once. Keep genomic offsets for -d.
-                while let Some(&domain) = remaining.first() {
-                    if domain.start() >= run.end() {
-                        break;
-                    }
-                    if domain.end() <= run.end() {
-                        remaining = &remaining[1..];
-                    }
-                    let Some(part) = run.intersection(domain) else {
-                        continue;
-                    };
-                    if hist {
-                        *per_feature.entry(depth).or_insert(0u128) += u128::from(part.len());
-                    } else {
-                        for position in part.start()..part.end() {
-                            writeln!(
-                                out,
-                                "{}\t{}\t{depth}",
-                                row.payload,
-                                position - row.interval.start() + 1
-                            )?;
+                let mut remaining = domains;
+                for (run, depth) in runs {
+                    // Walk both sorted partitions once. Keep genomic offsets for -d.
+                    while let Some(&domain) = remaining.first() {
+                        if domain.start() >= run.end() {
+                            break;
+                        }
+                        if domain.end() <= run.end() {
+                            remaining = &remaining[1..];
+                        }
+                        let Some(part) = run.intersection(domain) else {
+                            continue;
+                        };
+                        if hist {
+                            *per_feature.entry(depth).or_insert(0u128) += u128::from(part.len());
+                        } else {
+                            for position in part.start()..part.end() {
+                                writeln!(
+                                    out,
+                                    "{}\t{}\t{depth}",
+                                    row.payload,
+                                    position - row.interval.start() + 1
+                                )?;
+                            }
+                        }
+                        if domain.end() > run.end() {
+                            break;
                         }
                     }
-                    if domain.end() > run.end() {
-                        break;
+                }
+                if hist {
+                    let mut guard = summary
+                        .lock()
+                        .map_err(|_| invalid("coverage summary unavailable"))?;
+                    let (totals, grand_length) = &mut *guard;
+                    *grand_length += u128::from(span_length);
+                    for (depth, bases) in per_feature {
+                        *totals.entry(depth).or_default() += bases;
+                        writeln!(
+                            out,
+                            "{}\t{depth}\t{bases}\t{span_length}\t{:.7}",
+                            row.payload,
+                            display_ratio(bases, u128::from(span_length))
+                        )?;
                     }
                 }
+            } else if args.has("-mean") {
+                writeln!(
+                    out,
+                    "{}\t{:.7}",
+                    row.payload,
+                    display_ratio(area, u128::from(span_length))
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "{}\t{count}\t{breadth}\t{span_length}\t{:.7}",
+                    row.payload,
+                    display_ratio(u128::from(breadth), u128::from(span_length))
+                )?;
             }
-            if hist {
-                grand_length += u128::from(span_length);
-                for (depth, bases) in per_feature {
-                    *totals.entry(depth).or_default() += bases;
-                    writeln!(
-                        out,
-                        "{}\t{depth}\t{bases}\t{span_length}\t{:.7}",
-                        row.payload,
-                        display_ratio(bases, u128::from(span_length))
-                    )?;
-                }
-            }
-        } else if args.has("-mean") {
-            writeln!(
-                out,
-                "{}\t{:.7}",
-                row.payload,
-                display_ratio(area, u128::from(span_length))
-            )?;
-        } else {
-            writeln!(
-                out,
-                "{}\t{count}\t{breadth}\t{span_length}\t{:.7}",
-                row.payload,
-                display_ratio(u128::from(breadth), u128::from(span_length))
-            )?;
-        }
-    }
+            Ok(())
+        },
+        out,
+    )?;
     if hist {
+        let (totals, grand_length) = summary
+            .into_inner()
+            .map_err(|_| invalid("coverage summary unavailable"))?;
         for (depth, bases) in totals {
             writeln!(
                 out,
@@ -560,7 +597,7 @@ fn with_zeros(
     Ok(output)
 }
 
-type GenomeCoverageInput = (Vec<(String, u64)>, BTreeMap<String, Vec<Interval>>);
+type GenomeCoverageInput = (Vec<(String, u64)>, BTreeMap<String, Vec<Interval>>, usize);
 
 fn add_coverage(
     contigs: &mut BTreeMap<String, Vec<Interval>>,
@@ -625,7 +662,7 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
                     read.project(policy),
                 )?;
             }
-            return Ok((genome, contigs));
+            return Ok((genome, contigs, remaining));
         }
         #[cfg(not(feature = "alignment"))]
         {
@@ -672,7 +709,7 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
         }
         Ok(())
     })?;
-    Ok((genome, contigs))
+    Ok((genome, contigs, remaining))
 }
 
 fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
@@ -680,41 +717,60 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     if args.has("-sorted") {
         return streaming::genome_depth(args, out);
     }
-    let (genome, mut contigs) = genomecov_input(args)?;
-    let mut total_counts = BTreeMap::new();
-    let mut grand_total = 0u128;
-    for (contig, len) in genome {
-        let spans = coverage(contigs.remove(&contig).unwrap_or_default());
-        let mut counts = BTreeMap::new();
-        for (span, depth) in with_zeros(Interval::new(0, len)?, &spans)? {
-            if args.has("-bg") || args.has("-bga") {
-                if depth != 0 || args.has("-bga") {
-                    writeln!(out, "{contig}\t{}\t{}\t{depth}", span.start(), span.end())?;
-                }
-            } else if args.has("-d") || args.has("-dz") {
-                if depth != 0 || args.has("-d") {
-                    for position in span.start()..span.end() {
-                        writeln!(
-                            out,
-                            "{contig}\t{}\t{depth}",
-                            position + u64::from(args.has("-d"))
-                        )?;
+    let (genome, mut contigs, remaining) = genomecov_input(args)?;
+    let summary = std::sync::Mutex::new(BTreeMap::<usize, u128>::new());
+    let grand_total = genome.iter().map(|(_, len)| u128::from(*len)).sum::<u128>();
+    let jobs = genome.into_iter().map(|(contig, len)| {
+        let spans = contigs.remove(&contig).unwrap_or_default();
+        Ok((contig, len, spans))
+    });
+    // Input intervals and event storage were charged before dispatch.
+    parallel::ordered(
+        args.threads,
+        remaining,
+        1,
+        jobs,
+        |_| (0, 0),
+        |(contig, len, intervals), out, _| {
+            let spans = coverage(intervals);
+            let mut counts = BTreeMap::new();
+            for (span, depth) in with_zeros(Interval::new(0, len)?, &spans)? {
+                if args.has("-bg") || args.has("-bga") {
+                    if depth != 0 || args.has("-bga") {
+                        writeln!(out, "{contig}\t{}\t{}\t{depth}", span.start(), span.end())?;
                     }
+                } else if args.has("-d") || args.has("-dz") {
+                    if depth != 0 || args.has("-d") {
+                        for position in span.start()..span.end() {
+                            writeln!(
+                                out,
+                                "{contig}\t{}\t{depth}",
+                                position + u64::from(args.has("-d"))
+                            )?;
+                        }
+                    }
+                } else {
+                    *counts.entry(depth).or_insert(0u128) += u128::from(span.len());
                 }
-            } else {
-                *counts.entry(depth).or_insert(0u128) += u128::from(span.len());
             }
-        }
-        grand_total += u128::from(len);
-        for (depth, count) in counts {
-            *total_counts.entry(depth).or_insert(0u128) += count;
-            writeln!(
-                out,
-                "{contig}\t{depth}\t{count}\t{len}\t{}",
-                report_ratio(count, u128::from(len))
-            )?;
-        }
-    }
+            for (depth, count) in counts {
+                let mut total_counts = summary
+                    .lock()
+                    .map_err(|_| invalid("depth summary unavailable"))?;
+                *total_counts.entry(depth).or_insert(0u128) += count;
+                writeln!(
+                    out,
+                    "{contig}\t{depth}\t{count}\t{len}\t{}",
+                    report_ratio(count, u128::from(len))
+                )?;
+            }
+            Ok(())
+        },
+        out,
+    )?;
+    let total_counts = summary
+        .into_inner()
+        .map_err(|_| invalid("depth summary unavailable"))?;
     for (depth, count) in total_counts {
         writeln!(
             out,
@@ -735,7 +791,7 @@ fn window(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let left = args.number("-l", width)?;
     let right = args.number("-r", width)?;
     let (reader, b, _) = load_pair(args)?;
-    let index = IntervalIndex::new(&b);
+    let index = IntervalIndex::with_threads(&b, args.threads, |_| true);
     for row in records(reader) {
         let row = row?;
         let (left, right) = if args.has("-sw") && row.strand == Strand::Minus {
@@ -873,7 +929,9 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
             strands
                 .iter()
                 .map(|&strand| {
-                    IntervalIndex::with_filter(rows, |row| strand.is_none_or(|s| s == row.strand))
+                    IntervalIndex::with_threads(rows, args.threads, |row| {
+                        strand.is_none_or(|s| s == row.strand)
+                    })
                 })
                 .collect::<Vec<_>>()
         })
@@ -1036,7 +1094,7 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let operation = args.get("-o").unwrap_or("sum");
     Aggregate::new(operation)?;
     let (reader, b, budget) = load_pair(args)?;
-    let index = IntervalIndex::new(&b);
+    let index = IntervalIndex::with_threads(&b, args.threads, |_| true);
     let filter = Filter::new(args)?;
     for row in records(reader) {
         let row = row?;

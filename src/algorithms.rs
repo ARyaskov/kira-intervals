@@ -13,6 +13,32 @@ use crate::{
     blocks::{Blocks, IntoProjected, Projected},
 };
 
+// Every partition owns disjoint buckets. A single contig never needs a worker.
+fn build_contigs<K, T: Send>(
+    buckets: &mut HashMap<K, T>,
+    threads: usize,
+    build: impl Fn(&mut T) + Sync,
+) {
+    let n = threads.clamp(1, 256).min(buckets.len());
+    if n < 2 {
+        buckets.values_mut().for_each(build);
+        return;
+    }
+    let step = buckets.len().div_ceil(n);
+    let mut buckets: Vec<_> = buckets.values_mut().collect();
+    std::thread::scope(|scope| {
+        for part in buckets.chunks_mut(step) {
+            let build = &build;
+            let task = move || {
+                for bucket in part {
+                    build(bucket);
+                }
+            };
+            scope.spawn(task);
+        }
+    });
+}
+
 #[derive(Debug)]
 struct Entry {
     interval: Interval,
@@ -82,7 +108,16 @@ impl<'a> IntervalIndex<'a> {
     }
 
     /// Index a subset while retaining source ordinals.
-    pub fn with_filter(records: &'a [Record], mut keep: impl FnMut(&Record) -> bool) -> Self {
+    pub fn with_filter(records: &'a [Record], keep: impl FnMut(&Record) -> bool) -> Self {
+        Self::with_threads(records, 1, keep)
+    }
+
+    /// Build independent contigs concurrently after assigning source ordinals.
+    pub fn with_threads(
+        records: &'a [Record],
+        threads: usize,
+        mut keep: impl FnMut(&Record) -> bool,
+    ) -> Self {
         let mut contigs = HashMap::<&str, ContigIndex>::new();
         for (record, value) in records.iter().enumerate() {
             if !value.interval.is_empty() && keep(value) {
@@ -96,9 +131,7 @@ impl<'a> IntervalIndex<'a> {
                     });
             }
         }
-        for contig in contigs.values_mut() {
-            contig.build();
-        }
+        build_contigs(&mut contigs, threads, ContigIndex::build);
         Self { records, contigs }
     }
 
@@ -339,11 +372,16 @@ impl EndpointBuilder {
         endpoints.ends.push(interval.end());
     }
 
-    pub fn finish(mut self) -> EndpointIndex {
-        for endpoints in self.contigs.values_mut() {
+    pub fn finish(self) -> EndpointIndex {
+        self.finish_with_threads(1)
+    }
+
+    /// Sort independent endpoint arrays concurrently.
+    pub fn finish_with_threads(mut self, threads: usize) -> EndpointIndex {
+        build_contigs(&mut self.contigs, threads, |endpoints| {
             endpoints.starts.sort_unstable();
             endpoints.ends.sort_unstable();
-        }
+        });
         EndpointIndex {
             contigs: self.contigs,
         }

@@ -23,8 +23,15 @@ with atomic replacement and borrowed query results. A buffered open is the
 CLI default. Mapped opening is available through an explicitly unsafe library
 constructor whose contract requires immutability of the underlying file.
 
-These paths operate single-threaded. Static in-memory trees retain input
-records and maintain start- and end-oriented structures. There is an
+Static in-memory trees retain source records. Their secondary end arrays
+are initialized lazily for count and nearest queries. A borrowed reader
+view lets single-threaded count and validation paths reuse one line buffer.
+Parallel queries use bounded chunks of owned input. The caller decodes
+while workers compute and serialize. A FIFO drains chunks in input order,
+spilling large output to temporary files. Each slot has separate input,
+scratch and output allowances from the same remaining command budget.
+Oversized queries run alone after earlier results drain. Sorted streams
+retain a single owner for the active set. There is an
 independent endpoint-only representation for count workloads and a median
 tree on disk. Genome-wide sparse coverage and advanced closest modes can
 retain per-contig candidate data or perform a scan. Output comparisons are
