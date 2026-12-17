@@ -1,13 +1,13 @@
 #![cfg(feature = "alignment")]
 
 use std::{
-    fs, io,
+    fs,
     path::Path,
     process::{Command, Output},
 };
 
-use kira_bam::{BamReader, BamWriter, types::OutputFormat};
-use noodles_sam::alignment::RecordBuf;
+#[path = "support/alignment.rs"]
+mod fixture;
 
 const SAM: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:40000\nspliced\t0\tc\t1\t60\t2M20000N2M\t*\t0\t0\tAAAA\tIIII\ninside_gap\t0\tc\t501\t60\t2M\t*\t0\t0\tAA\tII\n";
 
@@ -28,23 +28,13 @@ fn success(output: Output) -> Vec<u8> {
     output.stdout
 }
 
-fn write_alignment(dir: &Path, file: &str, format: OutputFormat, sam: &str) {
+fn write_alignment(dir: &Path, file: &str, sam: &str) {
     let reference = dir.join("ref.fa");
-    let mut reader =
-        BamReader::from_reader(io::Cursor::new(sam.as_bytes().to_vec()), None).unwrap();
-    let mut writer = BamWriter::create_with_reference(
-        Some(&dir.join(file)),
-        reader.header().clone(),
-        format,
+    fixture::transcode(
+        sam.as_bytes(),
+        &dir.join(file),
         file.ends_with(".cram").then_some(&reference),
-    )
-    .unwrap();
-    writer.write_header().unwrap();
-    let mut record = RecordBuf::default();
-    while reader.read_record_buf(&mut record).unwrap() {
-        writer.write_record_buf(&record).unwrap();
-    }
-    writer.finish().unwrap();
+    );
 }
 
 fn input(dir: &Path) {
@@ -57,8 +47,8 @@ fn input(dir: &Path) {
     )
     .unwrap();
     fs::write(dir.join("data.sam"), SAM).unwrap();
-    write_alignment(dir, "data.bam", OutputFormat::Bam, SAM);
-    write_alignment(dir, "data.cram", OutputFormat::Cram, SAM);
+    write_alignment(dir, "data.bam", SAM);
+    write_alignment(dir, "data.cram", SAM);
 }
 
 #[test]
@@ -141,12 +131,7 @@ fn native_intersect_checks_alignment_headers_and_bounds_and_resolves_aliases() {
         ),
         ("@SQ\tSN:c\tLN:10\tTP:unknown\n", "", Some("topology")),
     ] {
-        write_alignment(
-            dir,
-            "data.bam",
-            OutputFormat::Bam,
-            &format!("{header}{row}"),
-        );
+        write_alignment(dir, "data.bam", &format!("{header}{row}"));
         let out = cli(dir, &args);
         if let Some(expected) = expected {
             assert!(!out.status.success());

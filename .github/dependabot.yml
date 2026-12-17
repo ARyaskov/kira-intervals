@@ -4,7 +4,7 @@ updates:
     directories: ["/", "/fuzz"]
     groups:
       noodles:
-        patterns: ["noodles-*", "kira-bam"]
+        patterns: ["noodles-*"]
     schedule:
       interval: weekly
   - package-ecosystem: github-actions

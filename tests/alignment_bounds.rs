@@ -70,12 +70,12 @@ fn validates_sam_against_its_own_reference_dictionary() {
 }
 
 #[cfg(feature = "alignment")]
+#[path = "support/alignment.rs"]
+mod fixture;
+
+#[cfg(feature = "alignment")]
 #[test]
 fn coverage_agrees_on_alignment_bounds_in_sam_bam_and_cram() {
-    use kira_bam::{BamReader, BamWriter, types::OutputFormat};
-    use noodles_sam::alignment::RecordBuf;
-    use std::io::Cursor;
-
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let fasta = dir.join("ref.fa");
@@ -99,29 +99,17 @@ fn coverage_agrees_on_alignment_bounds_in_sam_bam_and_cram() {
             "@SQ\tSN:c\tLN:10{topology}\nr\t0\tc\t{pos}\t60\t{cigar}\t*\t0\t0\tAAAA\tIIII\n"
         );
         fs::write(dir.join("data.sam"), &sam).unwrap();
-        for (path, format) in [
-            ("data.bam", OutputFormat::Bam),
-            ("data.cram", OutputFormat::Cram),
-        ] {
+        for path in ["data.bam", "data.cram"] {
             // An insertion-only record cannot form a reference-encoded
             // CRAM slice in the fixture writer.
             if path == "data.cram" && cigar == "4I" {
                 continue;
             }
-            let mut reader =
-                BamReader::from_reader(Cursor::new(sam.clone().into_bytes()), None).unwrap();
-            let mut writer = BamWriter::create_with_reference(
-                Some(&dir.join(path)),
-                reader.header().clone(),
-                format,
+            fixture::transcode(
+                sam.as_bytes(),
+                &dir.join(path),
                 (path == "data.cram").then_some(&fasta),
-            )
-            .unwrap();
-            writer.write_header().unwrap();
-            let mut record = RecordBuf::default();
-            assert!(reader.read_record_buf(&mut record).unwrap());
-            writer.write_record_buf(&record).unwrap();
-            writer.finish().unwrap();
+            );
         }
 
         let base = ["coverage", "-a", "query.bed", "-b"];

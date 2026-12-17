@@ -5,7 +5,7 @@ library exposes interval queries, exact overlap counts, sorted streaming joins,
 sparse coverage and persistent indexes. The executable provides familiar
 BEDTools-style commands and accepts tab-separated BED, bedGraph, GFF3, GTF, VCF,
 SAM and configurable TSV through its text reader. BEDPE is available for
-validation, statistics, endpoint conversion and paired joins. Optional KIRA alignment support adds SAM, BAM
+validation, statistics, endpoint conversion and paired joins. Optional alignment support adds SAM, BAM
 and reference-backed CRAM conversion and alignment counting. The sequence
 commands read FASTA with optional indexed access. See the
 [interoperability guide](docs/INTEROPERABILITY.md) for indexed HTS queries,
@@ -78,7 +78,7 @@ sorting, memory, and verification methods. The [validation guide](docs/VALIDATIO
 covers matched revision benchmarks and independent scientific comparisons.
 
 The default build reuses `kira-simd` for AVX2 byte scanning. The `alignment`
-feature reuses `kira-bam` for alignment I/O. See the
+feature uses `noodles` for alignment I/O. See the
 [KIRA integration inventory](docs/KIRA_INTEGRATION.md) and
 [algorithm references](docs/ALGORITHMS.md). Read
 [hardware and resource limits](docs/HARDWARE.md) before scaling up. See [worker scheduling](docs/WORKERS.md),

@@ -26,19 +26,23 @@ source snapshot or published crate, which can differ from the head.
   byte scanner. Its ARM byte functions and selected ASCII/u32 helpers
   delegate to scalar in that release. KIRA Intervals uses an isolated NEON
   byte scanner until equivalent upstream vector functionality is available.
-- [kira-bam 0.6.0](https://docs.rs/kira-bam/0.6.0/kira_bam/) supplies
-  `BamReader::open_with_reference`, `header`, `read_record_buf` and
-  `BamWriter` behind `alignment`. Borrowed CIGAR and header-backed contig
-  views avoid an intermediate BED render. The adapter uses noodles-sam
-  **0.93.0** because the upstream public buffer and header types use that
-  minor version. The newer 0.94 minor yields different Rust types. KIRA BAM's
-  automatic memory setting is based on total memory. Its indexed access
-  helpers are internal. A reference-aware CRAM fixture with qualities passed.
-  Upstream decoding of a CRAM generated with absent qualities returned
-  `missing external block: 28` during exploratory verification.
+- The optional `alignment` feature uses noodles directly for streaming
+  and indexed I/O. Both paths use the same SAM header, record and reference
+  types. SAM and BAM reuse a record buffer. CRAM uses the buffered reader
+  with an indexed FASTA repository when a reference is supplied.
 
 ## Evaluated boundaries
 
+- A local integration check with kira-bam 0.6.2 passed a decoded record
+  to `Alignment::from_record` and wrote a record from
+  `AlignmentReader::next_record` through `BamWriter`. Both projects use
+  noodles-sam 0.96. The interval crate builds independently of the sibling
+  checkout.
+- [kira-bam 0.6.1](https://docs.rs/crate/kira-bam/0.6.1/source/Cargo.toml)
+  requires noodles-sam 0.93 and noodles-bam 0.98. Its public record types
+  are incompatible with noodles-sam 0.96. Exchange SAM or BAM streams with
+  this release. Rust callers passing records to `Alignment::from_record`
+  should use the noodles-sam version in this project's manifest.
 - Cached [kira_kv_engine 0.12.0](https://docs.rs/kira_kv_engine/0.12.0/)
   (`7b9b906b3f3fc62a2c6868385033ceb96ec04375`) provides
   `HybridIndex::lookup_verified` and `IndexBuilder::build_exact_u64`.
@@ -55,8 +59,8 @@ source snapshot or published crate, which can differ from the head.
   and writers. Some generic backend modules are private.
 - Cached kira-ls-aligner 0.8.3
   (`a1b968002a5f5dbd7be8c3c9d48e9a9a36cd4631`) uses KIRA BAM 0.6.0 and
-  compatible noodles SAM record types. This is a potential fused data
-  boundary for downstream interval assignment.
+  older noodles SAM record types. A shared in-memory adapter requires
+  matching dependency versions.
 - Local kira-pairs, kira-scg, kira-scio and kira-biodata-manager checkouts
   informed paired-fragment, assay, and dataset interoperability planning.
   The kira-scg CI structure informed the lint gate, broad test matrix and

@@ -1,31 +1,9 @@
 #![cfg(feature = "alignment")]
 
-use std::{fs, path::Path, process::Command};
+use std::{fs, process::Command};
 
-use kira_bam::{BamReader, BamWriter, types::OutputFormat};
-use noodles_sam::alignment::RecordBuf;
-
-fn transcode(sam: &Path, target: &Path, reference: &Path) {
-    let mut reader = BamReader::open(sam).unwrap();
-    let cram = target.extension().unwrap() == "cram";
-    let mut writer = BamWriter::create_with_reference(
-        Some(target),
-        reader.header().clone(),
-        if cram {
-            OutputFormat::Cram
-        } else {
-            OutputFormat::Bam
-        },
-        cram.then_some(reference),
-    )
-    .unwrap();
-    writer.write_header().unwrap();
-    let mut record = RecordBuf::default();
-    while reader.read_record_buf(&mut record).unwrap() {
-        writer.write_record_buf(&record).unwrap();
-    }
-    writer.finish().unwrap();
-}
+#[path = "support/alignment.rs"]
+mod fixture;
 
 #[test]
 fn coverage_validates_read_groups_across_alignment_formats() {
@@ -51,7 +29,11 @@ fn coverage_validates_read_groups_across_alignment_formats() {
         for format in formats {
             let name = format!("b.{format}");
             if *format != "sam" {
-                transcode(&sam, &root.join(&name), &reference);
+                fixture::transcode(
+                    &fs::read(&sam).unwrap(),
+                    &root.join(&name),
+                    name.ends_with(".cram").then_some(&reference),
+                );
             }
             let mut command = Command::new(env!("CARGO_BIN_EXE_kira-intervals"));
             command.current_dir(root).args([

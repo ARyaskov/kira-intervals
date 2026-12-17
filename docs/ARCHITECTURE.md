@@ -3,8 +3,8 @@
 `Interval` validates unsigned 64-bit ranges. `formats::IntervalReader` reads
 entries with a bounded line buffer and converts text coordinates at the input
 boundary. Its source payload is retained when a command emits complete records.
-The optional alignment module exposes checked borrowed views of noodles records
-read by KIRA.
+The optional alignment module exposes checked borrowed views of records
+decoded directly by noodles.
 
 The CLI chooses an endpoint index for unrestricted count-only intersection,
 a sorted sweep on explicit sorted input, a persistent reader when supplied,

@@ -141,11 +141,12 @@ fn bad_order_and_cross_run_duplicate_mates_are_rejected() {
 }
 
 #[cfg(feature = "alignment")]
+#[path = "support/alignment.rs"]
+mod fixture;
+
+#[cfg(feature = "alignment")]
 #[test]
 fn multicov_releases_finished_groups_under_a_shared_small_budget() {
-    use kira_bam::{BamReader, BamWriter, types::OutputFormat};
-    use noodles_sam::alignment::RecordBuf;
-    use std::io::Cursor;
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     fs::write(dir.join("targets.bed"), "c\t0\t10000\n").unwrap();
@@ -164,20 +165,7 @@ fn multicov_releases_finished_groups_under_a_shared_small_budget() {
                 sam.push_str(&row(&format!("r{i:04}"), 129, "c", 6001 + i * 4, 60, "A"));
             }
         }
-        let mut reader = BamReader::from_reader(Cursor::new(sam.into_bytes()), None).unwrap();
-        let mut writer = BamWriter::create_with_reference(
-            Some(&dir.join(file)),
-            reader.header().clone(),
-            OutputFormat::Bam,
-            None::<&Path>,
-        )
-        .unwrap();
-        writer.write_header().unwrap();
-        let mut record = RecordBuf::default();
-        while reader.read_record_buf(&mut record).unwrap() {
-            writer.write_record_buf(&record).unwrap();
-        }
-        writer.finish().unwrap();
+        fixture::transcode(sam.as_bytes(), &dir.join(file), None);
     };
     fixture(true, "name.bam");
     fixture(false, "coordinate.bam");

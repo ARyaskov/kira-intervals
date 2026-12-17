@@ -1,20 +1,12 @@
-use std::{
-    borrow::Cow,
-    io::{self, Write},
-    mem::size_of,
-    num::NonZeroUsize,
-    path::Path,
-    slice,
-    sync::{Arc, Mutex},
-};
+use std::{borrow::Cow, mem::size_of, num::NonZeroUsize, path::Path, slice};
 
-use kira_bam::{BamWriter, types::OutputFormat};
 use kira_intervals::{
     Error, Interval, Strand,
     algorithms::IntervalIndex,
     alignment::{Alignment, AlignmentReader},
     formats::{Format, split_blocks},
 };
+use noodles_sam::alignment::io::Write as _;
 use noodles_sam::{
     Header,
     alignment::{
@@ -125,11 +117,6 @@ pub(super) fn bedtobam(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let genome = args.require("-g")?;
     check_stdin([source, genome])?;
     let mapq = MappingQuality::new(args.number("-mapq", 255_u8)?);
-    let output_format = if args.has("-ubam") {
-        OutputFormat::UncompressedBam
-    } else {
-        OutputFormat::Bam
-    };
     let (reader, input_format) = args.reader(source, "--format")?;
     let blocked = args.has("-bed12");
     if input_format == Format::Sam {
@@ -154,18 +141,18 @@ pub(super) fn bedtobam(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
         header = header.add_reference_sequence(name, Map::<ReferenceSequence>::new(length));
     }
-    let pending = BamOutput::default();
-    let mut bam = BamWriter::from_writer(Box::new(pending.clone()), header.build(), output_format)
-        .map_err(|error| invalid(format!("cannot open BAM writer: {error:#}")))?;
-    bam.write_header()
-        .map_err(|error| invalid(format!("cannot write BAM header: {error:#}")))?;
-    pending.drain(out)?;
+    let header = header.build();
+    let mut builder = noodles_bgzf::io::writer::Builder::default();
+    if args.has("-ubam") {
+        builder = builder.set_compression_level(noodles_bgzf::io::writer::CompressionLevel::NONE);
+    }
+    let mut bam = noodles_bam::io::Writer::from(builder.build_from_writer(out));
+    bam.write_header(&header)?;
 
     let mut alignment = RecordBuf::default();
     for record in records(reader) {
         let record = record?;
-        let reference = bam
-            .header()
+        let reference = header
             .reference_sequences()
             .get_full(record.contig.as_bytes());
         let Some((id, _, reference)) = reference else {
@@ -236,46 +223,10 @@ pub(super) fn bedtobam(args: &Args, out: Output<'_>) -> Result<(), Error> {
         } else {
             push_cigar(operations, Kind::Match, span.len());
         }
-        bam.write_record_buf(&alignment)
-            .map_err(|error| invalid(format!("cannot write BAM record: {error:#}")))?;
-        pending.drain(out)?;
+        bam.write_alignment_record(&header, &alignment)?;
     }
-    bam.finish()
-        .map_err(|error| invalid(format!("cannot finish BAM output: {error:#}")))?;
-    pending.drain(out)?;
+    bam.try_finish()?;
     Ok(())
-}
-
-// kira-bam requires an owned Send sink. Retain only the compressed output
-// emitted by each encoder call, then forward it to the caller's writer.
-#[derive(Clone, Default)]
-struct BamOutput(Arc<Mutex<Vec<u8>>>);
-
-impl BamOutput {
-    fn drain(&self, out: Output<'_>) -> io::Result<()> {
-        let mut buffer = self
-            .0
-            .lock()
-            .map_err(|_| io::Error::other("BAM output buffer unavailable"))?;
-        out.write_all(&buffer)?;
-        buffer.clear();
-        Ok(())
-    }
-}
-
-impl Write for BamOutput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let mut buffer = self
-            .0
-            .lock()
-            .map_err(|_| io::Error::other("BAM output buffer unavailable"))?;
-        buffer.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn feature_name(payload: &str, format: Format) -> Option<&str> {
@@ -763,7 +714,7 @@ mod tests {
         let mut output = Vec::new();
         bedtobam(&args, &mut output).unwrap();
 
-        let mut bam = AlignmentReader::from_reader(io::Cursor::new(output), None).unwrap();
+        let mut bam = AlignmentReader::from_reader(std::io::Cursor::new(output), None).unwrap();
         let header = bam.header().reference_sequences();
         assert_eq!(header.get_index_of(&b"other"[..]), Some(0));
         assert_eq!(header.get_index_of(&b"ctg"[..]), Some(1));

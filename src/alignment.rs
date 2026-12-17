@@ -1,8 +1,8 @@
-//! Borrowed interval views over kira-bam's SAM, BAM, and CRAM records.
+//! Borrowed interval views over SAM, BAM, and CRAM records.
 
 use std::{fs::File, io, path::Path};
 
-use kira_bam::BamReader;
+use noodles_fasta as fasta;
 use noodles_sam::header::record::value::map::reference_sequence::tag::MOLECULE_TOPOLOGY;
 use noodles_sam::{
     Header,
@@ -160,12 +160,73 @@ impl<'a> Alignment<'a> {
     }
 }
 
-/// A reusable record buffer for streamed alignments decoded by kira-bam.
+type Input = Box<dyn io::Read + Send>;
+type Stream = io::BufReader<Input>;
+
+enum Decoder {
+    Sam(noodles_sam::io::Reader<Stream>),
+    Bam(noodles_bam::io::Reader<Stream>),
+    Cram(Box<noodles_cram::io::BufReader<Stream>>),
+}
+
+// Read across short reads, then replay the signature without seeking or reopening stdin.
+fn probe(mut input: impl io::Read + Send + 'static) -> io::Result<([u8; 4], Input)> {
+    use io::Read;
+    let mut prefix = [0; 4];
+    let mut bytes = Vec::with_capacity(4);
+    input.by_ref().take(4).read_to_end(&mut bytes)?;
+    prefix[..bytes.len()].copy_from_slice(&bytes);
+    let replay = io::Cursor::new(bytes).chain(input);
+    Ok((prefix, Box::new(replay)))
+}
+
+impl Decoder {
+    fn open(
+        input: impl io::Read + Send + 'static,
+        reference: Option<&Path>,
+    ) -> io::Result<(Self, Header)> {
+        let (magic, stream) = probe(input)?;
+        if &magic == b"CRAM" {
+            let repository = reference
+                .map(|path| fasta::io::indexed_reader::Builder::default().build_from_path(path))
+                .transpose()?
+                .map(fasta::repository::adapters::IndexedReader::new)
+                .map(fasta::Repository::new)
+                .unwrap_or_default();
+            let mut reader = noodles_cram::io::reader::Builder::default()
+                .set_reference_sequence_repository(repository)
+                .build_from_reader(io::BufReader::with_capacity(1 << 20, stream));
+            let header = reader.read_header()?;
+            return Ok((
+                Self::Cram(Box::new(noodles_cram::io::BufReader::new(reader))),
+                header,
+            ));
+        }
+        let (magic, stream) = if magic.starts_with(&[0x1f, 0x8b]) {
+            probe(noodles_bgzf::io::Reader::new(stream))?
+        } else {
+            (magic, stream)
+        };
+        let stream = io::BufReader::with_capacity(1 << 20, stream);
+        if &magic == b"BAM\x01" {
+            let mut reader = noodles_bam::io::Reader::from(stream);
+            let header = reader.read_header()?;
+            Ok((Self::Bam(reader), header))
+        } else {
+            let mut reader = noodles_sam::io::Reader::new(stream);
+            let header = reader.read_header()?;
+            Ok((Self::Sam(reader), header))
+        }
+    }
+}
+
+/// A reusable record buffer for streamed alignments decoded by noodles.
 ///
 /// SAM, BGZF SAM, BAM, and CRAM are detected from their signatures. Reference
 /// dependent CRAM requires an indexed FASTA passed as `reference`.
 pub struct AlignmentReader {
-    reader: BamReader,
+    reader: Decoder,
+    header: Header,
     record: RecordBuf,
 }
 
@@ -187,9 +248,9 @@ impl AlignmentReader {
         reference: Option<&Path>,
     ) -> Result<Self, Error> {
         Hardware::detect()?;
-        let reader = BamReader::from_reader(input, reference)
+        let (reader, header) = Decoder::open(input, reference)
             .map_err(|err| invalid(format!("cannot open alignment stream: {err:#}")))?;
-        for (name, sequence) in reader.header().reference_sequences() {
+        for (name, sequence) in header.reference_sequences() {
             let name: &[u8] = name.as_ref();
             if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
                 return Err(invalid("SAM @SQ requires a valid SN reference name"));
@@ -204,33 +265,36 @@ impl AlignmentReader {
         }
         Ok(Self {
             reader,
+            header,
             record: RecordBuf::default(),
         })
     }
 
     /// Return the source header and reference dictionary.
     pub fn header(&self) -> &Header {
-        self.reader.header()
+        &self.header
     }
 
     fn advance(&mut self) -> Result<bool, Error> {
-        self.reader
-            .read_record_buf(&mut self.record)
-            .map_err(|err| invalid(format!("cannot decode alignment record: {err:#}")))
+        match &mut self.reader {
+            Decoder::Sam(reader) => reader.read_record_buf(&self.header, &mut self.record),
+            Decoder::Bam(reader) => reader.read_record_buf(&self.header, &mut self.record),
+            Decoder::Cram(reader) => reader.read_record_buf(&self.header, &mut self.record),
+        }
+        .map(|n| n != 0)
+        .map_err(|err| invalid(format!("cannot decode alignment record: {err:#}")))
     }
 
     /// Advance one record and borrow the decoded fields and their header.
     pub fn next_record(&mut self) -> Result<Option<(&Header, &RecordBuf)>, Error> {
-        Ok(self
-            .advance()?
-            .then_some((self.reader.header(), &self.record)))
+        Ok(self.advance()?.then_some((&self.header, &self.record)))
     }
 
     /// Advance to the next mapped record and borrow its interval fields.
     pub fn next_mapped(&mut self) -> Result<Option<Alignment<'_>>, Error> {
         while self.advance()? {
             if !self.record.flags().is_unmapped() {
-                return Alignment::from_record(self.reader.header(), &self.record);
+                return Alignment::from_record(&self.header, &self.record);
             }
         }
         Ok(None)
@@ -261,6 +325,10 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/alignment.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
@@ -269,23 +337,69 @@ mod tests {
 skip\t4\t*\t0\t0\t*\t*\t0\t0\t*\t*\n\
 r\t16\tctg\t8\t33\t2M3N3M1D2M\t*\t0\t0\tAAAAAAA\t*\n";
 
+    struct ShortReads(Cursor<Vec<u8>>);
+
+    impl io::Read for ShortReads {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn nonseekable_signature_detection_replays_every_byte() {
+        use io::Write;
+
+        let mut bgzf = noodles_bgzf::io::Writer::new(Vec::new());
+        bgzf.write_all(&SAM[..2]).unwrap();
+        bgzf.flush().unwrap();
+        bgzf.write_all(&SAM[2..]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bam = dir.path().join("data.bam");
+        fixture::transcode(SAM, &bam, None);
+        for bytes in [
+            SAM.to_vec(),
+            bgzf.finish().unwrap(),
+            std::fs::read(bam).unwrap(),
+        ] {
+            let mut reader =
+                AlignmentReader::from_reader(ShortReads(Cursor::new(bytes)), None).unwrap();
+            assert!(
+                reader
+                    .next_record()
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .flags()
+                    .is_unmapped()
+            );
+            let mapped = reader.next_mapped().unwrap().unwrap();
+            assert_eq!((mapped.name, mapped.interval()), ("r", span(7, 18)));
+            assert!(reader.next_record().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn bam_truncation_and_zero_length_records_are_not_clean_eof() {
+        use io::Write;
+
+        let encode = |raw: &[u8]| {
+            let mut writer = noodles_bgzf::io::Writer::new(Vec::new());
+            writer.write_all(raw).unwrap();
+            writer.finish().unwrap()
+        };
+        let truncated = encode(b"BAM\x01\x08\0\0\0@SQ");
+        assert!(AlignmentReader::from_reader(Cursor::new(truncated), None).is_err());
+        let zero = encode(b"BAM\x01\0\0\0\0\0\0\0\0\0\0\0\0");
+        let mut reader = AlignmentReader::from_reader(Cursor::new(zero), None).unwrap();
+        assert!(reader.next_record().is_err());
+    }
+
     #[test]
     fn projects_a_spliced_bam_round_trip_without_serializing_as_text() {
-        let mut sam = BamReader::from_reader(Cursor::new(SAM), None).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let bam = directory.path().join("records.bam");
-        let mut writer = kira_bam::BamWriter::create(
-            Some(&bam),
-            sam.header().clone(),
-            kira_bam::types::OutputFormat::Bam,
-        )
-        .unwrap();
-        writer.write_header().unwrap();
-        let mut record = RecordBuf::default();
-        while sam.read_record_buf(&mut record).unwrap() {
-            writer.write_record_buf(&record).unwrap();
-        }
-        writer.finish().unwrap();
+        fixture::transcode(SAM, &bam, None);
 
         let mut bam = AlignmentReader::open(&bam, None).unwrap();
         let record = bam.next_mapped().unwrap().unwrap();
@@ -330,19 +444,8 @@ r\t16\tctg\t8\t33\t2M3N3M1D2M\t*\t0\t0\tAAAAAAA\t*\n";
         )
         .unwrap();
         let sam = b"@SQ\tSN:ctg\tLN:100\nr\t0\tctg\t11\t31\t3M\t*\t0\t0\tAAA\tIII\n";
-        let mut sam = BamReader::from_reader(Cursor::new(sam), None).unwrap();
         let path = directory.path().join("records.cram");
-        let mut writer = kira_bam::BamWriter::create_with_reference(
-            Some(&path),
-            sam.header().clone(),
-            kira_bam::types::OutputFormat::Cram,
-            Some(&fasta),
-        )
-        .unwrap();
-        let mut record = RecordBuf::default();
-        assert!(sam.read_record_buf(&mut record).unwrap());
-        writer.write_record_buf(&record).unwrap();
-        writer.finish().unwrap();
+        fixture::transcode(sam, &path, Some(&fasta));
 
         let mut input = AlignmentReader::open(&path, Some(&fasta)).unwrap();
         let alignment = input.next_mapped().unwrap().unwrap();
