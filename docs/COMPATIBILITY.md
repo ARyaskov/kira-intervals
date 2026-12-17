@@ -19,8 +19,8 @@ complete record multiset for sorting.
 | `complement` | `-i -g -L`. Genome dictionary order. |
 | `closest` | `-a -b -d -D -k -t -io -iu -id -fu -fd -mdb -s -S -names -filenames -header`, plus `--min-distance` and `--max-distance`. A order, followed by database order for `-mdb each`, then selection rank. Signed ties are emitted upstream before downstream when all ties are requested. |
 | `window` | `-a -b -w -l -r -sw -sm -Sm -c -u -v`. A order followed by B coordinate order. |
-| `coverage` | `-a -b -counts -mean -d -hist -split -s -S`. A order followed by ascending position or depth. The unit of count is an input feature. Breadth is the union of covered bases. |
-| `genomecov` | `-i -g -bg -bga -d -dz -split -ignoreD`, or `-ibam` with an alignment-enabled build. Genome dictionary order, then ascending coordinate or depth. |
+| `coverage` | `-a -b -counts -mean -d -hist -split -s -S -sorted -g`. A order followed by ascending position or depth. The unit of count is an input feature. Breadth is the union of covered bases. |
+| `genomecov` | `-i -g -bg -bga -d -dz -split -ignoreD -sorted`, or `-ibam` with an alignment-enabled build. Genome dictionary order, then ascending coordinate or depth. |
 | `multiinter`, `unionbedg` | `-i -names -header -empty -g`, with `-filler` for unionbedg. Inputs must be independently sorted. The streaming merge coalesces adjacent and overlapping intervals within each multiinter file. Overlapping signal values in a single unionbedg track are rejected. Coordinate order, using genome order for `-empty`. |
 | `map` | `-a -b -c -o -null -s -S`. A order, B coordinate order for collapsed aggregations. |
 | `jaccard` | `-a -b`. A single summary row over merged sets. |
@@ -100,10 +100,11 @@ input. Gzip is detected by magic bytes and validates concatenated members.
 This also decodes BGZF as gzip, without requiring the BGZF-specific terminal
 marker or furnishing virtual offsets. `--gzip` compresses compatible text
 stdout. Genome dictionaries accept the first two columns of a sizes or FAI
-file. Sequence operations use the FASTA stream directly.
+file. See [seed policies](SHUFFLE.md) for --seed auto and --replicate.
 
-BCF, Tabix access, paired-record interval joins, and binary alignment
-intersection are open. BAM-specific intersection flags
+See [interoperability](INTEROPERABILITY.md) for --bgzf output, BCF,
+Tabix access, paired-record joins and binary alignment intersection.
+BAM-specific intersection flags
 `-bed` and `-ubam` are unsupported on `intersect`. The native bedtobam
 command has its own `-ubam` flag. Full GFF/VCF semantic validation, absolute
 BEDTools output ordering, signed multi-database edge cases, and the

@@ -5,9 +5,11 @@ library exposes interval queries, exact overlap counts, sorted streaming joins,
 sparse coverage and persistent indexes. The executable provides familiar
 BEDTools-style commands and accepts tab-separated BED, bedGraph, GFF3, GTF, VCF
 SAM and configurable TSV through its text reader. BEDPE is available for
-validation, statistics and endpoint conversion. Optional KIRA alignment support adds SAM, BAM
+validation, statistics, endpoint conversion and paired joins. Optional KIRA alignment support adds SAM, BAM
 and reference-backed CRAM conversion and alignment counting. The sequence
-commands read FASTA.
+commands read FASTA with optional indexed access. See the
+[interoperability guide](docs/INTEROPERABILITY.md) for indexed HTS queries,
+BCF, binary tracks, transcript projection and optional runtime dependencies.
 
 ## Install
 
@@ -54,7 +56,8 @@ On the measured 100,000-record synthetic workload on an Intel Core i7-12700,
 unsorted overlap counts took 33 ms and approximately 4.6 MiB peak RSS, versus
 795 ms and 38.7 MiB for BEDTools v2.31.1. The result applies to that workload.
 The [benchmark report](docs/PERFORMANCE.md) includes sorted counts, coverage,
-sorting, memory, and verification methods.
+sorting, memory, and verification methods. The [validation guide](docs/VALIDATION.md)
+covers matched revision benchmarks and independent scientific comparisons.
 
 The default build reuses `kira-simd` for AVX2 byte scanning. The `alignment`
 feature reuses `kira-bam` for alignment I/O. See the
