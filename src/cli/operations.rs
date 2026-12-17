@@ -1339,7 +1339,9 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
         let filter = Filter::new(args)?;
         let cached =
             index.numeric_column() == Some(column) && !matches!(operation, "distinct" | "collapse");
-        let (reader, _) = args.reader(args.require("-a")?, "--a-format")?;
+        let (reader, format) =
+            super::alignment_join::Reader::open(args, args.require("-a")?, "--a-format", true)?;
+        let reader = reader.inherit_projection(&index, format);
         return reader.visit_views(|entry| {
             let EntryView::Record(row) = entry else {
                 return Ok(());

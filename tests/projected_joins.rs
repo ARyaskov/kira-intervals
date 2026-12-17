@@ -60,3 +60,61 @@ fn cached_and_legacy_indexes_match_split_and_map() {
         }
     }
 }
+
+#[test]
+fn map_and_intersect_inherit_the_same_index_coordinates() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    fs::write(d.join("a.vcf"), "c\t10\t.\tAT\tA\t.\t.\t.\n").unwrap();
+    fs::write(d.join("b.vcf"), "c\t11\t.\tA\tT\t.\t.\t.\n").unwrap();
+    fs::write(d.join("a.tsv"), "a\t9\tc\t11\t+\n").unwrap();
+    fs::write(d.join("b.tsv"), "b\t10\tc\t11\t+\n").unwrap();
+    for (ext, flag, mode, expected) in [
+        ("vcf", "--variant-overlap", "pos", "0"),
+        ("vcf", "--variant-overlap", "record", "1"),
+        ("vcf", "--variant-overlap", "affected", "1"),
+        ("tsv", "--columns", "3,2,4,5", "1"),
+    ] {
+        ok(
+            d,
+            &[
+                "index",
+                "-i",
+                &format!("b.{ext}"),
+                flag,
+                mode,
+                "--output",
+                "db",
+            ],
+        );
+        let input = format!("a.{ext}");
+        for op in [
+            &["intersect", "-c"][..],
+            &["map", "-o", "count", "-c", "2", "-null", "0"],
+        ] {
+            let args = [op, &["-a", &input, "--index", "db"]].concat();
+            assert_eq!(ok(d, &args).trim().split('\t').next_back(), Some(expected));
+            assert!(
+                !run(
+                    d,
+                    &[
+                        &args[..],
+                        &[
+                            flag,
+                            if ext == "tsv" {
+                                "1,2,3"
+                            } else if mode == "pos" {
+                                "record"
+                            } else {
+                                "pos"
+                            }
+                        ]
+                    ]
+                    .concat()
+                )
+                .status
+                .success()
+            );
+        }
+    }
+}

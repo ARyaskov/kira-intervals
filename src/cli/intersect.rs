@@ -551,18 +551,7 @@ pub(super) fn run(
     let (mut a_reader, a_format) =
         super::alignment_join::Reader::open(args, a_path, "--a-format", true)?;
     if let Some(index) = &persistent {
-        if let Some(policy) = index.projection() {
-            if a_format == Format::Vcf
-                && let Some(mode) = policy.variant_overlap
-            {
-                a_reader = a_reader.with_variant_overlap(mode);
-            }
-            if a_format == Format::Tsv
-                && let Some(columns) = policy.columns
-            {
-                a_reader = a_reader.with_tsv_columns(columns);
-            }
-        }
+        a_reader = a_reader.inherit_projection(index, a_format);
         let schema = mode
             .misses
             .then(|| RecordSchema::from_index(index, declared))

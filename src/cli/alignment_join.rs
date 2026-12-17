@@ -50,7 +50,24 @@ impl Reader {
         Ok((Self::Text(Box::new(reader)), format))
     }
 
-    pub(super) fn with_variant_overlap(self, mode: VariantOverlap) -> Self {
+    /// IndexKeys has already rejected conflicting explicit options for B.
+    pub(super) fn inherit_projection(mut self, index: &PersistentIndex, format: Format) -> Self {
+        if let Some(policy) = index.projection() {
+            if format == Format::Vcf
+                && let Some(mode) = policy.variant_overlap
+            {
+                self = self.with_variant_overlap(mode);
+            }
+            if format == Format::Tsv
+                && let Some(columns) = policy.columns
+            {
+                self = self.with_tsv_columns(columns);
+            }
+        }
+        self
+    }
+
+    fn with_variant_overlap(self, mode: VariantOverlap) -> Self {
         match self {
             Self::Text(reader) => Self::Text(Box::new(reader.with_variant_overlap(mode))),
             #[cfg(feature = "alignment")]
@@ -58,7 +75,7 @@ impl Reader {
         }
     }
 
-    pub(super) fn with_tsv_columns(self, columns: TsvColumns) -> Self {
+    fn with_tsv_columns(self, columns: TsvColumns) -> Self {
         match self {
             Self::Text(reader) => Self::Text(Box::new(reader.with_tsv_columns(columns))),
             #[cfg(feature = "alignment")]
