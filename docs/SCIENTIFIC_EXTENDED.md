@@ -40,3 +40,20 @@ mosdepth, and VCF, BCF, BGZF, and binary track interoperability. Run both
 suites when checking a release. The synthetic expectations fix specific
 coordinate, numerical, and filtering semantics. The reports identify the
 tested public commands and versions.
+
+## CI coverage
+
+The compatibility workflow runs the seeded Python checks, BEDTools and the
+expanded independent scientific comparisons on every pull request. It
+builds the official 1.25 SAMtools and BCFtools archives with release asset
+checksums and runs the regional Rust tests with
+`KIRA_REQUIRE_HTS_TEST_TOOLS=1`. Missing tools in that job cause failure.
+
+Scheduled, manually dispatched and release runs also exercise mosdepth,
+UCSC, and GenomicRanges using a checksum-verified GENCODE Basic V49 snapshot.
+The GenomicRanges run uses Bioconductor 3.24 (R 4.6), pinned by container
+digest. A separate Python check reads and filters interval tables through
+Bioframe and PyRanges. Scientific reports list completed comparisons and
+oracle versions. UCSC's binary checksums identify the versions executed by
+the workflow. UCSC and external annotation comparisons are intentionally
+omitted from the shorter per-PR run.

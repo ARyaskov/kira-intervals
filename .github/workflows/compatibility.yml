@@ -24,8 +24,82 @@ jobs:
           mkdir reference
           tar -xzf bedtools.tar.gz --strip-components=1 -C reference
           make -C reference -j "$(nproc)"
+      - name: Build pinned HTS oracle tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=1.25
+          build_hts_tool() {
+            local tool="$1" checksum="$2"
+            local archive="${tool}-${version}.tar.bz2"
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://github.com/samtools/${tool}/releases/download/${version}/${archive}" \
+              -o "$archive"
+            printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
+            tar -xjf "$archive"
+            (
+              cd "${tool}-${version}"
+              ./configure --prefix="$RUNNER_TEMP/kira-hts"
+              make -j "$(nproc)"
+              make install
+            )
+          }
+          build_hts_tool samtools 8bbd2b3cb447953149a74ab0b00e3ec4e88a789a27b8373a31fa6b5b2dee02b1
+          build_hts_tool bcftools f96e583d2315998645bb56756f1c8f230c489512db2655b0f623198ebc8a2d99
+          make -C "samtools-${version}/htslib-${version}" -j "$(nproc)" prefix="$RUNNER_TEMP/kira-hts" all
+          make -C "samtools-${version}/htslib-${version}" prefix="$RUNNER_TEMP/kira-hts" install
+          printf '%s\n' "$RUNNER_TEMP/kira-hts/bin" "$PWD/reference/bin" >> "$GITHUB_PATH"
+          printf 'LD_LIBRARY_PATH=%s\n' "$RUNNER_TEMP/kira-hts/lib" >> "$GITHUB_ENV"
+      - name: Run regional Rust regressions with all HTS oracles
+        env:
+          KIRA_REQUIRE_HTS_TEST_TOOLS: '1'
+        run: |
+          samtools --version
+          bcftools --version
+          bgzip --version
+          tabix --version
+          cargo test --workspace --all-features --locked --test regional --test read_groups --test template_assignment
+      - run: python3 -m unittest discover -s scripts/benchmark -p test_matrix.py
       - run: cargo build --release --locked --all-features
       - run: python3 scripts/compatibility.py target/release/kira-intervals reference/bin/bedtools --alignment --report compatibility.json
+      - name: Check independent numerical and interval oracles
+        run: python3 scripts/scientific_extended.py target/release/kira-intervals --report scientific-extended.json
+      - name: Check extended HTS, mosdepth and table compatibility
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/brentp/mosdepth/releases/download/v0.3.15/mosdepth \
+            -o "$RUNNER_TEMP/kira-hts/bin/mosdepth"
+          printf '%s  %s\n' 8abd890f5ceeddebc10315cfdef5b909713be4fb67610b7d089f4dc25cf0cde2 \
+            "$RUNNER_TEMP/kira-hts/bin/mosdepth" | sha256sum --check
+          chmod 755 "$RUNNER_TEMP/kira-hts/bin/mosdepth"
+          for tool in bedToBigBed bigBedToBed bedGraphToBigWig bigWigToBedGraph; do
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://hgdownload.soe.ucsc.edu/admin/exe/linux.x86_64/$tool" -o "$RUNNER_TEMP/kira-hts/bin/$tool"
+            chmod 755 "$RUNNER_TEMP/kira-hts/bin/$tool"
+          done
+          KIRA_REQUIRE_BIGWIG_TEST_TOOLS=1 cargo test --workspace --all-features --locked --test signal
+          export KIRA_BIOC_IMAGE=bioconductor/bioconductor_docker@sha256:22076fdac859b17adf581509d2995dc81740f65b8d24225500da772b1c185ebe
+          export KIRA_R_LIBRARY="$RUNNER_TEMP/kira-r-library"
+          mkdir "$KIRA_R_LIBRARY"
+          docker run --rm -v "$KIRA_R_LIBRARY:/library" -e R_LIBS_USER=/library \
+            "$KIRA_BIOC_IMAGE" Rscript -e 'BiocManager::install("GenomicRanges", ask=FALSE, update=FALSE); stopifnot(packageVersion("GenomicRanges") == "1.66.0")'
+          cat > "$RUNNER_TEMP/kira-hts/bin/Rscript" <<'SH'
+          #!/usr/bin/env bash
+          exec docker run --rm -v "$PWD:/work:ro" -w /work -v "$KIRA_R_LIBRARY:/library:ro" \
+            -e R_LIBS_USER=/library "$KIRA_BIOC_IMAGE" Rscript "$@"
+          SH
+          chmod 755 "$RUNNER_TEMP/kira-hts/bin/Rscript"
+          source=https://hgdownload.soe.ucsc.edu/goldenPath/hg38/database/wgEncodeGencodeBasicV49.txt.gz
+          curl --fail --silent --show-error --location --retry 3 "$source" -o gencode-v49.gz
+          echo 'f7f63e50d8967b435aec919964d009a72d9c7f72d24e6f68d699c55ad8debae2  gencode-v49.gz' | sha256sum --check
+          python3 scripts/scientific_validation.py target/release/kira-intervals --ucsc \
+            --gencode gencode-v49.gz --source "$source" --report scientific.json
+          python3 scripts/scientific_extended.py target/release/kira-intervals --ucsc --report scientific-ucsc.json
+          python3 -m venv "$RUNNER_TEMP/bio-tables"
+          "$RUNNER_TEMP/bio-tables/bin/python" -m pip install 'bioframe==0.8.0' 'pyranges==0.1.7'
+          "$RUNNER_TEMP/bio-tables/bin/python" scripts/scientific_tables.py target/release/kira-intervals --report scientific-tables.json
       - name: Measure a matched-output workload
         env:
           WORKLOAD: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '100000' || '1000' }}
@@ -39,3 +113,7 @@ jobs:
           path: |
             compatibility.json
             benchmark.json
+            scientific-extended.json
+            scientific.json
+            scientific-tables.json
+            scientific-ucsc.json
