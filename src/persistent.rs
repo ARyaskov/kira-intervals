@@ -11,11 +11,13 @@ use tempfile::NamedTempFile;
 
 use crate::{Error, Interval, Record, Strand, formats::Format};
 
+mod bounded;
 mod projection;
 use crate::{
     formats::{TsvColumns, VariantOverlap},
     reference::ReferenceDictionary,
 };
+pub use bounded::StagedIndex;
 pub use projection::Projection;
 mod sections;
 pub use sections::SectionedIndex;

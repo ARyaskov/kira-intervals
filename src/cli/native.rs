@@ -404,3 +404,133 @@ pub(super) fn index_input(
     };
     Ok((rows, format, fingerprint))
 }
+
+pub(super) fn bounded_index(args: &Args, input: &str, output: &str) -> Result<(), Error> {
+    use kira_intervals::persistent::StagedIndex;
+    use std::io::{self, BufWriter, Seek};
+    let external = match args.get("--algorithm") {
+        None if args.has("-sorted") => false,
+        Some("external") if !args.has("-sorted") => true,
+        _ => return Err(invalid("use either -sorted or --algorithm external")),
+    };
+    let input_stream = || -> Result<Box<dyn Read>, Error> {
+        if matches!(input, "-" | "stdin") {
+            Ok(Box::new(std::io::stdin().lock()))
+        } else {
+            Ok(Box::new(std::fs::File::open(input)?))
+        }
+    };
+    let dir = args.get("--tmp-dir").map(Path::new);
+    let temporary = || match dir {
+        Some(path) => tempfile::NamedTempFile::new_in(path),
+        None => tempfile::NamedTempFile::new(),
+    };
+    let format = args
+        .get("--format")
+        .map_or_else(|| Format::infer(input), str::parse)?;
+    let budget = args.memory().available();
+    if budget < 64 * 1024 {
+        return Err(invalid(
+            "bounded index construction requires at least 64 KiB of managed memory",
+        ));
+    }
+    let _staging = args
+        .memory()
+        .reserve(Class::Scratch, budget / 8 + 48 * 1024)?;
+    let mut stages = StagedIndex::new(
+        dir,
+        format,
+        args.has("--sectioned"),
+        !args.has("--compact"),
+        budget / 8,
+    )?;
+    let mut ingest = args.clone();
+    ingest.budget.remaining = budget / 4;
+    let mut read = |source: &mut dyn Read| -> Result<(), Error> {
+        let mut decoded = kira_intervals::formats::decode_text(source, ingest.buffer()?.min(4096))?;
+        for entry in ingest.configured_reader(&mut decoded, format)? {
+            if let Entry::Record(row) = entry? {
+                stages.push(&row)?;
+            }
+        }
+        // Provenance covers original input bytes beyond the annotation's EOF.
+        io::copy(&mut decoded, &mut io::sink())?;
+        Ok(())
+    };
+
+    let fingerprint = if external {
+        // Snapshot and hash the same stream before sorting, including stdin.
+        let mut raw = temporary()?;
+        let mut tracked = TrackedSource {
+            input: input_stream()?,
+            bytes: 0,
+            checksum: crc32fast::Hasher::new(),
+        };
+        io::copy(&mut tracked, raw.as_file_mut())?;
+        let fingerprint = kira_intervals::persistent::SourceFingerprint {
+            bytes: tracked.bytes,
+            crc32: tracked.checksum.finalize(),
+        };
+        let mut sorted = temporary()?;
+        let mut sort = args.clone();
+        sort.budget.remaining = args.memory().available();
+        sort.switches.insert("-header".into());
+        sort.values.remove("--input");
+        sort.values.insert(
+            "-i".into(),
+            vec![
+                raw.path()
+                    .to_str()
+                    .ok_or_else(|| invalid("temporary path is not UTF-8"))?
+                    .to_owned(),
+            ],
+        );
+        // The temporary snapshot has no filename extension.
+        let kind = match format {
+            Format::Bed => "bed",
+            Format::BedGraph => "bedgraph",
+            Format::Gff => "gff",
+            Format::Gtf => "gtf",
+            Format::Vcf => "vcf",
+            Format::Sam => "sam",
+            Format::Tsv => "tsv",
+        };
+        sort.values.insert("--format".into(), vec![kind.into()]);
+        {
+            let mut sink = BufWriter::with_capacity(4096, sorted.as_file_mut());
+            super::sort::run(&sort, &mut sink)?;
+            sink.flush()?;
+        }
+        sorted.as_file_mut().rewind()?;
+        read(sorted.as_file_mut())?;
+        fingerprint
+    } else {
+        let mut tracked = TrackedSource {
+            input: input_stream()?,
+            bytes: 0,
+            checksum: crc32fast::Hasher::new(),
+        };
+        read(&mut tracked)?;
+        kira_intervals::persistent::SourceFingerprint {
+            bytes: tracked.bytes,
+            crc32: tracked.checksum.finalize(),
+        }
+    };
+
+    let mut builder = IndexBuilder::new()
+        .with_source(input)
+        .with_format(format)
+        .with_fingerprint(fingerprint);
+    if !args.has("--compact") {
+        builder = builder.with_projection(
+            args.get("--variant-overlap").unwrap_or("record").parse()?,
+            args.tsv_columns,
+            &args.references,
+        );
+    }
+    let assembly = args.references.assembly()?;
+    if let Some(assembly) = &assembly {
+        builder = builder.with_assembly(assembly);
+    }
+    stages.finish(&builder, Path::new(output))
+}

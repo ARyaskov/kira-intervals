@@ -2,11 +2,11 @@
 
 use super::*;
 
-const SECTION_MAGIC: &[u8; 8] = b"KSEC\r\n\x1a\n";
+pub(super) const SECTION_MAGIC: &[u8; 8] = b"KSEC\r\n\x1a\n";
 const PAGED_MAGIC: &[u8; 8] = b"KSC2\r\n\x1a\n";
 const PAGED_ROW_SIZE: usize = 64;
-const SECTION_HEADER: usize = 32;
-const ROW_SIZE: usize = 32;
+pub(super) const SECTION_HEADER: usize = 32;
+pub(super) const ROW_SIZE: usize = 32;
 
 struct Entry {
     offset: u64,

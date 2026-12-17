@@ -278,3 +278,21 @@ and cached within the command's managed budget. The cache evicts the least
 recently used sections before loading another contig. Missing contigs
 produce zero counts and no hits. Use `inspect --sectioned` to validate
 sections that a particular batch does not visit.
+
+### Building large indexes
+
+Use `index -sorted` for inputs sorted lexicographically by canonical contig
+and by ascending projected start within each contig. This validates the
+declared order, preserves input order for ties and stages payloads and index
+tables on disk. Use `index --algorithm external` for unordered input.
+External construction snapshots and fingerprints the original byte stream,
+then sorts the snapshot using the existing external sort. Temporary files
+are placed under `--tmp-dir` when specified. Both paths accept stdin with an
+explicit format.
+
+These modes support KINT and `--sectioned` KSEC. They write the same layout,
+metadata and payload order as ordinary construction and atomically replace
+the result only after successful completion. The budget controls decoder
+line limits, metadata and the endpoint sort workspace. Temporary disk
+capacity must accommodate the snapshot and sort runs in external mode, plus
+staged index tables and payloads in both modes.

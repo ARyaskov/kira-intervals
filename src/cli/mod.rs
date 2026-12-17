@@ -136,8 +136,8 @@ fn schema(command: &str) -> Option<Schema> {
             "-bams",
         ),
         "index" => (
-            "-i --input --output --assembly --section-page-bytes",
-            "--compact --sectioned",
+            "-i --input --output --assembly --algorithm --tmp-dir --section-page-bytes",
+            "--compact --sectioned -sorted",
             "",
         ),
         "query" => ("--index --region", "--bed --sectioned", ""),
@@ -883,6 +883,9 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                         })
                 })
                 .transpose()?;
+            if args.has("-sorted") || args.has("--algorithm") || args.has("--tmp-dir") {
+                return native::bounded_index(args, input, output);
+            }
             let (records, format, fingerprint) = native::index_input(args, input)?;
             let mut builder = IndexBuilder::new()
                 .with_source(input)
