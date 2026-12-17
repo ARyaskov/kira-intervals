@@ -437,6 +437,10 @@ fn add_coverage(
 }
 
 fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
+    let policy = kira_intervals::formats::BlockPolicy {
+        split_skips: args.has("-split"),
+        split_deletions: !args.has("-ignoreD"),
+    };
     let mut remaining = args.memory()?;
     let mut contigs = BTreeMap::new();
     if let Some(path) = args.get("-ibam") {
@@ -460,11 +464,12 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
                 })
                 .collect::<Result<_, Error>>()?;
             while let Some(read) = input.next_mapped()? {
-                if args.has("-split") {
-                    add_coverage(&mut contigs, &mut remaining, read.contig, read.blocks(true))?;
-                } else {
-                    add_coverage(&mut contigs, &mut remaining, read.contig, [read.interval()])?;
-                }
+                add_coverage(
+                    &mut contigs,
+                    &mut remaining,
+                    read.contig,
+                    read.project(policy),
+                )?;
             }
             return Ok((genome, contigs));
         }
@@ -484,10 +489,21 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
         .map(|(name, len)| (name.as_str(), *len))
         .collect();
     let (reader, format) = args.reader(args.input()?, "--format")?;
+    if args.has("-ignoreD") && format != Format::Sam {
+        return Err(invalid("-ignoreD requires alignment input"));
+    }
     for row in records(reader) {
         let row = row?;
         validate_bounds(&bounds, &row)?;
-        if args.has("-split") {
+        if format == Format::Sam {
+            let cigar = row
+                .payload
+                .split('\t')
+                .nth(5)
+                .ok_or_else(|| invalid("missing SAM CIGAR"))?;
+            let blocks = kira_intervals::formats::sam_blocks(cigar, row.interval.start(), policy)?;
+            add_coverage(&mut contigs, &mut remaining, &row.contig, blocks)?;
+        } else if args.has("-split") {
             add_coverage(
                 &mut contigs,
                 &mut remaining,

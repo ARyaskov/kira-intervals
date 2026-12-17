@@ -67,7 +67,11 @@ fn schema(command: &str) -> Option<Schema> {
             "-counts -mean -d -hist -s -S -split",
             "",
         ),
-        "genomecov" => ("-i -g -ibam --reference", "-bg -bga -d -dz -split", ""),
+        "genomecov" => (
+            "-i -g -ibam --reference",
+            "-bg -bga -d -dz -split -ignoreD",
+            "",
+        ),
         "multiinter" | "unionbedg" => ("-g -filler", "-header -empty", "-i -names"),
         "map" => ("-a -b -c -o -null --a-format --b-format", "-s -S", ""),
         "jaccard" => ("-a -b --a-format --b-format", "", ""),

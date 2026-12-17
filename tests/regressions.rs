@@ -43,3 +43,37 @@ fn hash_prefixed_sam_names_survive_text_iteration() {
         "chr1\t0\t1\t2\n"
     );
 }
+
+#[test]
+fn genome_depth_excludes_deletions_and_optionally_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("sizes"), "c\t14\n").unwrap();
+    fs::write(
+        path.join("a.sam"),
+        "@SQ\tSN:c\tLN:14\nr\t0\tc\t1\t60\t1H1S2M1I1=3D2X3N3M1H\t*\t0\t0\tAAAAAAAAAA\t*\n",
+    )
+    .unwrap();
+    for (flags, expected) in [
+        (vec![], "c\t0\t3\t1\nc\t3\t6\t0\nc\t6\t14\t1\n"),
+        (
+            vec!["-split"],
+            "c\t0\t3\t1\nc\t3\t6\t0\nc\t6\t8\t1\nc\t8\t11\t0\nc\t11\t14\t1\n",
+        ),
+        (vec!["-ignoreD"], "c\t0\t14\t1\n"),
+        (
+            vec!["-split", "-ignoreD"],
+            "c\t0\t8\t1\nc\t8\t11\t0\nc\t11\t14\t1\n",
+        ),
+    ] {
+        let mut args = vec!["genomecov", "-i", "a.sam", "-g", "sizes", "-bga"];
+        args.extend_from_slice(&flags);
+        assert_eq!(output(path, &args), expected);
+        #[cfg(feature = "alignment")]
+        {
+            let mut args = vec!["genomecov", "-ibam", "a.sam", "-bga"];
+            args.extend_from_slice(&flags);
+            assert_eq!(output(path, &args), expected);
+        }
+    }
+}

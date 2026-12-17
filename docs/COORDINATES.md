@@ -16,7 +16,9 @@ commands. KIRA uses explicit empty ranges instead.
   REF span. Insertions described by an anchored REF include that anchor.
 - SAM uses reference consumption by M, D, N, = and X. Split blocks cut at N
   and omit gaps. The alignment feature also supports deletion splitting
-  through `bamtobed -splitD`. Unmapped records have no interval.
+  through `bamtobed -splitD`. For SAM, BAM and CRAM, `genomecov` excludes
+  deletions unless `-ignoreD` is set and excludes skips only with `-split`.
+  Unmapped records have no interval.
 - BED12 blocks must be positive, ordered, nonoverlapping, and inside the
   outer span. The split intersection counts a logical record pair once and
   computes its total shared block bases.

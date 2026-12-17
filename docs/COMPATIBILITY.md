@@ -20,7 +20,7 @@ complete record multiset for sorting.
 | `closest` | `-a -b -d -D -k -t -io -iu -id -fu -fd -mdb -s -S -names -filenames -header`, plus `--min-distance` and `--max-distance`. A order, followed by database order for `-mdb each`, then selection rank. Signed ties are emitted upstream before downstream when all ties are requested. |
 | `window` | `-a -b -w -l -r -sw -sm -Sm -c -u -v`. A order followed by B coordinate order. |
 | `coverage` | `-a -b -counts -mean -d -hist -split -s -S`. A order followed by ascending position or depth. The unit of count is an input feature. Breadth is the union of covered bases. |
-| `genomecov` | `-i -g -bg -bga -d -dz -split`, or `-ibam` with an alignment-enabled build. Genome dictionary order, then ascending coordinate or depth. |
+| `genomecov` | `-i -g -bg -bga -d -dz -split -ignoreD`, or `-ibam` with an alignment-enabled build. Genome dictionary order, then ascending coordinate or depth. |
 | `multiinter`, `unionbedg` | `-i -names -header -empty -g`, with `-filler` for unionbedg. Inputs must be independently sorted and nonoverlapping. Coordinate order, using genome order for `-empty`. |
 | `map` | `-a -b -c -o -null -s -S`. A order, B coordinate order for collapsed aggregations. |
 | `jaccard` | `-a -b`. A single summary row over merged sets. |

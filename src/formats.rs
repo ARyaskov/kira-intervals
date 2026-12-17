@@ -412,7 +412,7 @@ fn parse_with_columns(
             let start = number(columns[3])?
                 .checked_sub(1)
                 .ok_or_else(|| invalid("mapped SAM POS must be positive"))?;
-            let (end, _) = cigar(columns[5], start, false)?;
+            let (end, _) = cigar(columns[5], start, None)?;
             let direction = if flags & 16 == 0 {
                 Strand::Plus
             } else {
@@ -487,7 +487,29 @@ fn bed_blocks(
     Ok(blocks)
 }
 
-fn cigar(text: &str, start: u64, collect: bool) -> Result<(u64, Vec<Interval>), Error> {
+/// Reference-consuming operations to exclude from projected coverage blocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockPolicy {
+    pub split_skips: bool,
+    pub split_deletions: bool,
+}
+
+impl BlockPolicy {
+    pub const SPLICED: Self = Self {
+        split_skips: true,
+        split_deletions: false,
+    };
+
+    pub(crate) fn separates(self, operation: u8) -> bool {
+        (operation == b'N' && self.split_skips) || (operation == b'D' && self.split_deletions)
+    }
+}
+
+fn cigar(
+    text: &str,
+    start: u64,
+    policy: Option<BlockPolicy>,
+) -> Result<(u64, Vec<Interval>), Error> {
     let mut position = start;
     let mut block_start = start;
     let mut length = 0u64;
@@ -508,7 +530,8 @@ fn cigar(text: &str, start: u64, collect: bool) -> Result<(u64, Vec<Interval>), 
         {
             return Err(invalid(format!("invalid CIGAR {text:?}")));
         }
-        if collect && byte == b'N' && block_start < position {
+        let split = policy.is_some_and(|p| p.separates(byte));
+        if split && block_start < position {
             blocks.push(Interval::new(block_start, position)?);
         }
         if matches!(byte, b'M' | b'D' | b'N' | b'=' | b'X') {
@@ -516,7 +539,7 @@ fn cigar(text: &str, start: u64, collect: bool) -> Result<(u64, Vec<Interval>), 
                 .checked_add(length)
                 .ok_or_else(|| invalid("CIGAR span overflows u64"))?;
         }
-        if byte == b'N' {
+        if split {
             block_start = position;
         }
         length = 0;
@@ -524,10 +547,15 @@ fn cigar(text: &str, start: u64, collect: bool) -> Result<(u64, Vec<Interval>), 
     if text.as_bytes().last().is_none_or(u8::is_ascii_digit) || length != 0 {
         return Err(invalid(format!("invalid CIGAR {text:?}")));
     }
-    if collect && block_start < position {
+    if policy.is_some() && block_start < position {
         blocks.push(Interval::new(block_start, position)?);
     }
     Ok((position, blocks))
+}
+
+/// Project a text CIGAR using the same policy as decoded alignments.
+pub fn sam_blocks(text: &str, start: u64, policy: BlockPolicy) -> Result<Vec<Interval>, Error> {
+    Ok(cigar(text, start, Some(policy))?.1)
 }
 
 /// Return BED12 blocks or SAM reference blocks separated by CIGAR N operations.
@@ -541,7 +569,7 @@ pub fn split_blocks(record: &Record, format: Format) -> Result<Vec<Interval>, Er
     }
     if format == Format::Sam {
         let text = fields.nth(5).ok_or_else(|| invalid("missing SAM CIGAR"))?;
-        return Ok(cigar(text, record.interval.start(), true)?.1);
+        return sam_blocks(text, record.interval.start(), BlockPolicy::SPLICED);
     }
     Ok(vec![record.interval])
 }

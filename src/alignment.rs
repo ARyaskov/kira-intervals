@@ -14,7 +14,7 @@ use noodles_sam::{
     },
 };
 
-use crate::{Error, Hardware, Interval, Strand};
+use crate::{Error, Hardware, Interval, Strand, formats::BlockPolicy};
 
 /// A mapped alignment borrowing its reference name and CIGAR.
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +100,14 @@ impl<'a> Alignment<'a> {
     /// With `split_deletions`, deletions (`D`) also separate blocks. Other
     /// reference-consuming operations contribute to the current block.
     pub fn blocks(&self, split_deletions: bool) -> impl Iterator<Item = Interval> + use<'a> {
+        self.project(BlockPolicy {
+            split_skips: true,
+            split_deletions,
+        })
+    }
+
+    /// Project aligned blocks according to the caller's coverage semantics.
+    pub fn project(&self, policy: BlockPolicy) -> impl Iterator<Item = Interval> + use<'a> {
         let mut rest = self.cigar;
         let mut start = self.interval.start();
         let mut cursor = start;
@@ -111,7 +119,11 @@ impl<'a> Alignment<'a> {
                     let before = cursor;
                     // The checked full span validates every intermediate coordinate.
                     cursor += operation.len() as u64;
-                    if kind == Kind::Skip || (split_deletions && kind == Kind::Deletion) {
+                    if match kind {
+                        Kind::Skip => policy.separates(b'N'),
+                        Kind::Deletion => policy.separates(b'D'),
+                        _ => false,
+                    } {
                         let block_start = std::mem::replace(&mut start, cursor);
                         if block_start < before {
                             return Some(span(block_start, before));
