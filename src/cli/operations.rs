@@ -1109,8 +1109,7 @@ fn jaccard(args: &Args, out: Output<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-type Events = BTreeMap<u64, Vec<(usize, Option<String>)>>;
-
+mod tracks;
 fn multitrack(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let paths = args.list("-i");
     if paths.len() < 2 {
@@ -1133,12 +1132,6 @@ fn multitrack(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> 
     } else {
         Vec::new()
     };
-    let bounds: BTreeMap<_, _> = genome
-        .iter()
-        .map(|(name, len)| (name.as_str(), *len))
-        .collect();
-    let mut memory = args.memory()?;
-    let mut contigs: BTreeMap<String, Events> = BTreeMap::new();
     let labels: Vec<_> = (0..paths.len())
         .map(|id| {
             names
@@ -1147,48 +1140,6 @@ fn multitrack(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> 
                 .unwrap_or_else(|| (id + 1).to_string())
         })
         .collect();
-    for (id, path) in paths.iter().enumerate() {
-        let (reader, _) = args.reader(path, "--format")?;
-        let mut order = InputOrder::new(args.has("-g").then_some(&genome));
-        for row in records(reader) {
-            let row = row?;
-            if args.has("-g") {
-                validate_bounds(&bounds, &row)?;
-            }
-            if row.interval.is_empty() {
-                continue;
-            }
-            order.check(&row, true)?;
-            let value = if union {
-                let value = row
-                    .payload
-                    .split('\t')
-                    .nth(3)
-                    .ok_or_else(|| invalid("unionbedg requires bedGraph values"))?;
-                if !value.parse::<f64>().is_ok_and(f64::is_finite) {
-                    return Err(invalid("invalid bedGraph value"));
-                }
-                value.to_owned()
-            } else {
-                String::new()
-            };
-            charge(&mut memory, &row)?;
-            let events = contigs.entry(row.contig).or_default();
-            events
-                .entry(row.interval.start())
-                .or_default()
-                .push((id, Some(value)));
-            events
-                .entry(row.interval.end())
-                .or_default()
-                .push((id, None));
-        }
-    }
-    let contig_order: Vec<_> = if args.has("-g") {
-        genome
-    } else {
-        contigs.keys().map(|name| (name.clone(), 0)).collect()
-    };
     if args.has("-header") {
         write!(out, "chrom\tstart\tend")?;
         if !union {
@@ -1199,55 +1150,7 @@ fn multitrack(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> 
         }
         writeln!(out)?;
     }
-    for (contig, length) in contig_order {
-        let mut events = contigs.remove(&contig).unwrap_or_default();
-        if args.has("-empty") {
-            events.entry(length).or_default();
-        }
-        let mut values = vec![None; paths.len()];
-        let mut start = 0;
-        for (end, changes) in events {
-            let count = values.iter().filter(|value| value.is_some()).count();
-            if end > start && (count != 0 || args.has("-empty")) {
-                write!(out, "{contig}\t{start}\t{end}")?;
-                if !union {
-                    let names = labels
-                        .iter()
-                        .zip(&values)
-                        .filter(|(_, value)| value.is_some())
-                        .map(|(label, _)| label.as_str())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    write!(
-                        out,
-                        "\t{count}\t{}",
-                        if count == 0 { "none" } else { &names }
-                    )?;
-                }
-                for value in &values {
-                    write!(
-                        out,
-                        "\t{}",
-                        if union {
-                            value
-                                .as_deref()
-                                .unwrap_or(args.get("-filler").unwrap_or("0"))
-                        } else if value.is_some() {
-                            "1"
-                        } else {
-                            "0"
-                        }
-                    )?;
-                }
-                writeln!(out)?;
-            }
-            for (id, value) in changes {
-                values[id] = value;
-            }
-            start = end;
-        }
-    }
-    Ok(())
+    tracks::combine(args, union, genome, &labels, out)
 }
 
 pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
