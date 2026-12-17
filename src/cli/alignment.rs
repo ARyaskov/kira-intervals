@@ -309,10 +309,12 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let split = args.has("-split");
     let reciprocal = args.has("-r");
     let bedtools = args.has("--bedtools");
-    let fraction = args.number("-f", 1e-9_f64)?;
-    if !(0.0..=1.0).contains(&fraction) {
-        return Err(invalid("-f must be between zero and one"));
-    }
+    let fraction_literal = args.get("-f").unwrap_or("1e-9");
+    let fraction = super::numeric::Threshold::parse(fraction_literal, true)
+        .ok_or_else(|| invalid("-f must be between zero and one"))?;
+    let bedtools_fraction = fraction_literal
+        .parse::<f64>()
+        .expect("threshold has already been parsed") as f32;
 
     let mut remaining = args.budget.remaining;
     let (regions, format) = args.load(regions_path, "--format", &mut remaining)?;
@@ -365,15 +367,15 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 let passes = if bedtools {
                     let a = overlap as f32 / region_length as f32;
                     let b = overlap as f32 / read_length as f32;
-                    let f = fraction as f32;
+                    let f = bedtools_fraction;
                     if split {
                         b > f && (!reciprocal || a > f)
                     } else {
                         a >= f && (!reciprocal || b >= f)
                     }
                 } else {
-                    overlap as f64 / region_length as f64 >= fraction
-                        && (!reciprocal || overlap as f64 / read_length as f64 >= fraction)
+                    fraction.accepts(overlap, region_length)
+                        && (!reciprocal || fraction.accepts(overlap, read_length))
                 };
                 if passes {
                     counters[row * columns + column] += 1;

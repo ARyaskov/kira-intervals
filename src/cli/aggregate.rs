@@ -5,6 +5,7 @@ pub(super) enum Aggregate {
     Total {
         sum: f64,
         correction: f64,
+        scale: f64,
         count: u64,
         mean: bool,
     },
@@ -23,6 +24,7 @@ impl Aggregate {
             "sum" | "mean" => Self::Total {
                 sum: 0.,
                 correction: 0.,
+                scale: 1.,
                 count: 0,
                 mean: op == "mean",
             },
@@ -61,18 +63,34 @@ impl Aggregate {
             Self::Total {
                 sum,
                 correction,
+                scale,
                 count,
                 ..
             } => {
-                // Neumaier compensation also handles an incoming term larger than the sum.
-                let x = number()?;
-                let next = *sum + x;
-                *correction += if sum.abs() >= x.abs() {
-                    (*sum - next) + x
-                } else {
-                    (x - next) + *sum
-                };
-                *sum = next;
+                let mut x = number()? * *scale;
+                loop {
+                    let next = *sum + x;
+                    if next.is_finite() {
+                        // Neumaier compensation handles terms larger than the sum.
+                        let error = if sum.abs() >= x.abs() {
+                            (*sum - next) + x
+                        } else {
+                            (x - next) + *sum
+                        };
+                        let corrected = *correction + error;
+                        if corrected.is_finite() {
+                            *sum = next;
+                            *correction = corrected;
+                            break;
+                        }
+                    }
+                    // Powers of two retain the significands of normal values.
+                    // Only reduce the scale when necessary to avoid overflow.
+                    *scale *= 0.5;
+                    *sum *= 0.5;
+                    *correction *= 0.5;
+                    x *= 0.5;
+                }
                 *count += 1;
             }
             Self::Extreme { value, min } => {
@@ -112,9 +130,19 @@ impl Aggregate {
             Self::Total {
                 sum,
                 correction,
+                scale,
                 count,
                 mean,
-            } => (sum + correction) / if mean { count as f64 } else { 1. },
+            } => {
+                let divisor = if mean { count as f64 } else { 1. };
+                let total = sum + correction;
+                let normalized = if total.is_finite() {
+                    total / divisor
+                } else {
+                    sum / divisor + correction / divisor
+                };
+                normalized / scale
+            }
             Self::Extreme { value, .. } => value,
             Self::Median(mut values) => {
                 let n = values.len();

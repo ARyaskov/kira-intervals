@@ -585,7 +585,11 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                             out,
                             "{}\t{depth}\t{bases}\t{span_length}\t{:.7}",
                             row.payload,
-                            display_ratio(bases, u128::from(span_length))
+                            coverage_ratio(
+                                bases,
+                                u128::from(span_length),
+                                args.has("--high-precision")
+                            )
                         )?;
                     }
                 }
@@ -594,7 +598,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     out,
                     "{}\t{:.7}",
                     row.payload,
-                    display_ratio(area, u128::from(span_length))
+                    coverage_ratio(area, u128::from(span_length), args.has("--high-precision"))
                 )?;
             } else {
                 if !ordered_breadth {
@@ -604,7 +608,11 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     out,
                     "{}\t{count}\t{breadth}\t{span_length}\t{:.7}",
                     row.payload,
-                    display_ratio(u128::from(breadth), u128::from(span_length))
+                    coverage_ratio(
+                        u128::from(breadth),
+                        u128::from(span_length),
+                        args.has("--high-precision")
+                    )
                 )?;
             }
             Ok(())
@@ -619,7 +627,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             writeln!(
                 out,
                 "all\t{depth}\t{bases}\t{grand_length}\t{:.7}",
-                display_ratio(bases, grand_length)
+                coverage_ratio(bases, grand_length, args.has("--high-precision"))
             )?;
         }
     }
@@ -639,6 +647,33 @@ fn display_ratio(numerator: u128, denominator: u128) -> f32 {
     ratio(numerator, denominator) as f32
 }
 
+struct CoverageRatio {
+    numerator: u128,
+    denominator: u128,
+    high_precision: bool,
+}
+
+impl std::fmt::Display for CoverageRatio {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.high_precision {
+            formatter.write_str(&super::numeric::decimal_ratio(
+                self.numerator,
+                self.denominator,
+            ))
+        } else {
+            std::fmt::Display::fmt(&display_ratio(self.numerator, self.denominator), formatter)
+        }
+    }
+}
+
+fn coverage_ratio(numerator: u128, denominator: u128, high_precision: bool) -> CoverageRatio {
+    CoverageRatio {
+        numerator,
+        denominator,
+        high_precision,
+    }
+}
+
 #[test]
 fn ratios_keep_precision_above_the_single_precision_integer_range() {
     assert!(ratio(16_777_217, 16_777_216) > 1.);
@@ -646,7 +681,10 @@ fn ratios_keep_precision_above_the_single_precision_integer_range() {
 }
 
 // The reference uses C++ defaultfloat with six significant digits here.
-fn report_ratio(numerator: u128, denominator: u128) -> String {
+fn report_ratio(numerator: u128, denominator: u128, high_precision: bool) -> String {
+    if high_precision {
+        return super::numeric::decimal_ratio(numerator, denominator);
+    }
     let value = display_ratio(numerator, denominator);
     if value == 0.0 {
         return "0".to_owned();
@@ -893,7 +931,7 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 writeln!(
                     out,
                     "{contig}\t{depth}\t{count}\t{len}\t{}",
-                    report_ratio(count, u128::from(len))
+                    report_ratio(count, u128::from(len), args.has("--high-precision"))
                 )?;
             }
             Ok(())
@@ -907,7 +945,7 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
         writeln!(
             out,
             "genome\t{depth}\t{count}\t{grand_total}\t{}",
-            report_ratio(count, grand_total)
+            report_ratio(count, grand_total, args.has("--high-precision"))
         )?;
     }
     Ok(())
@@ -1321,7 +1359,7 @@ fn jaccard(args: &Args, out: Output<'_>) -> Result<(), Error> {
     writeln!(
         out,
         "intersection\tunion\tjaccard\tn_intersections\n{overlap}\t{union}\t{}\t{intersections}",
-        report_ratio(overlap, union)
+        report_ratio(overlap, union, args.has("--high-precision"))
     )?;
     Ok(())
 }

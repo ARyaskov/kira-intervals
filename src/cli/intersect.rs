@@ -1,5 +1,5 @@
 use super::schema::RecordSchema;
-use super::*;
+use super::{numeric::Threshold, *};
 use kira_intervals::{
     Strand,
     algorithms::{EndpointBuilder, IntervalIndex, SweepJoin},
@@ -11,8 +11,8 @@ use kira_intervals::{
 pub(super) struct Filter {
     same: bool,
     opposite: bool,
-    min_a: f64,
-    min_b: f64,
+    min_a: Threshold,
+    min_b: Threshold,
     either: bool,
     pub(super) split: bool,
 }
@@ -24,14 +24,12 @@ impl Filter {
         if args.has("-e") && args.has("-r") {
             return Err(invalid("-e and -r cannot be combined"));
         }
-        let fraction = |key| -> Result<f64, Error> {
-            let value: f64 = args.number(key, 0.0)?;
-            if args.has(key) && !(value > 0.0 && value <= 1.0) {
-                return Err(invalid(format!(
-                    "{key} must be greater than zero and at most one"
-                )));
-            }
-            Ok(value)
+        let fraction = |key| -> Result<Threshold, Error> {
+            let Some(value) = args.get(key) else {
+                return Ok(Threshold::Zero);
+            };
+            Threshold::parse(value, false)
+                .ok_or_else(|| invalid(format!("{key} must be greater than zero and at most one")))
         };
         let min_a = fraction("-f")?;
         Ok(Self {
@@ -70,8 +68,8 @@ impl Filter {
     }
 
     pub(super) fn fractions(self, overlap: u64, a: u64, b: u64) -> bool {
-        let passes_a = overlap as f64 / a as f64 >= self.min_a;
-        let passes_b = overlap as f64 / b as f64 >= self.min_b;
+        let passes_a = self.min_a.accepts(overlap, a);
+        let passes_b = self.min_b.accepts(overlap, b);
         if self.either {
             passes_a || passes_b
         } else {
@@ -477,7 +475,7 @@ pub(super) fn run(
     let mut counts = vec![0; metadata.len()];
     if matches!(plan, Plan::Endpoint | Plan::Persistent) {
         let unfiltered =
-            !filter.same && !filter.opposite && filter.min_a == 0. && filter.min_b == 0.;
+            !filter.same && !filter.opposite && filter.min_a.is_zero() && filter.min_b.is_zero();
         let render =
             |entry: EntryView<'_>, out: Output<'_>, counts: &mut [usize]| -> Result<(), Error> {
                 match entry {

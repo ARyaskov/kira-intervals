@@ -6,6 +6,7 @@ mod counting;
 mod features;
 mod intersect;
 mod native;
+mod numeric;
 mod operations;
 mod parallel;
 mod reference;
@@ -80,17 +81,17 @@ fn schema(command: &str) -> Option<Schema> {
         ),
         "coverage" => (
             "-a -b --a-format --b-format --reference -q --missing-mapq --unit --denominator -g --fragment-order --tmp-dir",
-            "-counts -mean -d -hist -sorted -s -S -split -p --primary-only --exclude-secondary --exclude-supplementary --exclude-duplicates --exclude-qcfail",
+            "--high-precision -counts -mean -d -hist -sorted -s -S -split -p --primary-only --exclude-secondary --exclude-supplementary --exclude-duplicates --exclude-qcfail",
             "",
         ),
         "genomecov" => (
             "-i -g -ibam --reference --unit --fragment-order --tmp-dir",
-            "-bg -bga -d -dz -split -ignoreD -sorted",
+            "--high-precision -bg -bga -d -dz -split -ignoreD -sorted",
             "",
         ),
         "multiinter" | "unionbedg" => ("-g -filler", "-header -empty", "-i -names"),
         "map" => ("-a -b -c -o -null --a-format --b-format", "-s -S", ""),
-        "jaccard" => ("-a -b --a-format --b-format", "", ""),
+        "jaccard" => ("-a -b --a-format --b-format", "--high-precision", ""),
         "slop" | "flank" => ("-i -g -b -l -r", "-s -pct -header", ""),
         "shift" => ("-i -g -s -p -m", "-pct -header", ""),
         "makewindows" => ("-b -g -w -s -n -i", "-reverse", ""),

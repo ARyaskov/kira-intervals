@@ -94,6 +94,7 @@ struct Report {
     positions: bool,
     counts: bool,
     mean: bool,
+    high_precision: bool,
     totals: BTreeMap<usize, u128>,
     length: u128,
 }
@@ -139,7 +140,11 @@ impl Report {
         if self.counts {
             writeln!(out, "{name}\t{}", target.count)?;
         } else if self.mean {
-            writeln!(out, "{name}\t{:.7}", display_ratio(target.area, len.into()))?;
+            writeln!(
+                out,
+                "{name}\t{:.7}",
+                coverage_ratio(target.area, len.into(), self.high_precision)
+            )?;
         } else if self.positions {
             self.positions_until(out, &mut target, None)?;
         } else {
@@ -155,7 +160,7 @@ impl Report {
                     writeln!(
                         out,
                         "{name}\t{depth}\t{bases}\t{len}\t{:.7}",
-                        display_ratio(bases, len.into())
+                        coverage_ratio(bases, len.into(), self.high_precision)
                     )?;
                 }
             } else {
@@ -164,7 +169,7 @@ impl Report {
                     "{name}\t{}\t{}\t{len}\t{:.7}",
                     target.count,
                     target.breadth,
-                    display_ratio(target.breadth.into(), len.into())
+                    coverage_ratio(target.breadth.into(), len.into(), self.high_precision)
                 )?;
             }
         }
@@ -284,6 +289,7 @@ pub(super) fn targets(
         positions: args.has("-d"),
         counts: args.has("-counts"),
         mean: args.has("-mean"),
+        high_precision: args.has("--high-precision"),
         totals: BTreeMap::new(),
         length: 0,
     };
@@ -425,7 +431,7 @@ pub(super) fn targets(
             out,
             "all\t{depth}\t{bases}\t{}\t{:.7}",
             report.length,
-            display_ratio(bases, report.length)
+            coverage_ratio(bases, report.length, report.high_precision)
         )?;
     }
     Ok(())
@@ -540,7 +546,7 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 writeln!(
                     out,
                     "{contig}\t{n}\t{bases}\t{len}\t{}",
-                    report_ratio(bases, (*len).into())
+                    report_ratio(bases, (*len).into(), args.has("--high-precision"))
                 )?;
             }
             total += u128::from(*len);
@@ -589,7 +595,7 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
         writeln!(
             out,
             "genome\t{n}\t{bases}\t{total}\t{}",
-            report_ratio(bases, total)
+            report_ratio(bases, total, args.has("--high-precision"))
         )?;
     }
     Ok(())
