@@ -12,7 +12,11 @@ import random
 import statistics
 import subprocess
 import tempfile
+import threading
 import time
+
+import extended_fixtures
+
 
 CASES = (
     "sparse", "dense", "nested", "long-tail", "duplicates", "many-contigs",
@@ -143,15 +147,42 @@ def diagnostics(text):
     return fields
 
 
-def measure(binary, phase, index, root, threads, memory_limit):
+def peak_process_tree(pid, done, result):
+    """Sample process-tree RSS separately from the default timing path."""
+    while not done.is_set():
+        table = subprocess.check_output(["ps", "-A", "-o", "pid=,ppid=,rss="], text=True)
+        children, rss = {}, {}
+        for line in table.splitlines():
+            process, parent, kilobytes = map(int, line.split())
+            children.setdefault(parent, []).append(process)
+            rss[process] = kilobytes * 1024
+        active, total = [pid], 0
+        while active:
+            process = active.pop()
+            total += rss.get(process, 0)
+            active.extend(children.get(process, ()))
+        result[0] = max(result[0], total)
+        done.wait(0.01)
+
+
+def measure(binary, phase, index, root, threads, memory_limit, tree_rss=False):
     args = phase.argv(index) + ["--stats", "--threads", str(threads)]
     if memory_limit and "--memory-limit" not in args:
         args += ["--memory-limit", memory_limit]
     with tempfile.TemporaryFile(dir=root) as out, tempfile.TemporaryFile(dir=root) as err:
         started = time.perf_counter_ns()
         with subprocess.Popen([binary, *args], cwd=root, stdout=out, stderr=err) as child:
-            _, status, usage = os.wait4(child.pid, 0)
-            child.returncode = os.waitstatus_to_exitcode(status)
+            if tree_rss:
+                done, peak = threading.Event(), [0]
+                watcher = threading.Thread(target=peak_process_tree, args=(child.pid, done, peak))
+                watcher.start()
+            try:
+                _, status, usage = os.wait4(child.pid, 0)
+                child.returncode = os.waitstatus_to_exitcode(status)
+            finally:
+                if tree_rss:
+                    done.set()
+                    watcher.join()
         elapsed = (time.perf_counter_ns() - started) / 1e6
         err.seek(0)
         stderr = err.read().decode("utf-8", errors="replace")
@@ -169,6 +200,8 @@ def measure(binary, phase, index, root, threads, memory_limit):
             "stdout_bytes": size, "stdout_sha256": hashlib.file_digest(out, "sha256").hexdigest(),
             **diagnostics(stderr),
         }
+        if tree_rss:
+            result["sampled_tree_rss_bytes"] = peak[0]
     if phase.output_file:
         artifact = root / (index if phase.output_file == "@index" else phase.output_file)
         result["artifact_bytes"] = artifact.stat().st_size
@@ -180,7 +213,7 @@ def measure(binary, phase, index, root, threads, memory_limit):
 
 def summarize(samples):
     result = {}
-    for metric in ("wall_ms", "cpu_user_ms", "cpu_system_ms", "peak_rss_bytes",
+    for metric in ("wall_ms", "cpu_user_ms", "cpu_system_ms", "peak_rss_bytes", "sampled_tree_rss_bytes",
                    "work_units_per_second", "spill_bytes", "workers_created",
                    "memory_peak_reserved_bytes", "index_open_ms", "batch_query_ms"):
         values = sorted(sample[metric] for sample in samples if metric in sample)
@@ -202,10 +235,64 @@ def check_outputs(case, phase, results):
         raise RuntimeError(f"{case}/{phase} stdout differs across binaries or repetitions")
 
 
+def bootstrap_change(samples, rng):
+    """Paired bootstrap interval for the change in median process wall time."""
+    if len(samples) != 2:
+        return None
+    before, after = (samples[key] for key in ("baseline", "candidate"))
+    if len(before) < 20:
+        return None
+    draws = []
+    for _ in range(1000):
+        indices = rng.choices(range(len(before)), k=len(before))
+        old = statistics.median(before[i]["wall_ms"] for i in indices)
+        new = statistics.median(after[i]["wall_ms"] for i in indices)
+        draws.append(100 * (new / old - 1))
+    draws.sort()
+    return {"samples": len(draws), "lower_pct": draws[24], "upper_pct": draws[974]}
+
+
+def validate_index(binary, root, phase, index):
+    """Check source fingerprint, structural validity and all named query results."""
+    flags = ("--sectioned",) if "--sectioned" in phase.args else ()
+    source = phase.args[phase.args.index("-i") + 1]
+    subprocess.check_output(
+        [binary, "inspect", "--verify-source", source, "--index", index, *flags], cwd=root
+    )
+    # Index fixtures are sorted BED. Generate the expected output per contig
+    # from the original nonempty source rows without opening the artifact.
+    expected = {}
+    with (root / source).open("rb") as bed:
+        for line in bed:
+            contig, start, end, *_ = line.rstrip(b"\n").split(b"\t")
+            if start != end:
+                name = contig.decode()
+                if name not in expected:
+                    expected[name] = hashlib.sha256()
+                expected[name].update(line)
+    observed = {}
+    for contig, wanted in expected.items():
+        with tempfile.TemporaryFile(dir=root) as output:
+            subprocess.run(
+                [binary, "query", "--index", index, "--region", f"{contig}:0-18446744073709551615", *flags],
+                cwd=root, stdout=output, check=True,
+            )
+            output.seek(0)
+            actual = hashlib.file_digest(output, "sha256").hexdigest()
+        if actual != wanted.hexdigest():
+            raise RuntimeError(f"index artifact returned incorrect geometry or payloads for {contig}")
+        observed[contig] = actual
+    return observed
+
+
 def run_case(root, case, opts, binaries):
     data_rng = random.Random(f"{opts.seed}:{case}:fixture")
     schedule_rng = random.Random(f"{opts.seed}:{case}:schedule")
-    phases = fixture(root, case, opts.rows, opts.queries, data_rng, opts.pressure_limit)
+    if case in CASES:
+        phases = fixture(root, case, opts.rows, opts.queries, data_rng, opts.pressure_limit)
+    else:
+        phases = extended_fixtures.fixture(root, case, opts.rows, opts.queries, data_rng,
+                                           Phase, write_row, opts.annotation, opts.new_paths)
     fixtures = sorted(path for path in root.iterdir() if path.is_file())
     results = {}
     for phase in phases:
@@ -224,7 +311,24 @@ def run_case(root, case, opts, binaries):
                 runs[key].append(measure(binaries[key], phase, index, root,
                                          opts.threads, opts.memory_limit))
         check_outputs(case, phase.name, runs)
+        evidence = {}
+        if phase.output_file:
+            for key, binary in binaries.items():
+                index = f"{key}.kint"
+                if len({sample["artifact_sha256"] for sample in runs[key]}) != 1:
+                    raise RuntimeError(f"{case}/{phase.name} generated nondeterministic index bytes")
+                evidence[key] = validate_index(binary, root, phase, index)
+        if opts.tree_rss and not phase.output_file:
+            # An additional sample keeps overhead from process-tree polling
+            # outside all baseline and candidate timings.
+            evidence["sampled_tree_rss"] = {
+                key: measure(binary, phase, f"{key}.kint", root, opts.threads,
+                             opts.memory_limit, tree_rss=True)["sampled_tree_rss_bytes"]
+                for key, binary in binaries.items()
+            }
         results[phase.name] = {
+            "validation": evidence,
+            "bootstrap_median_change": bootstrap_change(runs, random.Random(f"{opts.seed}:{case}:{phase.name}")),
             "work_units": phase.work_units, "execution_order": execution_order, "samples": runs,
             "summary": {key: summarize(samples) for key, samples in runs.items()},
         }
@@ -249,13 +353,20 @@ def main():
     parser.add_argument("--seed", type=int, default=257)
     parser.add_argument("--memory-limit")
     parser.add_argument("--pressure-limit", default="2M")
-    parser.add_argument("--cases", nargs="+", choices=CASES)
+    parser.add_argument("--cases", nargs="+", choices=CASES + extended_fixtures.CASES)
+    parser.add_argument("--annotation", type=lambda path: Path(path).resolve())
+    parser.add_argument("--new-paths", action="store_true",
+                        help="include sectioned batch and bounded build when both executables support them")
+    parser.add_argument("--tree-rss", action="store_true",
+                        help="sample RSS for the process and descendants in an additional execution")
     opts = parser.parse_args()
     if not (1 <= opts.rows <= 10_000_000 and opts.queries > 0 and opts.repetitions > 0
             and 1 <= opts.threads <= 256):
         parser.error("rows must be 1 to 10000000, threads 1 to 256, and queries and repetitions positive")
     if platform.system() not in ("Linux", "Darwin"):
         parser.error("process measurements require Linux or macOS")
+    if "annotation" in (opts.cases or ()) and not (opts.annotation and opts.annotation.is_file()):
+        parser.error("--cases annotation requires a real GTF/GFF3 via --annotation")
     rng = random.Random(opts.seed)
     binaries = {"candidate": opts.executable.resolve()}
     if opts.baseline:

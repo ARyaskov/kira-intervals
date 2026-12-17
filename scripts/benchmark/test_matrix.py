@@ -5,7 +5,8 @@ import sys
 import tempfile
 import unittest
 
-from matrix import CASES, Phase, check_outputs, digest, fixture, measure, summarize
+import extended_fixtures
+from matrix import CASES, Phase, bootstrap_change, check_outputs, digest, fixture, measure, summarize, write_row
 
 
 class MatrixTests(unittest.TestCase):
@@ -45,6 +46,38 @@ class MatrixTests(unittest.TestCase):
             check_outputs("probe", "probe", {
                 "before": [sample], "after": [{**sample, "stdout_sha256": "wrong"}],
             })
+
+    def test_extended_workload_preserves_new_path_opt_in_and_ties(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            phases = extended_fixtures.fixture(
+                root, "sectioned-index", 32, 11, random.Random(257), Phase, write_row
+            )
+            self.assertEqual([p.name for p in phases], ["build", "open_and_validate", "one_section_query"])
+            self.assertEqual((root / "queries").read_text().count("\n"), 12)
+            phases = extended_fixtures.fixture(
+                root, "sectioned-index", 32, 11, random.Random(257), Phase, write_row,
+                new_paths=True,
+            )
+            self.assertEqual([p.name for p in phases[-2:]], ["batch_queries", "bounded_build"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            phases = extended_fixtures.fixture(
+                root, "dense-sorted", 32, 11, random.Random(257), Phase, write_row
+            )
+            self.assertEqual(len(phases), 3)
+            self.assertTrue(all("-sorted" in p.args for p in phases))
+            for name in ("a.bed", "b.bed"):
+                self.assertEqual(len((root / name).read_text().splitlines()), 32)
+
+    def test_bootstrap_requires_twenty_pairs(self):
+        old = [{"wall_ms": 10}] * 20
+        new = [{"wall_ms": 5}] * 20
+        rng = random.Random(257)
+        self.assertIsNone(bootstrap_change({"baseline": old[:19], "candidate": new[:19]}, rng))
+        self.assertEqual(bootstrap_change({"baseline": old, "candidate": new}, rng), {
+            "samples": 1000, "lower_pct": -50.0, "upper_pct": -50.0,
+        })
 
     def test_tail_percentile_requires_twenty_observations(self):
         series = [{"wall_ms": n, "workers_created": 4} for n in range(1, 21)]

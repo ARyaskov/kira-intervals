@@ -61,3 +61,40 @@ comparable.
 Run the harness regression tests with
 
     python3 -m unittest discover -s scripts/benchmark -p test_matrix.py
+
+## Extended workloads
+
+The original default cases and flags also work with binaries that predate
+the extended matrix. Select additional workloads explicitly using `--cases`.
+
+| Workload | Inputs and phases |
+| --- | --- |
+| dense-sorted | Dense sorted `intersect` counts and existence, plus `coverage` counts. |
+| annotation | An unchanged GFF3 or GTF supplied with `--annotation`, projected to gene unions. Throughput counts input bytes rather than rows. |
+| hts-alignment | SAMtools builds matching BAM and reference-dependent CRAM for split counting. |
+| hts-variants | BCFtools builds matching indexed compressed VCF and BCF with symbolic deletions for regional queries. |
+| bigwig | UCSC creates a signal track with explicit gaps and zeros for nearby target windows. |
+| sectioned-index | Build and validate the container, then query one light section. Enable `--new-paths` to include bounded construction and sectioned batch queries if both binaries support them. |
+| many-inputs | Multi-file counts across up to 64 BED streams. |
+| parallel-skew | A large contig and many very small contigs to exercise work distribution. |
+
+Fixture generation uses the tools on PATH and takes place outside the timed
+samples. Index validation after timing checks structure and source
+fingerprints with `inspect` and compares complete per-contig query digests
+against the sorted source BED. It also checks reproducibility of artifact
+bytes across repeated builds by the same binary. The binary format may
+change between versions while query results stay identical.
+
+Paired series with at least 20 observations include a seeded 95% bootstrap
+interval for the percentage change in median wall time. It describes
+sampling variation of these launches on this host. It does not correct for
+changes in machine load. Process wall time includes launch and final output
+flush. Batch phase timers, when available, measure index open and query
+execution separately.
+
+Use `--tree-rss` to add a separate sample polling RSS for the process and
+its descendants. This keeps polling overhead out of reported wall times.
+A fast process may exit between observations and shared mappings can be
+counted in multiple processes. The default peak RSS remains the OS value
+for the directly measured process. Opening phases start a fresh process
+without flushing OS page caches.
