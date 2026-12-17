@@ -21,7 +21,9 @@ impl Policy {
         }
         let primary = unit != "alignment" || args.has("--primary-only");
         let mut exclude = 0;
-        if primary || args.has("--exclude-secondary") {
+        if (primary && args.get("--multimapping") != Some("loci"))
+            || args.has("--exclude-secondary")
+        {
             exclude |= 0x100;
         }
         if primary || args.has("--exclude-supplementary") {
@@ -96,7 +98,13 @@ pub(super) struct Feature<'a> {
     pub blocks: &'a [Interval],
 }
 
-type Templates = HashMap<(String, String, String), Fragment>;
+#[derive(Default)]
+struct Templates {
+    fragments: HashMap<(String, String, String, u32), Fragment>,
+    // Scope includes the read group even when a query-name batch contains several samples.
+    loci: HashMap<(String, String), (u32, u32)>,
+    missing_weight: f64,
+}
 type UnitVisitor<'a> =
     dyn FnMut(&[Feature<'_>], Option<u32>, bool, &mut usize) -> Result<(), Error> + 'a;
 
@@ -104,6 +112,7 @@ struct Mate<'a> {
     name: &'a str,
     group: &'a str,
     slot: u16,
+    locus: u32,
     hits: Option<u32>,
 }
 
@@ -119,8 +128,34 @@ fn collect(
         key_contig.to_owned(),
         mate.group.to_owned(),
         mate.name.to_owned(),
+        mate.locus,
     );
-    let entry = templates.entry(key);
+    let entry = templates.fragments.entry(key);
+    if mate.locus != 0 {
+        let nh = mate
+            .hits
+            .ok_or_else(|| invalid("locus grouping requires NH"))?;
+        let stats = templates
+            .loci
+            .entry((mate.name.to_owned(), mate.group.to_owned()));
+        if matches!(stats, std::collections::hash_map::Entry::Vacant(_)) {
+            *memory = memory
+                .checked_sub(160 + mate.name.len() + mate.group.len())
+                .ok_or_else(|| invalid("locus grouping exceeds --memory-limit"))?;
+        }
+        let (expected, seen) = stats.or_insert((nh, 0));
+        if *expected != nh {
+            return Err(invalid("inconsistent NH for the same template"));
+        }
+        if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
+            *seen = seen
+                .checked_add(1)
+                .ok_or_else(|| invalid("too many loci"))?;
+            if *seen > nh {
+                return Err(invalid("more distinct HI values than NH"));
+            }
+        }
+    }
     let (overhead, combined) = match &entry {
         std::collections::hash_map::Entry::Vacant(_) => (
             320 + mate.name.len() + mate.group.len() + key_contig.len(),
@@ -178,7 +213,11 @@ fn emit_group(
     emit: &mut UnitVisitor<'_>,
 ) -> Result<(), Error> {
     let mut table_bytes = 0;
-    for ((contig, group, name), mut fragment) in std::mem::take(templates) {
+    for ((name, group), (nh, seen)) in std::mem::take(&mut templates.loci) {
+        templates.missing_weight += f64::from(nh - seen) / f64::from(nh);
+        *memory += 160 + name.len() + group.len();
+    }
+    for ((contig, group, name, _), mut fragment) in std::mem::take(&mut templates.fragments) {
         let mut reusable = contig.len() + group.len() + name.len();
         for part in fragment
             .combined
@@ -295,6 +334,7 @@ pub(super) fn visit(
         }
         Ok(())
     })
+    .map(|_| ())
 }
 
 pub(super) fn visit_units(
@@ -304,7 +344,7 @@ pub(super) fn visit_units(
     multi: bool,
     memory: &mut usize,
     mut emit: impl FnMut(&[Feature<'_>], Option<u32>, bool, &mut usize) -> Result<(), Error>,
-) -> Result<(), Error> {
+) -> Result<f64, Error> {
     if text {
         return visit_input(args, Source::Sam(path), multi, memory, None, &mut emit);
     }
@@ -348,6 +388,7 @@ pub(super) fn visit_with_policy(
             Ok(())
         },
     )
+    .map(|_| ())
 }
 
 fn visit_input(
@@ -357,10 +398,11 @@ fn visit_input(
     memory: &mut usize,
     blocks_policy: Option<BlockPolicy>,
     emit: &mut UnitVisitor<'_>,
-) -> Result<(), Error> {
+) -> Result<f64, Error> {
     let policy = Policy::new(args, multi)?;
     let split = args.has("-split");
     let whole_template = multi && args.get("--fragment-scope") == Some("template");
+    let loci = args.get("--multimapping") == Some("loci");
     let read_nh = multi
         && (args.has("--multimapping")
             || args.has("--missing-nh")
@@ -395,7 +437,8 @@ fn visit_input(
                       group: &str,
                       raw_contig: &str,
                       flags: u16,
-                      hits: Option<u32>|
+                      hits: Option<u32>,
+                      locus: Option<u32>|
      -> Result<(), Error> {
         if mode == "coordinate" {
             coordinates.observe(raw_contig, feature.span.start(), memory)?;
@@ -403,17 +446,29 @@ fn visit_input(
         if mode == "queryname" && name != "*" {
             pending.advance(name, memory, emit)?;
         }
-        if !policy.fragments || flags & 1 == 0 {
+        let locus = if loci {
+            let nh = hits.ok_or_else(|| invalid("locus grouping requires NH"))?;
+            let hi = locus
+                .or((nh == 1).then_some(1))
+                .ok_or_else(|| invalid("multiple loci require HI"))?;
+            if hi == 0 {
+                return Err(invalid("HI must be positive"));
+            }
+            hi
+        } else {
+            0
+        };
+        if !policy.fragments || (flags & 1 == 0 && !loci) {
             return emit(&[feature], hits, false, memory);
         }
-        let mate = flags & 0xc0;
-        if name == "*" || !matches!(mate, 0x40 | 0x80) {
+        let mate = if flags & 1 == 0 { 1 } else { flags & 0xc0 };
+        if name == "*" || !matches!(mate, 1 | 0x40 | 0x80) {
             return Err(invalid(
                 "fragment mode requires named primary pairs with first/last flags",
             ));
         }
         if let Some(runs) = &mut runs {
-            runs.push(feature, name, group, mate, hits)?;
+            runs.push(feature, name, group, mate, hits, locus)?;
         } else {
             collect(
                 &mut pending.templates,
@@ -422,6 +477,7 @@ fn visit_input(
                     name,
                     group,
                     slot: mate,
+                    locus,
                     hits,
                 },
                 whole_template,
@@ -460,6 +516,23 @@ fn visit_input(
                 } else {
                     None
                 };
+                let locus = if loci {
+                    let mut hi = tags.clone().filter(|t| t.starts_with("HI:"));
+                    let index = hi
+                        .next()
+                        .map(|t| {
+                            t.strip_prefix("HI:i:")
+                                .and_then(|n| n.parse::<u32>().ok())
+                                .ok_or_else(|| invalid("invalid HI tag"))
+                        })
+                        .transpose()?;
+                    if hi.next().is_some() {
+                        return Err(invalid("duplicate HI tag"));
+                    }
+                    index
+                } else {
+                    None
+                };
                 let group = tags.find_map(|s| s.strip_prefix("RG:Z:")).unwrap_or("");
                 let projected;
                 let parts = if let Some(policy) = blocks_policy {
@@ -485,6 +558,7 @@ fn visit_input(
                     },
                     flags,
                     hits,
+                    locus,
                 )?;
             }
         }
@@ -506,6 +580,20 @@ fn visit_input(
                         .data()
                         .get(&Tag::ALIGNMENT_HIT_COUNT)
                         .map(|v| validated_hits(v.as_int()))
+                        .transpose()?
+                } else {
+                    None
+                };
+                let locus = if loci {
+                    use noodles_sam::alignment::record::data::field::Tag;
+                    record
+                        .data()
+                        .get(&Tag::HIT_INDEX)
+                        .map(|v| {
+                            v.as_int()
+                                .and_then(|n| u32::try_from(n).ok())
+                                .ok_or_else(|| invalid("invalid HI tag"))
+                        })
                         .transpose()?
                 } else {
                     None
@@ -534,6 +622,7 @@ fn visit_input(
                     read.contig,
                     flags,
                     hits,
+                    locus,
                 )?;
             }
         }
@@ -556,6 +645,7 @@ fn visit_input(
                     name: &record.name,
                     group: &record.group,
                     slot: record.mate,
+                    locus: record.locus,
                     hits: record.hits,
                 },
                 whole_template,
@@ -569,7 +659,7 @@ fn visit_input(
     let bytes = pending.name.len();
     emit_group(&mut pending.templates, memory, emit)?;
     *memory += bytes;
-    Ok(())
+    Ok(pending.templates.missing_weight)
 }
 
 fn validated_hits(value: Option<i64>) -> Result<u32, Error> {

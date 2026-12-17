@@ -379,11 +379,26 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let reciprocal = args.has("-r");
     let bedtools = args.has("--bedtools");
     let assignment = Assignment::parse(args)?;
+    let loci = args.get("--multimapping") == Some("loci");
+    if loci
+        && (args.get("--fragment-scope") != Some("template")
+            || args.has("--primary-only")
+            || args.has("--exclude-secondary")
+            || args.has("--missing-nh"))
+    {
+        return Err(invalid(
+            "loci requires --fragment-scope template, NH and secondary alignments",
+        ));
+    }
     let mapping = match args.get("--multimapping").unwrap_or("all") {
         "all" => Assignment::All,
         "none" => Assignment::None,
-        "fractional" => Assignment::Fractional,
-        _ => return Err(invalid("--multimapping expects all, none or fractional")),
+        "fractional" | "loci" => Assignment::Fractional,
+        _ => {
+            return Err(invalid(
+                "--multimapping expects all, none, fractional or loci",
+            ));
+        }
     };
     let missing_nh = args.get("--missing-nh").unwrap_or("include");
     if !matches!(missing_nh, "include" | "exclude" | "error") {
@@ -461,7 +476,7 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     for (column, path) in paths.iter().enumerate() {
         let mut budget = remaining;
         let mut summary = AssignmentSummary::default();
-        super::counting::visit_units(
+        let missing_weight = super::counting::visit_units(
             args,
             path,
             false,
@@ -615,6 +630,9 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
             },
         )?;
         if summarize && !args.has("--quiet") {
+            if loci {
+                eprintln!("loci\t{}\tmissing_weight={missing_weight}", column + 1);
+            }
             eprintln!(
                 "assignment\t{}\tunits={}\tassigned={}\tno_feature={}\tambiguous={}\tmissing_nh={}\tmultimapping={}\trejected_nh={}\tdiscordant={}\trejected_discordant={}",
                 column + 1,

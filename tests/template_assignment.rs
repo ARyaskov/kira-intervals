@@ -127,3 +127,40 @@ missing\t0\tb\t1\t60\t2M\t*\t0\t0\tAA\tII\n";
         .success()
     );
 }
+
+#[test]
+fn hit_indices_keep_alternative_templates_distinct_and_report_missing_mass() {
+    let primary = "p\t65\ta\t1\t60\t2M\t=\t1\t0\tAA\tII\tNH:i:2\tHI:i:1\np\t129\ta\t1\t60\t2M\t=\t1\t0\tAA\tII\tNH:i:2\tHI:i:1\n";
+    let alt = primary
+        .replace("\t65\ta", "\t321\tb")
+        .replace("\t129\ta", "\t385\tb")
+        .replace("HI:i:1", "HI:i:2");
+    let options = [
+        "--unit",
+        "fragment",
+        "--fragment-scope",
+        "template",
+        "--multimapping",
+        "loci",
+        "--assignment",
+        "fractional",
+        "--assignment-summary",
+    ];
+    for order in ["queryname", "arbitrary", "external", "coordinate"] {
+        let flags = [&options[..], &["--fragment-order", order]].concat();
+        let full = run(&format!("{primary}{alt}"), &flags);
+        assert_eq!(counts(&full), [0.25, 0.25, 0.5]);
+        assert!(String::from_utf8_lossy(&full.stderr).contains("missing_weight=0\n"));
+        let partial = run(primary, &flags);
+        assert_eq!(counts(&partial), [0.25, 0.25, 0.0]);
+        assert!(String::from_utf8_lossy(&partial.stderr).contains("missing_weight=0.5"));
+    }
+    for invalid in [
+        primary.replacen("NH:i:2", "NH:i:1", 1),
+        primary.replace("\tHI:i:1", ""),
+        primary.replace("\tNH:i:2", ""),
+        format!("{primary}{primary}"),
+    ] {
+        assert!(!run(&invalid, &options).status.success());
+    }
+}

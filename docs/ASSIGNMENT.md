@@ -52,3 +52,16 @@ a compatible feature, ambiguous units, missing NH, multiple mappings, units
 rejected by NH policy, cross-reference units and rejected cross-reference units.
 Discordance is evaluated first, then NH, then region eligibility. Early rejection
 excludes a unit from later fields. Use the default profile for BEDTools counting.
+
+## Alternative loci
+
+Use `--unit fragment --fragment-scope template --multimapping loci` to keep
+primary and secondary alignments, excluding supplementary segments. A locus
+is identified by read group, QNAME and positive HI. NH is required and must
+agree across the template. A unique hit may omit HI. Duplicate mate slots,
+more loci than NH, missing HI on multiple hits and conflicting NH are errors.
+Each retained locus contributes 1/NH before region assignment. With
+`--assignment-summary`, missing_weight sums (NH - observed loci) / NH across
+observed templates after alignment filters, before region or discordance
+filters. Templates removed entirely cannot be inferred. Existing fractional
+mode keeps its primary-only fragment policy and maximum retained NH.
