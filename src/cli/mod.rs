@@ -135,8 +135,8 @@ fn schema(command: &str) -> Option<Schema> {
         "bamtobed" => ("-i --reference", "-split -splitD -bed12 -cigar", ""),
         "bedtobam" => ("-i -g -mapq", "-bed12 -ubam", ""),
         "multicov" => (
-            "-bed -q -f --assignment --reference --unit --missing-mapq --fragment-order --tmp-dir",
-            "-split -s -S -r -D -F -p --bedtools --primary-only --exclude-secondary --exclude-supplementary",
+            "-bed -q -f --assignment --fragment-scope --discordant --multimapping --missing-nh --reference --unit --missing-mapq --fragment-order --tmp-dir",
+            "--assignment-summary -split -s -S -r -D -F -p --bedtools --primary-only --exclude-secondary --exclude-supplementary",
             "-bams",
         ),
         "index" => (

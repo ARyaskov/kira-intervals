@@ -60,12 +60,35 @@ impl Policy {
 
 const BLOCK_COST: usize = 64;
 
+#[derive(Default)]
 struct Fragment {
     mates: u16,
+    combined: Option<FragmentPart>,
+    other: Option<Box<FragmentPart>>,
+    hits: Option<u32>,
+}
+
+struct FragmentPart {
+    contig: String,
     strand: Strand,
     blocks: Vec<Interval>,
 }
 
+impl FragmentPart {
+    fn projected(&self) -> Result<Option<Feature<'_>>, Error> {
+        let (Some(first), Some(last)) = (self.blocks.first(), self.blocks.last()) else {
+            return Ok(None);
+        };
+        Ok(Some(Feature {
+            contig: &self.contig,
+            strand: self.strand,
+            span: Interval::new(first.start(), last.end())?,
+            blocks: &self.blocks,
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Feature<'a> {
     pub contig: &'a str,
     pub strand: Strand,
@@ -74,72 +97,117 @@ pub(super) struct Feature<'a> {
 }
 
 type Templates = HashMap<(String, String, String), Fragment>;
+type UnitVisitor<'a> =
+    dyn FnMut(&[Feature<'_>], Option<u32>, bool, &mut usize) -> Result<(), Error> + 'a;
+
+struct Mate<'a> {
+    name: &'a str,
+    group: &'a str,
+    slot: u16,
+    hits: Option<u32>,
+}
 
 fn collect(
     templates: &mut Templates,
     feature: Feature<'_>,
-    name: &str,
-    group: &str,
-    mate: u16,
+    mate: Mate<'_>,
+    whole_template: bool,
     memory: &mut usize,
 ) -> Result<(), Error> {
-    let key = (feature.contig.to_owned(), group.to_owned(), name.to_owned());
+    let key_contig = if whole_template { "" } else { feature.contig };
+    let key = (
+        key_contig.to_owned(),
+        mate.group.to_owned(),
+        mate.name.to_owned(),
+    );
     let entry = templates.entry(key);
-    let overhead = match &entry {
-        std::collections::hash_map::Entry::Vacant(_) => {
-            256 + name.len() + group.len() + feature.contig.len()
+    let (overhead, combined) = match &entry {
+        std::collections::hash_map::Entry::Vacant(_) => (
+            320 + mate.name.len() + mate.group.len() + key_contig.len(),
+            None,
+        ),
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            let fragment = entry.get();
+            if fragment.mates & mate.slot != 0 {
+                return Err(invalid(format!(
+                    "ambiguous primary mate for template {:?}",
+                    mate.name
+                )));
+            }
+            (0, fragment.combined.as_ref())
         }
-        _ => 0,
     };
+    let different_reference = combined.is_some_and(|part| part.contig != feature.contig);
+    let allocate_part = different_reference || combined.is_none();
     let cost = feature
         .blocks
         .len()
         .saturating_mul(BLOCK_COST)
-        .saturating_add(overhead);
+        .saturating_add(overhead)
+        .saturating_add(if allocate_part {
+            80 + feature.contig.len()
+        } else {
+            0
+        });
     *memory = memory
         .checked_sub(cost)
         .ok_or_else(|| invalid("fragment grouping exceeds --memory-limit"))?;
-    let fragment = entry.or_insert_with(|| Fragment {
-        mates: 0,
+    let fragment = entry.or_default();
+    let fresh_part = || FragmentPart {
+        contig: feature.contig.to_owned(),
         strand: feature.strand,
         blocks: Vec::new(),
-    });
-    if fragment.mates & mate != 0 {
-        return Err(invalid(format!(
-            "ambiguous primary mate for template {name:?}"
-        )));
+    };
+    let part = if different_reference {
+        fragment.other.insert(Box::new(fresh_part())).as_mut()
+    } else {
+        fragment.combined.get_or_insert_with(fresh_part)
+    };
+    if mate.slot == 0x40 {
+        part.strand = feature.strand;
     }
-    if mate == 0x40 {
-        fragment.strand = feature.strand;
-    }
-    fragment.mates |= mate;
-    fragment.blocks.extend_from_slice(feature.blocks);
+    part.blocks.extend_from_slice(feature.blocks);
+    fragment.mates |= mate.slot;
+    fragment.hits = fragment.hits.max(mate.hits);
     Ok(())
 }
 
 fn emit_group(
     templates: &mut Templates,
     memory: &mut usize,
-    emit: &mut impl FnMut(Feature<'_>, &mut usize) -> Result<(), Error>,
+    emit: &mut UnitVisitor<'_>,
 ) -> Result<(), Error> {
     let mut table_bytes = 0;
-    for ((contig, group, name), fragment) in std::mem::take(templates) {
-        let reusable = contig.len() + group.len() + name.len() + fragment.blocks.len() * BLOCK_COST;
-        let blocks = merge(fragment.blocks, 0);
-        if let (Some(first), Some(last)) = (blocks.first(), blocks.last()) {
-            let span = Interval::new(first.start(), last.end())?;
-            emit(
-                Feature {
-                    contig: &contig,
-                    strand: fragment.strand,
-                    span,
-                    blocks: &blocks,
-                },
-                memory,
-            )?;
+    for ((contig, group, name), mut fragment) in std::mem::take(templates) {
+        let mut reusable = contig.len() + group.len() + name.len();
+        for part in fragment
+            .combined
+            .iter_mut()
+            .chain(fragment.other.as_deref_mut())
+        {
+            reusable += 80 + part.contig.len() + part.blocks.len() * BLOCK_COST;
+            part.blocks = merge(std::mem::take(&mut part.blocks), 0);
+        }
+        let first = fragment
+            .combined
+            .as_ref()
+            .map(FragmentPart::projected)
+            .transpose()?
+            .flatten();
+        let second = fragment
+            .other
+            .as_deref()
+            .map(FragmentPart::projected)
+            .transpose()?
+            .flatten();
+        let discordant = fragment.other.is_some();
+        match (first, second) {
+            (Some(a), Some(b)) => emit(&[a, b], fragment.hits, discordant, memory)?,
+            (Some(a), None) | (None, Some(a)) => emit(&[a], fragment.hits, discordant, memory)?,
+            (None, None) => {}
         }
         *memory += reusable;
-        table_bytes += 256;
+        table_bytes += 320;
     }
     *memory += table_bytes;
     Ok(())
@@ -156,7 +224,7 @@ impl Group {
         &mut self,
         name: &str,
         memory: &mut usize,
-        emit: &mut impl FnMut(Feature<'_>, &mut usize) -> Result<(), Error>,
+        emit: &mut UnitVisitor<'_>,
     ) -> Result<(), Error> {
         match name.cmp(self.name.as_str()) {
             std::cmp::Ordering::Less => {
@@ -219,10 +287,26 @@ pub(super) fn visit(
     text: bool,
     multi: bool,
     memory: &mut usize,
-    emit: impl FnMut(Feature<'_>, &mut usize) -> Result<(), Error>,
+    mut emit: impl FnMut(Feature<'_>, &mut usize) -> Result<(), Error>,
+) -> Result<(), Error> {
+    visit_units(args, path, text, multi, memory, |features, _, _, memory| {
+        for feature in features {
+            emit(*feature, memory)?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn visit_units(
+    args: &Args,
+    path: &str,
+    text: bool,
+    multi: bool,
+    memory: &mut usize,
+    mut emit: impl FnMut(&[Feature<'_>], Option<u32>, bool, &mut usize) -> Result<(), Error>,
 ) -> Result<(), Error> {
     if text {
-        return visit_input(args, Source::Sam(path), multi, memory, None, emit);
+        return visit_input(args, Source::Sam(path), multi, memory, None, &mut emit);
     }
     #[cfg(not(feature = "alignment"))]
     {
@@ -233,7 +317,14 @@ pub(super) fn visit(
     #[cfg(feature = "alignment")]
     {
         let mut input = super::alignment::alignment_input(path, args)?;
-        visit_input(args, Source::Binary(&mut input), multi, memory, None, emit)
+        visit_input(
+            args,
+            Source::Binary(&mut input),
+            multi,
+            memory,
+            None,
+            &mut emit,
+        )
     }
 }
 
@@ -242,9 +333,21 @@ pub(super) fn visit_with_policy(
     source: Source<'_>,
     memory: &mut usize,
     blocks: BlockPolicy,
-    emit: impl FnMut(Feature<'_>, &mut usize) -> Result<(), Error>,
+    mut emit: impl FnMut(Feature<'_>, &mut usize) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    visit_input(args, source, false, memory, Some(blocks), emit)
+    visit_input(
+        args,
+        source,
+        false,
+        memory,
+        Some(blocks),
+        &mut |features, _, _, memory| {
+            for feature in features {
+                emit(*feature, memory)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn visit_input(
@@ -253,10 +356,15 @@ fn visit_input(
     multi: bool,
     memory: &mut usize,
     blocks_policy: Option<BlockPolicy>,
-    mut emit: impl FnMut(Feature<'_>, &mut usize) -> Result<(), Error>,
+    emit: &mut UnitVisitor<'_>,
 ) -> Result<(), Error> {
     let policy = Policy::new(args, multi)?;
     let split = args.has("-split");
+    let whole_template = multi && args.get("--fragment-scope") == Some("template");
+    let read_nh = multi
+        && (args.has("--multimapping")
+            || args.has("--missing-nh")
+            || args.has("--assignment-summary"));
     if args.has("--fragment-order") && !policy.fragments {
         return Err(invalid("--fragment-order requires --unit fragment"));
     }
@@ -286,16 +394,17 @@ fn visit_input(
                       name: &str,
                       group: &str,
                       raw_contig: &str,
-                      flags: u16|
+                      flags: u16,
+                      hits: Option<u32>|
      -> Result<(), Error> {
         if mode == "coordinate" {
             coordinates.observe(raw_contig, feature.span.start(), memory)?;
         }
         if mode == "queryname" && name != "*" {
-            pending.advance(name, memory, &mut emit)?;
+            pending.advance(name, memory, emit)?;
         }
         if !policy.fragments || flags & 1 == 0 {
-            return emit(feature, memory);
+            return emit(&[feature], hits, false, memory);
         }
         let mate = flags & 0xc0;
         if name == "*" || !matches!(mate, 0x40 | 0x80) {
@@ -304,9 +413,20 @@ fn visit_input(
             ));
         }
         if let Some(runs) = &mut runs {
-            runs.push(feature, name, group, mate)?;
+            runs.push(feature, name, group, mate, hits)?;
         } else {
-            collect(&mut pending.templates, feature, name, group, mate, memory)?;
+            collect(
+                &mut pending.templates,
+                feature,
+                Mate {
+                    name,
+                    group,
+                    slot: mate,
+                    hits,
+                },
+                whole_template,
+                memory,
+            )?;
         }
         active
             .resize(initial - *memory)
@@ -334,10 +454,13 @@ fn visit_input(
                     continue;
                 }
                 let cigar = fields.next().ok_or_else(|| invalid("missing SAM CIGAR"))?;
-                let group = fields
-                    .skip(5)
-                    .find_map(|s| s.strip_prefix("RG:Z:"))
-                    .unwrap_or("");
+                let mut tags = fields.skip(5);
+                let hits = if read_nh {
+                    text_hits(tags.clone())?
+                } else {
+                    None
+                };
+                let group = tags.find_map(|s| s.strip_prefix("RG:Z:")).unwrap_or("");
                 let projected;
                 let parts = if let Some(policy) = blocks_policy {
                     projected =
@@ -361,17 +484,32 @@ fn visit_input(
                         &row.contig
                     },
                     flags,
+                    hits,
                 )?;
             }
         }
         #[cfg(feature = "alignment")]
         Source::Binary(input) => {
             let mut blocks = Vec::new();
-            while let Some(read) = input.next_mapped()? {
+            while let Some((header, record)) = input.next_record()? {
+                let Some(read) = kira_intervals::alignment::Alignment::from_record(header, record)?
+                else {
+                    continue;
+                };
                 let flags = read.flags.bits();
                 if !policy.accepts(flags, read.mapping_quality) {
                     continue;
                 }
+                let hits = if read_nh {
+                    use noodles_sam::alignment::record::data::field::Tag;
+                    record
+                        .data()
+                        .get(&Tag::ALIGNMENT_HIT_COUNT)
+                        .map(|v| validated_hits(v.as_int()))
+                        .transpose()?
+                } else {
+                    None
+                };
                 let span = read.interval();
                 let parts = if let Some(policy) = blocks_policy {
                     blocks.clear();
@@ -395,6 +533,7 @@ fn visit_input(
                     read.read_group.unwrap_or(""),
                     read.contig,
                     flags,
+                    hits,
                 )?;
             }
         }
@@ -409,13 +548,17 @@ fn visit_input(
     }
     if let Some(runs) = runs {
         runs.finish(args, memory, |record: PairRecord, memory| {
-            pending.advance(&record.name, memory, &mut emit)?;
+            pending.advance(&record.name, memory, emit)?;
             collect(
                 &mut pending.templates,
                 record.feature()?,
-                &record.name,
-                &record.group,
-                record.mate,
+                Mate {
+                    name: &record.name,
+                    group: &record.group,
+                    slot: record.mate,
+                    hits: record.hits,
+                },
+                whole_template,
                 memory,
             )?;
             active
@@ -424,7 +567,24 @@ fn visit_input(
         })?;
     }
     let bytes = pending.name.len();
-    emit_group(&mut pending.templates, memory, &mut emit)?;
+    emit_group(&mut pending.templates, memory, emit)?;
     *memory += bytes;
     Ok(())
+}
+
+fn validated_hits(value: Option<i64>) -> Result<u32, Error> {
+    value
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n != 0)
+        .ok_or_else(|| invalid("NH tag must be a positive integer"))
+}
+
+fn text_hits<'a>(mut tags: impl Iterator<Item = &'a str>) -> Result<Option<u32>, Error> {
+    let Some(tag) = tags.find(|tag| tag.starts_with("NH:")) else {
+        return Ok(None);
+    };
+    if tags.any(|tag| tag.starts_with("NH:")) {
+        return Err(invalid("duplicate SAM NH tag"));
+    }
+    validated_hits(tag.strip_prefix("NH:i:").and_then(|n| n.parse().ok())).map(Some)
 }

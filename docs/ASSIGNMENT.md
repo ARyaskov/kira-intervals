@@ -18,7 +18,37 @@ same name. Use disjoint gene identifiers and one BED12 row per gene from
 `--unit fragment` decides assignment once from the combined geometry of
 the accepted primary mates. `--unit read` accepts primary alignment
 records. These options address assignment of a record or fragment to
-overlapping regions. They do not classify multimapping from the `NH`
-tag or search competing alignment loci, and they do not produce
-featureCounts or HTSeq summary rows. `--bedtools` requires `all` because
+overlapping regions. The separate mapping policy below uses NH. Summary rows
+follow the KIRA schema. `--bedtools` requires `all` because
 it preserves the BEDTools counting contract.
+
+## Template scope and multiple loci
+
+Use `--unit fragment --fragment-scope template` to assign all retained primary
+mates in one file and read group as a single unit, including mates on different
+references. The default `contig` scope assigns each reference separately.
+Use `--discordant exclude` with template scope to exclude pairs with retained
+mates on different references. A retained single mate remains eligible. On one
+reference the first mate defines strand and the union defines the footprint.
+Across references each mate supplies the strand and footprint for its reference.
+Overlap thresholds are tested against the footprint on the target reference.
+
+`--multimapping all|none|fractional` applies separately from region assignment.
+The default `all` keeps unit weight one. `none` rejects units with NH greater
+than one. `fractional` weights each retained unit by one over NH. For fragments,
+the largest available NH on the retained mates is used. Use
+`--missing-nh include|exclude|error` to control units with no available NH.
+The default `include` uses weight one. When both axes use fractional assignment,
+a unit with NH=2 and three eligible region rows contributes 1/6 to each row.
+Flag and MAPQ filters apply before NH and feature assignment. The NH tag records
+the number of alignments reported by the producer. KIRA does not reconstruct
+excluded loci, so filtering a secondary alignment may reduce the total retained
+weight.
+
+`--assignment-summary` writes one tab-separated diagnostic row per input file
+to stderr. After the `assignment` label and one-based sample number, fields
+report units after alignment filters, units assigned to a feature, units without
+a compatible feature, ambiguous units, missing NH, multiple mappings, units
+rejected by NH policy, cross-reference units and rejected cross-reference units.
+Discordance is evaluated first, then NH, then region eligibility. Early rejection
+excludes a unit from later fields. Use the default profile for BEDTools counting.

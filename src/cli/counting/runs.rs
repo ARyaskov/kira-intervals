@@ -10,6 +10,7 @@ pub(super) struct PairRecord {
     pub(super) group: String,
     contig: String,
     pub(super) mate: u16,
+    pub(super) hits: Option<u32>,
     strand: Strand,
     blocks: Vec<Interval>,
 }
@@ -36,6 +37,7 @@ impl PairRecord {
         };
         out.write_all(&[strand])?;
         out.write_all(&self.mate.to_le_bytes())?;
+        out.write_all(&self.hits.unwrap_or(0).to_le_bytes())?;
         for value in [&self.name, &self.group, &self.contig] {
             put_count(out, value.len())?;
             out.write_all(value.as_bytes())?;
@@ -60,6 +62,8 @@ impl PairRecord {
             _ => return Err(invalid("invalid fragment run strand")),
         };
         let mate = u16::from_le_bytes(read_array(input)?);
+        let hits = std::num::NonZeroU32::new(u32::from_le_bytes(read_array(input)?))
+            .map(std::num::NonZeroU32::get);
         let name = read_string(input, &mut budget)?;
         let group = read_string(input, &mut budget)?;
         let contig = read_string(input, &mut budget)?;
@@ -78,6 +82,7 @@ impl PairRecord {
             group,
             contig,
             mate,
+            hits,
             strand,
             blocks,
         }))
@@ -148,6 +153,7 @@ impl Runs {
         name: &str,
         group: &str,
         mate: u16,
+        hits: Option<u32>,
     ) -> Result<(), Error> {
         let cost = 2 * size_of::<PairRecord>()
             + name.len()
@@ -167,6 +173,7 @@ impl Runs {
             group: group.to_owned(),
             contig: feature.contig.to_owned(),
             mate,
+            hits,
             strand: feature.strand,
             blocks: feature.blocks.to_vec(),
         });

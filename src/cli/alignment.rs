@@ -337,6 +337,19 @@ impl Assignment {
     }
 }
 
+#[derive(Default)]
+struct AssignmentSummary {
+    units: u128,
+    assigned: u128,
+    no_feature: u128,
+    ambiguous: u128,
+    missing_nh: u128,
+    multimapping: u128,
+    rejected_nh: u128,
+    discordant: u128,
+    rejected_discordant: u128,
+}
+
 #[derive(Clone, Copy, Default)]
 struct FractionalCount {
     sum: f64,
@@ -366,6 +379,44 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let reciprocal = args.has("-r");
     let bedtools = args.has("--bedtools");
     let assignment = Assignment::parse(args)?;
+    let mapping = match args.get("--multimapping").unwrap_or("all") {
+        "all" => Assignment::All,
+        "none" => Assignment::None,
+        "fractional" => Assignment::Fractional,
+        _ => return Err(invalid("--multimapping expects all, none or fractional")),
+    };
+    let missing_nh = args.get("--missing-nh").unwrap_or("include");
+    if !matches!(missing_nh, "include" | "exclude" | "error") {
+        return Err(invalid("--missing-nh expects include, exclude or error"));
+    }
+    let scope = args.get("--fragment-scope").unwrap_or("contig");
+    if !matches!(scope, "contig" | "template")
+        || (args.has("--fragment-scope") && args.get("--unit") != Some("fragment"))
+    {
+        return Err(invalid(
+            "--fragment-scope expects contig or template with --unit fragment",
+        ));
+    }
+    let discordant_policy = args.get("--discordant").unwrap_or("include");
+    if !matches!(discordant_policy, "include" | "exclude")
+        || (args.has("--discordant") && scope != "template")
+    {
+        return Err(invalid(
+            "--discordant expects include or exclude with --fragment-scope template",
+        ));
+    }
+    if bedtools
+        && ["--fragment-scope", "--multimapping", "--missing-nh"]
+            .iter()
+            .any(|flag| args.has(flag))
+    {
+        return Err(invalid(
+            "--bedtools does not support template-scope assignment or NH policies",
+        ));
+    }
+    let summarize = args.has("--assignment-summary");
+    let weighted =
+        matches!(assignment, Assignment::Fractional) || matches!(mapping, Assignment::Fractional);
     let fraction_literal = args.get("-f").unwrap_or("1e-9");
     let fraction = super::numeric::Threshold::parse(fraction_literal, true)
         .ok_or_else(|| invalid("-f must be between zero and one"))?;
@@ -382,7 +433,7 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .ok_or_else(|| invalid("multicov count matrix size overflow"))?;
     let mut counters = Vec::new();
     let mut fractional = Vec::new();
-    if matches!(assignment, Assignment::Fractional) {
+    if weighted {
         take_memory(&mut remaining, count_cells, size_of::<FractionalCount>())?;
         fractional.resize(count_cells, FractionalCount::default());
     } else {
@@ -409,96 +460,181 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let region_index = IntervalIndex::with_threads(&regions, args.threads, |_| true);
     for (column, path) in paths.iter().enumerate() {
         let mut budget = remaining;
-        super::counting::visit(args, path, false, true, &mut budget, |read, _| {
-            let read_length = read.blocks.iter().map(|b| b.len()).sum::<u64>();
-            let passes = |row: usize, region: &kira_intervals::Record| {
-                if (same_strand && read.strand != region.strand)
-                    || (other_strand
-                        && (read.strand == region.strand
-                            || (!bedtools && region.strand == Strand::Unknown)))
-                {
-                    return false;
+        let mut summary = AssignmentSummary::default();
+        super::counting::visit_units(
+            args,
+            path,
+            false,
+            true,
+            &mut budget,
+            |parts, nh, discordant, _| {
+                summary.units += 1;
+                if discordant {
+                    summary.discordant += 1;
+                    if discordant_policy == "exclude" {
+                        summary.rejected_discordant += 1;
+                        return Ok(());
+                    }
                 }
-                let (region_intervals, region_length) = if split {
-                    let (blocks, length) = &region_blocks[row];
-                    (blocks.as_slice(), *length)
+                if nh.is_none() {
+                    summary.missing_nh += 1;
+                    if missing_nh == "error" {
+                        return Err(invalid("counting unit has no NH tag"));
+                    }
+                }
+                if nh.is_none() && missing_nh == "exclude" {
+                    summary.rejected_nh += 1;
+                    return Ok(());
+                }
+                let nh = nh.unwrap_or(1);
+                if nh > 1 {
+                    summary.multimapping += 1;
+                }
+                let weight = if matches!(mapping, Assignment::Fractional) {
+                    1.0 / f64::from(nh)
                 } else {
-                    (slice::from_ref(&region.interval), region.interval.len())
+                    1.0
                 };
-                let overlap =
-                    kira_intervals::blocks::block_intersections(region_intervals, read.blocks)
-                        .map(Interval::len)
-                        .sum::<u64>();
-                if overlap == 0 {
-                    return false;
+                if nh > 1 && matches!(mapping, Assignment::None) {
+                    summary.rejected_nh += 1;
+                    return Ok(());
                 }
-                // BEDTools 2.31.1 uses the alignment footprint and a strict
-                // threshold only on its split path. Native thresholds are inclusive.
-                if bedtools {
-                    let a = overlap as f32 / region_length as f32;
-                    let b = overlap as f32 / read_length as f32;
-                    let f = bedtools_fraction;
-                    if split {
-                        b > f && (!reciprocal || a > f)
+                let mut add = |row: usize, weight: f64| {
+                    if weighted {
+                        fractional[row * columns + column].add(weight);
                     } else {
-                        a >= f && (!reciprocal || b >= f)
-                    }
-                } else {
-                    fraction.accepts(overlap, region_length)
-                        && (!reciprocal || fraction.accepts(overlap, read_length))
-                }
-            };
-            match assignment {
-                Assignment::All => region_index.visit(read.contig, read.span, |row, region| {
-                    if passes(row, region) {
                         counters[row * columns + column] += 1;
                     }
-                }),
-                Assignment::None => {
-                    let mut recipient = None;
-                    let multiple = region_index.any(read.contig, read.span, |row, region| {
-                        passes(row, region) && recipient.replace(row).is_some()
-                    });
-                    if !multiple && let Some(row) = recipient {
-                        counters[row * columns + column] += 1;
+                };
+                let passes = |read: super::counting::Feature<'_>,
+                              read_length: u64,
+                              row: usize,
+                              region: &kira_intervals::Record| {
+                    if (same_strand && read.strand != region.strand)
+                        || (other_strand
+                            && (read.strand == region.strand
+                                || (!bedtools && region.strand == Strand::Unknown)))
+                    {
+                        return false;
                     }
-                }
-                Assignment::Fractional => {
-                    let mut count = 0usize;
-                    let mut recipients = [0; 16];
-                    region_index.visit(read.contig, read.span, |row, region| {
-                        if passes(row, region) {
+                    let (region_intervals, region_length) = if split {
+                        let (blocks, length) = &region_blocks[row];
+                        (blocks.as_slice(), *length)
+                    } else {
+                        (slice::from_ref(&region.interval), region.interval.len())
+                    };
+                    let overlap =
+                        kira_intervals::blocks::block_intersections(region_intervals, read.blocks)
+                            .map(Interval::len)
+                            .sum::<u64>();
+                    if overlap == 0 {
+                        return false;
+                    }
+                    // BEDTools 2.31.1 applies a strict threshold on its split path.
+                    if bedtools {
+                        let a = overlap as f32 / region_length as f32;
+                        let b = overlap as f32 / read_length as f32;
+                        let f = bedtools_fraction;
+                        if split {
+                            b > f && (!reciprocal || a > f)
+                        } else {
+                            a >= f && (!reciprocal || b >= f)
+                        }
+                    } else {
+                        fraction.accepts(overlap, region_length)
+                            && (!reciprocal || fraction.accepts(overlap, read_length))
+                    }
+                };
+                // Whole-template groups have at most one footprint per reference.
+                // Each target belongs to one reference, so a row cannot repeat.
+                let visit = |visit: &mut dyn FnMut(usize)| {
+                    for &part in parts {
+                        let length = part.blocks.iter().map(|b| b.len()).sum::<u64>();
+                        region_index.visit(part.contig, part.span, |row, region| {
+                            if passes(part, length, row, region) {
+                                visit(row);
+                            }
+                        });
+                    }
+                };
+                let mut count = 0usize;
+                match assignment {
+                    Assignment::All => visit(&mut |row| {
+                        count += 1;
+                        add(row, weight);
+                    }),
+                    Assignment::None => {
+                        let mut recipient = None;
+                        for &part in parts {
+                            let length = part.blocks.iter().map(|b| b.len()).sum::<u64>();
+                            if region_index.any(part.contig, part.span, |row, region| {
+                                if passes(part, length, row, region) {
+                                    count += 1;
+                                    recipient.replace(row).is_some()
+                                } else {
+                                    false
+                                }
+                            }) {
+                                break;
+                            }
+                        }
+                        if count == 1 {
+                            add(recipient.expect("one matching row"), weight);
+                        }
+                    }
+                    Assignment::Fractional => {
+                        let mut recipients = [0; 16];
+                        visit(&mut |row| {
                             if let Some(slot) = recipients.get_mut(count) {
                                 *slot = row;
                             }
                             count += 1;
-                        }
-                    });
-                    if count != 0 {
-                        let weight = 1.0 / count as f64;
-                        if let Some(rows) = recipients.get(..count) {
-                            for &row in rows {
-                                fractional[row * columns + column].add(weight);
-                            }
-                        } else {
-                            // Bound scratch space when many regions match a unit.
-                            region_index.visit(read.contig, read.span, |row, region| {
-                                if passes(row, region) {
-                                    fractional[row * columns + column].add(weight);
+                        });
+                        if count != 0 {
+                            let weight = weight / count as f64;
+                            if let Some(rows) = recipients.get(..count) {
+                                for &row in rows {
+                                    add(row, weight);
                                 }
-                            });
+                            } else {
+                                visit(&mut |row| add(row, weight));
+                            }
                         }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                if count == 0 {
+                    summary.no_feature += 1;
+                }
+                if count > 1 {
+                    summary.ambiguous += 1;
+                }
+                if count != 0 && (count == 1 || !matches!(assignment, Assignment::None)) {
+                    summary.assigned += 1;
+                }
+                Ok(())
+            },
+        )?;
+        if summarize && !args.has("--quiet") {
+            eprintln!(
+                "assignment\t{}\tunits={}\tassigned={}\tno_feature={}\tambiguous={}\tmissing_nh={}\tmultimapping={}\trejected_nh={}\tdiscordant={}\trejected_discordant={}",
+                column + 1,
+                summary.units,
+                summary.assigned,
+                summary.no_feature,
+                summary.ambiguous,
+                summary.missing_nh,
+                summary.multimapping,
+                summary.rejected_nh,
+                summary.discordant,
+                summary.rejected_discordant
+            );
+        }
     }
 
     for (row, region) in regions.iter().enumerate() {
         write!(out, "{}", region.payload)?;
         for position in row * columns..(row + 1) * columns {
-            if matches!(assignment, Assignment::Fractional) {
+            if weighted {
                 write!(out, "\t{}", fractional[position].sum)?;
             } else {
                 write!(out, "\t{}", counters[position])?;
