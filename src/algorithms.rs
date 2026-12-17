@@ -737,28 +737,52 @@ pub fn merge(intervals: impl IntoIterator<Item = Interval>, distance: u64) -> Ve
 /// The returned fragments are nonempty and in ascending coordinate order.
 /// Overlapping masks remove each base once.
 pub fn subtract(query: Interval, masks: impl IntoIterator<Item = Interval>) -> Vec<Interval> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-
     let mut fragments = Vec::new();
-    let mut cursor = query.start();
-    for mask in merge(masks, 0) {
-        if mask.end() <= cursor {
-            continue;
-        }
-        if mask.start() >= query.end() {
-            break;
-        }
-        if mask.start() > cursor {
-            fragments.push(span(cursor, mask.start()));
-        }
-        cursor = mask.end();
-    }
-    if cursor < query.end() {
-        fragments.push(span(cursor, query.end()));
+    if !query.is_empty() {
+        subtract_blocks(&[query], masks, |part| {
+            fragments.push(part);
+            Ok(())
+        })
+        .expect("one valid query and an infallible visitor");
     }
     fragments
+}
+
+/// Subtract the union of masks from sorted, disjoint query blocks.
+/// Adjacent query blocks retain their boundaries. The mask cursor is shared
+/// across blocks, even when a single mask spans several gaps.
+pub fn subtract_blocks(
+    domains: &[Interval],
+    masks: impl IntoIterator<Item = Interval>,
+    mut emit: impl FnMut(Interval) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if domains.windows(2).any(|w| w[0].end() > w[1].start()) {
+        return Err(Error::Invalid(
+            "subtraction requires sorted, disjoint blocks".into(),
+        ));
+    }
+    let masks = merge(masks, 0);
+    let mut remaining = masks.as_slice();
+    for &domain in domains {
+        let mut cursor = domain.start();
+        while let Some((&mask, tail)) = remaining.split_first() {
+            if mask.start() >= domain.end() {
+                break;
+            }
+            if mask.start() > cursor {
+                emit(span(cursor, mask.start()))?;
+            }
+            cursor = cursor.max(mask.end());
+            if cursor >= domain.end() {
+                break;
+            }
+            remaining = tail;
+        }
+        if cursor < domain.end() {
+            emit(span(cursor, domain.end()))?;
+        }
+    }
+    Ok(())
 }
 
 /// A nonempty, constant-depth coverage segment.

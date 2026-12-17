@@ -4,7 +4,7 @@ use super::{
 };
 use kira_intervals::{
     Strand,
-    algorithms::{IntervalIndex, coverage, merge, subtract},
+    algorithms::{IntervalIndex, coverage, merge, subtract, subtract_blocks},
     blocks::block_intersections,
     formats::split_geometry,
 };
@@ -429,12 +429,11 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     } else {
                         std::slice::from_ref(&row.interval)
                     };
-                    for &domain in domains {
-                        for part in subtract(domain, spans.iter().copied()) {
-                            write_clipped(out, (&row).into(), a_format, part)?;
-                            writeln!(out)?;
-                        }
-                    }
+                    subtract_blocks(domains, spans, |part| {
+                        write_clipped(out, (&row).into(), a_format, part)?;
+                        writeln!(out)?;
+                        Ok(())
+                    })?;
                     if row.interval.is_empty() {
                         writeln!(out, "{}", row.payload)?;
                     }
