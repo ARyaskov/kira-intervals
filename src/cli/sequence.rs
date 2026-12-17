@@ -3,6 +3,7 @@ use kira_intervals::{Strand, algorithms::merge, formats::split_blocks};
 use std::io::{BufWriter, Read, Seek, SeekFrom};
 use tempfile::{NamedTempFile, SpooledTempFile};
 
+mod faidx;
 const SEQUENCE_BUFFER: usize = 64 * 1024;
 
 pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
@@ -12,12 +13,20 @@ pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Err
     let execute = |out: Output<'_>| {
         let mut memory = args.memory()?;
         let (intervals, format) = args.reader(intervals_path, "--format")?;
-        let reference = Reference::read(
-            open_text(fasta_path, args.buffer()?)?,
-            args.has("-fullHeader"),
-            &args.references,
-            &mut memory,
-        )?;
+        let reference = if command != "maskfasta"
+            && !args.has("-fullHeader")
+            && !matches!(fasta_path, "-" | "stdin")
+            && Path::new(&format!("{fasta_path}.fai")).try_exists()?
+        {
+            faidx::open(fasta_path, &args.references, &mut memory)?
+        } else {
+            Reference::read(
+                open_text(fasta_path, args.buffer()?)?,
+                args.has("-fullHeader"),
+                &args.references,
+                &mut memory,
+            )?
+        };
         match command {
             "getfasta" => getfasta(args, reference, intervals, format, out),
             "maskfasta" => maskfasta(args, reference, intervals, memory, out),
@@ -70,6 +79,7 @@ struct Reference {
     contigs: Vec<Contig>,
     ids: BTreeMap<String, usize>,
     data: SpooledTempFile,
+    indexed: Option<faidx::Indexed>,
     first_line_width: u64,
 }
 
@@ -176,6 +186,7 @@ impl Reference {
             contigs,
             ids,
             data,
+            indexed: None,
             first_line_width: first_line_width.unwrap_or(line_bases.max(1)),
         })
     }
@@ -198,6 +209,16 @@ impl Reference {
         Ok(id)
     }
 
+    fn bases(&mut self, id: usize, start: u64, data: &mut [u8]) -> Result<(), Error> {
+        if let Some(indexed) = &mut self.indexed {
+            return indexed.read(&self.contigs[id], id, start, data);
+        }
+        self.data
+            .seek(SeekFrom::Start(self.contigs[id].offset + start))?;
+        self.data.read_exact(data)?;
+        Ok(())
+    }
+
     fn visit(
         &mut self,
         id: usize,
@@ -206,7 +227,6 @@ impl Reference {
         rna: bool,
         mut consume: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let offset = self.contigs[id].offset;
         let spans = spans.iter();
         let mut buffer = [0; SEQUENCE_BUFFER];
         if reverse {
@@ -216,8 +236,7 @@ impl Reference {
                     let len = (end - span.start()).min(buffer.len() as u64) as usize;
                     end -= len as u64;
                     let data = &mut buffer[..len];
-                    self.data.seek(SeekFrom::Start(offset + end))?;
-                    self.data.read_exact(data)?;
+                    self.bases(id, end, data)?;
                     data.reverse();
                     for base in &mut *data {
                         *base = complement(*base, rna);
@@ -227,11 +246,12 @@ impl Reference {
             }
         } else {
             for span in spans {
-                self.data.seek(SeekFrom::Start(offset + span.start()))?;
+                let mut start = span.start();
                 let mut remaining = span.len();
                 while remaining != 0 {
                     let len = remaining.min(buffer.len() as u64) as usize;
-                    self.data.read_exact(&mut buffer[..len])?;
+                    self.bases(id, start, &mut buffer[..len])?;
+                    start += len as u64;
                     consume(&buffer[..len])?;
                     remaining -= len as u64;
                 }

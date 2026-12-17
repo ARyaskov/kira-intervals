@@ -109,3 +109,12 @@ command has its own `-ubam` flag. Full GFF/VCF semantic validation, absolute
 BEDTools output ordering, signed multi-database edge cases, and the
 zero-width compatibility convention do not have general guarantees.
 Unsupported options give errors.
+
+## Indexed FASTA
+
+getfasta and nuc automatically use a neighboring .fai for regular FASTA
+and an additional .gzi for BGZF. The read-ahead window covers nearby
+requests without changing output order. Keep both indexes in sync with
+the reference. Structural checks cannot detect every stale index.
+Standard input, missing FAI, maskfasta and -fullHeader use the sequential
+reader. The indexed reader validates only accessed sequence bytes.
