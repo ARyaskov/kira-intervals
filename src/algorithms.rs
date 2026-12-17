@@ -6,6 +6,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::iter::Fuse;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::{
@@ -141,14 +142,48 @@ impl<'a> IntervalIndex<'a> {
     /// borrowed record. A subtree can be skipped when all its records end at
     /// or before the query start, or start at or after the query end.
     pub fn visit(&self, contig: &str, query: Interval, mut visitor: impl FnMut(usize, &'a Record)) {
-        if query.is_empty() {
-            return;
-        }
-        if let Some(index) = self.contigs.get(contig) {
-            visit_subtree(&index.entries, &index.max_ends, query, &mut |entry| {
-                visitor(entry.record, &self.records[entry.record]);
+        let _: ControlFlow<()> = self.try_visit(contig, query, |id, r| {
+            visitor(id, r);
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Stop the traversal immediately when the visitor breaks, preserving its result.
+    pub fn try_visit<B>(
+        &self,
+        contig: &str,
+        query: Interval,
+        mut visitor: impl FnMut(usize, &'a Record) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        if !query.is_empty()
+            && let Some(index) = self.contigs.get(contig)
+        {
+            return visit_subtree(&index.entries, &index.max_ends, query, &mut |entry| {
+                visitor(entry.record, &self.records[entry.record])
             });
         }
+        ControlFlow::Continue(())
+    }
+
+    /// Test a predicate only until its first matching overlap.
+    pub fn any(
+        &self,
+        contig: &str,
+        query: Interval,
+        mut matches: impl FnMut(usize, &'a Record) -> bool,
+    ) -> bool {
+        self.try_visit(contig, query, |id, r| {
+            if matches(id, r) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
+    pub fn exists(&self, contig: &str, query: Interval) -> bool {
+        self.any(contig, query, |_, _| true)
     }
 
     /// Count overlapping records without enumerating hits. The first endpoint query per contig
@@ -429,30 +464,31 @@ fn build_max_ends(entries: &[Entry], max_ends: &mut [u64]) -> u64 {
     max_end
 }
 
-fn visit_subtree(
+fn visit_subtree<B>(
     entries: &[Entry],
     max_ends: &[u64],
     query: Interval,
-    visitor: &mut impl FnMut(&Entry),
-) {
+    visitor: &mut impl FnMut(&Entry) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     let middle = entries.len() / 2;
     if entries.is_empty() || max_ends[middle] <= query.start() {
-        return;
+        return ControlFlow::Continue(());
     }
 
     let entry = &entries[middle];
-    visit_subtree(&entries[..middle], &max_ends[..middle], query, visitor);
+    visit_subtree(&entries[..middle], &max_ends[..middle], query, visitor)?;
     if entry.interval.start() < query.end() {
         if entry.interval.end() > query.start() {
-            visitor(entry);
+            visitor(entry)?;
         }
         visit_subtree(
             &entries[middle + 1..],
             &max_ends[middle + 1..],
             query,
             visitor,
-        );
+        )?;
     }
+    ControlFlow::Continue(())
 }
 
 /// A streaming overlap join over lexicographically sorted contigs and starts.

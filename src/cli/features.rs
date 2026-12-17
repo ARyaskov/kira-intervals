@@ -59,6 +59,53 @@ pub(super) fn pairs(args: &Args, out: Output<'_>) -> Result<(), Error> {
     for row in pair_rows(args, a)? {
         let row = row?;
         let pair = parse_bedpe(&row)?;
+        if args.has("-u") || args.has("-v") || mode == "neither" {
+            let matches = |e: &kira_intervals::formats::PairedEnd<'_>, other: &Record| {
+                args.references.canonical(e.contig) == other.contig
+                    && filter.strand_matches(e.strand, other.strand)
+                    && e.interval.intersection(other.interval).is_some_and(|x| {
+                        filter.fractions(x.len(), e.interval.len(), other.interval.len())
+                    })
+            };
+            let found = [(pair.first, pair.second), (pair.second, pair.first)]
+                .into_iter()
+                .any(|(end, opposite)| {
+                    let Some(e) = end else {
+                        return false;
+                    };
+                    index.any(
+                        args.references.canonical(e.contig),
+                        e.interval,
+                        |id, other| {
+                            if !matches(&e, other) {
+                                return false;
+                            }
+                            if mode != "both" {
+                                return true;
+                            }
+                            // Both mapped endpoints of one B row are adjacent in source order.
+                            let (record, side) = keys[id];
+                            let mate = if side == 0 {
+                                Some(id + 1)
+                            } else {
+                                id.checked_sub(1)
+                            };
+
+                            mate.is_some_and(|m| {
+                                keys.get(m) == Some(&(record, 1 - side))
+                                    && opposite.is_some_and(|a| matches(&a, &endpoints[m]))
+                            })
+                        },
+                    )
+                });
+            let selected = found != (mode == "neither");
+            if args.has("-c") {
+                writeln!(out, "{row}\t{}", usize::from(selected))?;
+            } else if selected != args.has("-v") {
+                writeln!(out, "{row}")?;
+            }
+            continue;
+        }
         // Four possible endpoint matches, grouped by the original B pair.
         let mut hits = BTreeMap::new();
         for (i, end) in [pair.first, pair.second].into_iter().enumerate() {
@@ -79,27 +126,16 @@ pub(super) fn pairs(args: &Args, out: Output<'_>) -> Result<(), Error> {
             }
         }
         let mut n = 0;
-        let predicates = args.has("-c") || args.has("-u") || args.has("-v");
-        if mode == "neither" {
-            n = usize::from(hits.is_empty());
-            if n == 1 && !predicates {
-                writeln!(out, "{row}")?;
-            }
-        } else {
-            for (id, bits) in hits {
-                if mode == "either" || bits & 9 == 9 || bits & 6 == 6 {
-                    n += 1;
-                    if !predicates {
-                        writeln!(out, "{row}\t{}", rows[id])?;
-                    }
+        for (id, bits) in hits {
+            if mode == "either" || bits & 9 == 9 || bits & 6 == 6 {
+                n += 1;
+                if !args.has("-c") {
+                    writeln!(out, "{row}\t{}", rows[id])?;
                 }
             }
         }
         if args.has("-c") {
             writeln!(out, "{row}\t{n}")?;
-        }
-        if (args.has("-u") && n != 0) || (args.has("-v") && n == 0) {
-            writeln!(out, "{row}")?;
         }
     }
     Ok(())

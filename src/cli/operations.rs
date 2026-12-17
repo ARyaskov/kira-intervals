@@ -335,7 +335,8 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let filter = Filter::new(args)?;
     let hist = args.has("-hist");
     let event_cost: usize = if hist || args.has("-d") { 320 } else { 160 };
-    let need_spans = command != "coverage" || !args.has("-counts");
+    let reject = command == "subtract" && args.has("-A");
+    let need_spans = !reject && !args.has("-counts");
     let summary = std::sync::Mutex::new((BTreeMap::<usize, u128>::new(), 0u128));
     let max_parts = blocks.iter().map(Vec::len).max().unwrap_or(1);
     parallel::ordered(
@@ -379,12 +380,12 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 "query blocks",
             )?;
             let mut status = Ok(());
-            index.visit(&row.contig, row.interval, |id, other| {
+            index.any(&row.contig, row.interval, |id, other| {
                 if status.is_err() {
-                    return;
+                    return true;
                 }
                 if !filter.strand_matches(row.strand, other.strand) {
-                    return;
+                    return false;
                 }
                 let other_blocks = if filter.split || fragment {
                     blocks[id].as_slice()
@@ -401,7 +402,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                         metrics.right_bases,
                     )
                 {
-                    return;
+                    return false;
                 }
                 count += 1;
                 if need_spans {
@@ -409,11 +410,12 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                         // Includes vector slack, sorted events, segments and optional zero runs.
                         status = scratch.reserve(event_cost, "overlap events");
                         if status.is_err() {
-                            return;
+                            return true;
                         }
                         spans.push(span);
                     }
                 }
+                reject
             });
             status?;
             if command == "subtract" {
@@ -813,17 +815,18 @@ fn window(args: &Args, out: Output<'_>) -> Result<(), Error> {
         )?;
         let mut count = 0;
         let mut result = Ok(());
-        index.visit(&row.contig, span, |_, other| {
+        index.any(&row.contig, span, |_, other| {
             let known = row.strand != Strand::Unknown && other.strand != Strand::Unknown;
             if (args.has("-sm") && (!known || row.strand != other.strand))
                 || (args.has("-Sm") && (!known || row.strand == other.strand))
             {
-                return;
+                return false;
             }
             count += 1;
             if result.is_ok() && !args.has("-c") && !args.has("-u") && !args.has("-v") {
                 result = writeln!(out, "{}\t{}", row.payload, other.payload);
             }
+            args.has("-u") || args.has("-v") || result.is_err()
         });
         result?;
         if args.has("-c") {

@@ -89,7 +89,7 @@ enum Plan {
 }
 
 fn plan(args: &Args) -> Result<Plan, Error> {
-    let count = args.has("-c") || args.has("-C");
+    let count = args.has("-c") || args.has("-C") || args.has("-u") || args.has("-v");
     let eligible = count
         && !["-s", "-S", "-split", "-f", "-F", "-r", "-e"]
             .iter()
@@ -626,6 +626,17 @@ pub(super) fn run(
             continue;
         }
         for (id, database) in metadata.iter().enumerate() {
+            if plan == Plan::Indexed && (mode.presence || mode.absence) {
+                if indices[id].any(&a.contig, a.interval, |pos, b| {
+                    filter
+                        .hit_length((&a, a_blocks), b, cached(id, pos))
+                        .is_some()
+                }) {
+                    counts[id] = 1;
+                    break;
+                }
+                continue;
+            }
             let mut visit = |b: &Record, blocks: Option<&Blocks>| -> Result<(), Error> {
                 if let Some(length) = filter.hit_length((&a, a_blocks), b, blocks) {
                     counts[id] += 1;
