@@ -49,15 +49,9 @@ struct Runs<'a> {
     line_limit: usize,
 }
 
-struct SortJob {
-    path: PathBuf,
-    records: Vec<SortRecord>,
-}
-
-type WrittenRun = (u64, Vec<SortRecord>);
 struct SortWorkers {
-    lanes: Vec<Worker<SortJob, WrittenRun>>,
-    writer_memory: kira_intervals::memory::Reservation,
+    lanes: Vec<Worker<Vec<SortRecord>, Vec<SortRecord>>>,
+    output: BufWriter<RunOutput>,
 }
 
 #[derive(Default)]
@@ -82,10 +76,6 @@ fn run_scoped<'scope, 'env>(
     out: Output<'_>,
     scope: &'scope Scope<'scope, 'env>,
 ) -> Result<(), Error> {
-    let mut workers = SortWorkers {
-        lanes: Vec::new(),
-        writer_memory: args.memory().empty(Class::Scratch),
-    };
     let external = match args.get("--algorithm").unwrap_or("auto") {
         "auto" => false,
         "external" => true,
@@ -96,6 +86,10 @@ fn run_scoped<'scope, 'env>(
     check_stdin(std::iter::once(input).chain(ordering_path))?;
     let memory = args.budget.remaining;
     let buffer = args.buffer()?.min((memory / (MAX_FAN_IN * 4)).max(2));
+    let mut workers = SortWorkers {
+        lanes: Vec::new(),
+        output: BufWriter::with_capacity(buffer, RunOutput::default()),
+    };
     let mut working_memory = memory;
     let order = ordering_path
         .map(|path| load_order(args, path, buffer, &mut working_memory))
@@ -176,6 +170,7 @@ fn run_scoped<'scope, 'env>(
     }
     if let Some(runs) = runs {
         run_count += runs.spill(run_count, &mut chunk, scope, &mut workers)?;
+        drop(workers);
         drop(chunk);
         drop(held);
         let per_run = buffer + longest_name + 2 * size_of::<Head>() + size_of::<BufReader<File>>();
@@ -253,16 +248,27 @@ fn sort_chunk(chunk: &mut [SortRecord]) {
     });
 }
 
-fn write_run(
+// A single run per memory chunk avoids turning each worker partition into
+// another disk merge input. The heap borrows keys and holds one head per lane.
+fn write_partitions(
     output: &mut BufWriter<RunOutput>,
     path: PathBuf,
-    records: &mut [SortRecord],
+    parts: &[Vec<SortRecord>],
 ) -> Result<u64, Error> {
-    sort_chunk(records);
     output.get_mut().0 = Some(File::create_new(path)?);
-    for record in records {
-        write_header(output, &record.key, record.payload.len() as u64)?;
-        output.write_all(record.payload.as_bytes())?;
+    let mut heap = BinaryHeap::with_capacity(parts.len());
+    for (i, part) in parts.iter().enumerate() {
+        if let Some(first) = part.first() {
+            heap.push(Reverse((&first.key, first.ordinal, i, 0usize)));
+        }
+    }
+    while let Some(Reverse((key, _, i, pos))) = heap.pop() {
+        let row = &parts[i][pos];
+        write_header(output, key, row.payload.len() as u64)?;
+        output.write_all(row.payload.as_bytes())?;
+        if let Some(next) = parts[i].get(pos + 1) {
+            heap.push(Reverse((&next.key, next.ordinal, i, pos + 1)));
+        }
     }
     output.flush()?;
     let file = output.get_mut().0.take().expect("active sort run");
@@ -308,63 +314,44 @@ impl<'a> Runs<'a> {
             .threads
             .min(MAX_FAN_IN)
             .min((chunk.len() / 1024).max(1));
-        if n == 1 {
-            return self.spill_serial(first, chunk);
-        }
         let step = chunk.len().div_ceil(n);
         let count = chunk.len().div_ceil(step);
-        // Split ownership of records across runs. The source allocation may
-        // remain live while workers hold the partition slots.
-        let temporary = (chunk.len() - step).saturating_mul(size_of::<SortRecord>());
-        let Ok(_slots) = self.args.memory().reserve(Class::Scratch, temporary) else {
-            return self.spill_serial(first, chunk);
-        };
-        let buffer = self.buffer;
-        if workers
-            .writer_memory
-            .resize(count.max(workers.lanes.len()) * buffer)
-            .is_err()
-        {
-            return self.spill_serial(first, chunk);
-        }
-        while workers.lanes.len() < count {
-            workers.lanes.push(Worker::start(
-                scope,
-                move || BufWriter::with_capacity(buffer, RunOutput::default()),
-                |output, mut job: SortJob| {
-                    let size = write_run(output, job.path, &mut job.records)?;
-                    job.records.clear();
-                    Ok((size, job.records))
-                },
-            )?);
-        }
-        // Splitting from the end preserves the mapping from partition order
-        // to run number. Earlier runs still win ties in every merge pass.
-        for offset in (0..count).rev() {
-            let records = if offset == 0 {
-                std::mem::take(chunk)
-            } else {
-                chunk.split_off(offset * step)
-            };
-            workers.lanes[offset].send(SortJob {
-                path: self.path(0, first + offset),
-                records,
-            })?;
-        }
-        for (offset, worker) in workers.lanes[..count].iter().enumerate() {
-            let (bytes, records) = worker.receive()?;
-            self.args.record_spill(bytes);
-            if offset == 0 {
-                *chunk = records;
+        let temporary = (chunk.len() - step)
+            .saturating_mul(size_of::<SortRecord>())
+            .saturating_add(count * 96);
+        let slots = (n > 1)
+            .then(|| self.args.memory().reserve(Class::Scratch, temporary).ok())
+            .flatten();
+        let mut parts = Vec::with_capacity(count);
+        if slots.is_some() {
+            while workers.lanes.len() < count {
+                workers.lanes.push(Worker::start(
+                    scope,
+                    || (),
+                    |_, mut rows: Vec<SortRecord>| {
+                        sort_chunk(&mut rows);
+                        Ok(rows)
+                    },
+                )?);
             }
+            for offset in (0..count).rev() {
+                let rows = if offset == 0 {
+                    std::mem::take(chunk)
+                } else {
+                    chunk.split_off(offset * step)
+                };
+                workers.lanes[offset].send(rows)?;
+            }
+            for lane in &workers.lanes[..count] {
+                parts.push(lane.receive()?);
+            }
+        } else {
+            sort_chunk(chunk);
+            parts.push(std::mem::take(chunk));
         }
-        Ok(count)
-    }
-
-    fn spill_serial(&self, run: usize, chunk: &mut Vec<SortRecord>) -> Result<usize, Error> {
-        let mut output = BufWriter::with_capacity(self.buffer, RunOutput::default());
-        self.args
-            .record_spill(write_run(&mut output, self.path(0, run), chunk)?);
+        let written = write_partitions(&mut workers.output, self.path(0, first), &parts)?;
+        self.args.record_spill(written);
+        *chunk = parts.swap_remove(0);
         chunk.clear();
         Ok(1)
     }

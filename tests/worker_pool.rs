@@ -51,7 +51,7 @@ fn many_histogram_chunks_reuse_workers_and_merge_bins() {
 }
 
 #[test]
-fn external_sort_reuses_writers_across_spills_and_preserves_ties() {
+fn external_sort_reuses_workers_across_spills_and_preserves_ties() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::create_dir(dir.join("scratch")).unwrap();
@@ -86,4 +86,44 @@ fn external_sort_reuses_writers_across_spills_and_preserves_ties() {
     assert_eq!(actual, expected);
     assert!((2..=4).contains(&workers), "{workers}");
     assert!(fs::read_dir(dir.join("scratch")).unwrap().next().is_none());
+}
+
+#[test]
+fn worker_partitions_do_not_multiply_disk_merge_passes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let mut rows = String::new();
+    for i in (0..100_000).rev() {
+        writeln!(rows, "c\t{i}\t{}\tx", i + 1).unwrap();
+    }
+    let expected = rows.len() + 24 * 100_000;
+    fs::write(d.join("a"), rows).unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_kira-intervals"))
+        .current_dir(d)
+        .args([
+            "sort",
+            "-i",
+            "a",
+            "--threads",
+            "4",
+            "--algorithm",
+            "external",
+            "--memory-limit",
+            "2M",
+            "--stats",
+        ])
+        .output()
+        .unwrap();
+    let stats = String::from_utf8(r.stderr).unwrap();
+    assert!(r.status.success(), "{stats}");
+    assert!(
+        stats
+            .split_whitespace()
+            .any(|token| token == format!("spill_bytes={expected}")),
+        "{stats}"
+    );
+    assert_eq!(
+        String::from_utf8(r.stdout).unwrap().lines().count(),
+        100_000
+    );
 }

@@ -18,7 +18,9 @@ Index construction distributes contigs by estimated entry count, largest
 first, to the least loaded partition. Builds with fewer than 2,048
 entries or only one contig run serially. External sort creates reusable
 workers for its run partitions when enough records and memory are
-available. The final merge still breaks ties in input order.
+available. The coordinator combines the sorted partitions into one disk
+run per memory chunk using a shared writer. The final merge still breaks
+ties in input order.
 
 The `workers_created` field of `--stats` reports the cumulative number of
 threads started by interval report pools, external sort pools, and
