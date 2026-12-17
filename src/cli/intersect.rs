@@ -118,6 +118,7 @@ enum Shape {
 #[derive(Clone, Copy)]
 struct Mode {
     shape: Shape,
+    clip: ClipOutput,
     wa: bool,
     wb: bool,
     overlap: bool,
@@ -159,8 +160,27 @@ impl Mode {
                 ));
             }
         };
+        let clip = ClipOutput::new(args)?;
+        if args.has("--clip-output")
+            && [
+                "--intersection-output",
+                "-wa",
+                "-wo",
+                "-wao",
+                "-loj",
+                "-c",
+                "-C",
+                "-u",
+                "-v",
+            ]
+            .iter()
+            .any(|flag| args.has(flag))
+        {
+            return Err(invalid("--clip-output requires clipped overlap output"));
+        }
         Ok(Self {
             shape,
+            clip,
             wa: args.has("-wa"),
             wb: args.has("-wb") || args.has("-wo") || args.has("-wao") || args.has("-loj"),
             overlap: args.has("-wo") || args.has("-wao"),
@@ -245,7 +265,9 @@ impl Mode {
                 .interval
                 .intersection(b.0)
                 .ok_or_else(|| invalid("inconsistent overlap"))?;
-            write_clipped(out, a, a_format, overlap)?;
+            if !write_clipped(out, a, a_format, overlap, self.clip)? {
+                return Ok(());
+            }
         }
         if self.wb {
             if let Some(database) = database {
@@ -294,14 +316,140 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ClipOutput {
+    Legacy,
+    Bed3,
+    Bed6,
+    Bed12,
+    Original,
+}
+
+impl ClipOutput {
+    pub(super) fn new(args: &Args) -> Result<Self, Error> {
+        match args.get("--clip-output") {
+            None | Some("legacy") => Ok(Self::Legacy),
+            Some("bed3") => Ok(Self::Bed3),
+            Some("bed6") => Ok(Self::Bed6),
+            Some("bed12") => Ok(Self::Bed12),
+            Some("original") => Ok(Self::Original),
+            Some(_) => Err(invalid(
+                "expected --clip-output legacy, bed3, bed6, bed12, or original",
+            )),
+        }
+    }
+}
+
+fn write_clipped_bed12(
+    out: Output<'_>,
+    record: RecordView<'_>,
+    format: Format,
+    span: Interval,
+    (name, score, strand): (&str, &str, &str),
+) -> Result<bool, Error> {
+    let mut fields = record.payload.split('\t').skip(6);
+    let (thick_start, thick_end, color) = if format == Format::Bed {
+        let first = fields
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(record.interval.start());
+        let last = fields
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(first);
+        (first, last, fields.next().unwrap_or("0"))
+    } else {
+        (record.interval.start(), record.interval.start(), "0")
+    };
+    let blocks = if format == Format::Bed && fields.count() >= 3 {
+        Some(kira_intervals::formats::split_geometry(
+            record.interval,
+            record.payload,
+            format,
+        )?)
+    } else {
+        None
+    };
+    let parts = || {
+        blocks
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&record.interval))
+            .iter()
+            .filter_map(move |block| block.intersection(span))
+    };
+    let mut count = 0;
+    let mut outer = None::<Interval>;
+    let mut coding = None::<Interval>;
+    let thick = Interval::new(thick_start, thick_end)?;
+    for part in parts() {
+        count += 1;
+        outer = Some(Interval::new(
+            outer.map_or(part.start(), |span| span.start()),
+            part.end(),
+        )?);
+        if let Some(part) = part.intersection(thick) {
+            coding = Some(Interval::new(
+                coding.map_or(part.start(), |span| span.start()),
+                part.end(),
+            )?);
+        }
+    }
+    let Some(outer) = outer else {
+        return Ok(false);
+    };
+    let coding = coding.unwrap_or(Interval::new(outer.start(), outer.start())?);
+    write!(
+        out,
+        "{}\t{}\t{}\t{name}\t{score}\t{strand}\t{}\t{}\t{color}\t{count}\t",
+        record.contig,
+        outer.start(),
+        outer.end(),
+        coding.start(),
+        coding.end()
+    )?;
+    for part in parts() {
+        write!(out, "{},", part.len())?;
+    }
+    write!(out, "\t")?;
+    for part in parts() {
+        write!(out, "{},", part.start() - outer.start())?;
+    }
+    Ok(true)
+}
+
 pub(super) fn write_clipped(
     out: Output<'_>,
     record: RecordView<'_>,
     format: Format,
     span: Interval,
-) -> Result<(), Error> {
+    output: ClipOutput,
+) -> Result<bool, Error> {
+    if matches!(output, ClipOutput::Original) {
+        write!(out, "{}\t{}\t{}", record.payload, span.start(), span.end())?;
+        return Ok(true);
+    }
+    let mut attributes = record.payload.split('\t').skip(3);
+    let (name, score) = if format == Format::Bed {
+        (
+            attributes.next().unwrap_or("."),
+            attributes.next().unwrap_or("0"),
+        )
+    } else {
+        (".", "0")
+    };
+    let strand = match record.strand {
+        Strand::Plus => "+",
+        Strand::Minus => "-",
+        Strand::Unknown => ".",
+    };
+    if matches!(output, ClipOutput::Bed12) {
+        return write_clipped_bed12(out, record, format, span, (name, score, strand));
+    }
     write!(out, "{}\t{}\t{}", record.contig, span.start(), span.end())?;
-    if matches!(format, Format::Bed | Format::BedGraph) {
+    if matches!(output, ClipOutput::Bed6) {
+        write!(out, "\t{name}\t{score}\t{strand}")?;
+    }
+    if matches!(output, ClipOutput::Legacy) && matches!(format, Format::Bed | Format::BedGraph) {
         // BED7+ fields describe the unmodified feature geometry. Keep the
         // independent name, score, and strand, whose meanings survive clipping.
         let tail = record.payload.split('\t').skip(3);
@@ -314,7 +462,7 @@ pub(super) fn write_clipped(
             write!(out, "\t{field}")?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn run(

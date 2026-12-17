@@ -74,14 +74,14 @@ fn schema(command: &str) -> Option<Schema> {
             "",
         ),
         "intersect" | "explain" => (
-            "-a -f -F -g --index --algorithm --alignment-backend --tmp-dir --a-format --b-format --reference --b-fields --intersection-output",
+            "-a -f -F -g --index --algorithm --alignment-backend --tmp-dir --a-format --b-format --reference --b-fields --intersection-output --clip-output",
             "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --bedtools-order --explain",
             "-b -names",
         ),
         "sort" => ("-i -g --tmp-dir --algorithm", "-header", ""),
         "merge" | "cluster" => ("-i -d -g", "-s", ""),
         "subtract" => (
-            "-a -b -f -F --a-format --b-format",
+            "-a -b -f -F --a-format --b-format --clip-output",
             "-A -s -S -r -e -split",
             "",
         ),

@@ -1,6 +1,6 @@
 use super::{
     compact::{Feature, Names},
-    intersect::{Filter, write_clipped},
+    intersect::{ClipOutput, Filter, write_clipped},
     *,
 };
 use kira_intervals::{
@@ -477,6 +477,10 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let breadth_only = command == "coverage" && !depth && !mean && !args.has("-counts");
     let ordered_breadth = breadth_only && !filter.split && !fragment;
     let event_cost: usize = if depth { 320 } else { 48 };
+    let clip = ClipOutput::new(args)?;
+    if args.has("-A") && args.has("--clip-output") {
+        return Err(invalid("--clip-output requires clipped subtraction output"));
+    }
     let reject = command == "subtract" && args.has("-A");
     let need_spans = !reject && !args.has("-counts") && !mean && !ordered_breadth;
     let mut summary = Histogram::new(args.memory());
@@ -615,12 +619,15 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                         std::slice::from_ref(&row.interval)
                     };
                     subtract_blocks(domains, spans, |part| {
-                        write_clipped(out, (&row).into(), a_format, part)?;
-                        writeln!(out)?;
+                        if write_clipped(out, (&row).into(), a_format, part, clip)? {
+                            writeln!(out)?;
+                        }
                         Ok(())
                     })?;
-                    if row.interval.is_empty() {
-                        writeln!(out, "{}", row.payload)?;
+                    if row.interval.is_empty()
+                        && write_clipped(out, (&row).into(), a_format, row.interval, clip)?
+                    {
+                        writeln!(out)?;
                     }
                 }
                 return Ok(());
