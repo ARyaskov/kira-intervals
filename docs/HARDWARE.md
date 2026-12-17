@@ -70,3 +70,15 @@ Category peaks can occur at different times. Do not sum them to estimate
 the overall peak. The counters measure reservations, not RSS. They exclude
 allocations outside the pool, including fixed I/O buffers and legacy
 stage-specific estimates. Use process measurements to compare actual RSS.
+
+## Workflow reporting
+
+Pass --stats-json instead of --stats for a version 1 JSON object on stderr.
+The object reports the command, package version, success flag, SIMD backend,
+requested threads, workers created, elapsed milliseconds, managed memory
+counters and spill volume. Batch adds index_open_ms for snapshot loading
+and batch_query_ms for manifest processing after its header. The quiet
+option suppresses this report. Redirect stderr separately from result data.
+Snakemake and Nextflow tasks should check the process exit status before
+parsing the report. Early failures can return without a report, and
+external decoders can emit their own diagnostics.

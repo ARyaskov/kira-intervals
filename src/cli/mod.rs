@@ -192,6 +192,7 @@ impl MemoryBudget {
 #[derive(Clone)]
 struct Args {
     spill_bytes: Arc<std::sync::atomic::AtomicU64>,
+    batch_times: Arc<std::sync::OnceLock<(f64, f64)>>,
     threads: usize,
     budget: MemoryBudget,
     switches: BTreeSet<String>,
@@ -223,6 +224,7 @@ impl Args {
         let shared = "--format --variant-overlap --memory-limit --buffer-size --threads --columns --aliases --assembly";
         let mut args = Self {
             spill_bytes: Arc::default(),
+            batch_times: Arc::default(),
             threads: 1,
             budget: MemoryBudget::default(),
             switches: BTreeSet::new(),
@@ -238,7 +240,14 @@ impl Args {
             if schema
                 .switches
                 .split_whitespace()
-                .chain(["--quiet", "--verbose", "--stats", "--gzip", "--bgzf"])
+                .chain([
+                    "--quiet",
+                    "--verbose",
+                    "--stats",
+                    "--stats-json",
+                    "--gzip",
+                    "--bgzf",
+                ])
                 .any(|item| item == flag)
             {
                 args.switches.insert(flag);
@@ -647,7 +656,7 @@ pub fn run(
     if raw.as_slice() == ["--help"] || raw.as_slice() == ["-h"] {
         writeln!(
             out,
-            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --variant-overlap --columns --aliases --assembly --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip --bgzf",
+            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --variant-overlap --columns --aliases --assembly --memory-limit --buffer-size --threads --stats --stats-json --quiet --verbose --gzip --bgzf",
             schema.values, schema.lists, schema.switches
         )?;
         return Ok(());
@@ -665,8 +674,10 @@ pub fn run(
         ));
     }
     let start = std::time::Instant::now();
+    args.one_of(&["--stats-json", "--stats"])?;
     let diagnostics = !args.has("--quiet")
         && (args.has("--stats")
+            || args.has("--stats-json")
             || args.has("--verbose")
             || std::env::var("KIRA_STATS").is_ok_and(|value| value == "1"));
     args.one_of(&["--gzip", "--bgzf"])?;
@@ -704,14 +715,36 @@ pub fn run(
     if diagnostics {
         let usage = args.memory().usage();
         let [index, active, scratch] = usage.peaks;
-        eprintln!(
-            "command={command} simd={backend} elapsed_ms={:.3} memory_limit_bytes={} memory_peak_reserved_bytes={} memory_index_bytes={index} memory_active_bytes={active} memory_scratch_bytes={scratch} spill_bytes={} workers_created={}",
-            start.elapsed().as_secs_f64() * 1000.0,
-            usage.limit,
-            usage.peak,
-            args.spill_bytes.load(std::sync::atomic::Ordering::Relaxed),
-            parallel::workers_created()
-        );
+        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+        let spill = args.spill_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let workers = parallel::workers_created();
+        let limit = usage.limit;
+        let peak = usage.peak;
+        if args.has("--stats-json") {
+            // All string fields are known command names, enum values or SemVer.
+            let times = args
+                .batch_times
+                .get()
+                .map_or_else(String::new, |(open, query)| {
+                    format!(r#","index_open_ms":{open:.6},"batch_query_ms":{query:.6}"#)
+                });
+            eprintln!(
+                r#"{{"schema_version":1,"version":"{}","command":"{command}","success":{},"simd":"{backend}","threads":{},"workers_created":{workers},"elapsed_ms":{elapsed:.6},"memory_limit_bytes":{limit},"memory_peak_reserved_bytes":{peak},"memory_index_bytes":{index},"memory_active_bytes":{active},"memory_scratch_bytes":{scratch},"spill_bytes":{spill}{times}}}"#,
+                env!("CARGO_PKG_VERSION"),
+                result.is_ok(),
+                args.threads
+            );
+        } else {
+            let times = args
+                .batch_times
+                .get()
+                .map_or_else(String::new, |(open, query)| {
+                    format!(" index_open_ms={open:.6} batch_query_ms={query:.6}")
+                });
+            eprintln!(
+                "command={command} simd={backend} elapsed_ms={elapsed:.3} memory_limit_bytes={limit} memory_peak_reserved_bytes={peak} memory_index_bytes={index} memory_active_bytes={active} memory_scratch_bytes={scratch} spill_bytes={spill} workers_created={workers}{times}"
+            );
+        }
     }
     result
 }

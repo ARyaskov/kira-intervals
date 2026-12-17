@@ -745,6 +745,7 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
         let mut sink = std::io::BufWriter::new(std::fs::File::create(&file)?);
         let mut options = Args {
             spill_bytes: args.spill_bytes.clone(),
+            batch_times: Arc::default(),
             threads: args.threads,
             budget: args.budget,
             switches: BTreeSet::new(),

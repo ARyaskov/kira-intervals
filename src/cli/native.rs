@@ -176,7 +176,9 @@ fn expand(args: &Args, out: Output<'_>) -> Result<(), Error> {
 }
 
 fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let start = std::time::Instant::now();
     let index = PersistentIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
+    let open = start.elapsed();
     let _index = args.index_memory(&index)?;
     let mut manifest_args = args.clone();
     manifest_args.budget = args
@@ -198,6 +200,7 @@ fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
             "expected manifest header kira-intervals-batch<TAB>1",
         ));
     }
+    let query = std::time::Instant::now();
     parallel::ordered(
         args,
         manifest_args.budget.remaining,
@@ -246,7 +249,12 @@ fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
             )
         },
         out,
-    )
+    )?;
+    let _ = args.batch_times.set((
+        open.as_secs_f64() * 1000.,
+        query.elapsed().as_secs_f64() * 1000.,
+    ));
+    Ok(())
 }
 
 pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
