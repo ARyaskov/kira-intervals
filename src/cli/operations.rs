@@ -242,6 +242,71 @@ fn load_alignment_spans(
 
 mod streaming;
 
+fn extend_breadth(span: Interval, end: &mut u64) -> u64 {
+    let added = span.end().saturating_sub(span.start().max(*end));
+    *end = (*end).max(span.end());
+    added
+}
+
+fn endpoint_counts(args: &Args, alignment: bool, text: bool, out: Output<'_>) -> Result<(), Error> {
+    let mut builder = kira_intervals::algorithms::EndpointBuilder::default();
+    let mut remaining = args.budget.remaining;
+    let mut insert = |contig: &str, span: Interval, memory: &mut usize| -> Result<(), Error> {
+        if !span.is_empty() {
+            *memory = memory
+                .checked_sub(40 + contig.len())
+                .ok_or_else(|| invalid("coverage endpoint arrays exceed --memory-limit"))?;
+            builder.insert(contig, span);
+        }
+        Ok(())
+    };
+    let b = args.require("-b")?;
+    if alignment {
+        counting::visit(args, b, text, false, &mut remaining, |feature, memory| {
+            insert(feature.contig, feature.span, memory)
+        })?;
+    } else {
+        args.reader(b, "--b-format")?.0.visit_views(|entry| {
+            if let EntryView::Record(row) = entry {
+                insert(row.contig, row.interval, &mut remaining)?;
+            }
+            Ok(())
+        })?;
+    }
+    let index = builder.finish_with_threads(args.threads);
+    let a = args.reader(args.require("-a")?, "--a-format")?.0;
+    if args.threads == 1 {
+        return a.visit_views(|entry| {
+            if let EntryView::Record(row) = entry {
+                writeln!(
+                    out,
+                    "{}\t{}",
+                    row.payload,
+                    index.count(row.contig, row.interval)
+                )?;
+            }
+            Ok(())
+        });
+    }
+    parallel::ordered(
+        args.threads,
+        remaining,
+        2048,
+        records(a),
+        |row| (row.payload.capacity() + row.contig.capacity(), 0),
+        |row, out, _| {
+            writeln!(
+                out,
+                "{}\t{}",
+                row.payload,
+                index.count(&row.contig, row.interval)
+            )?;
+            Ok(())
+        },
+        out,
+    )
+}
+
 fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let a_path = args.require("-a")?;
     let b_path = args.require("-b")?;
@@ -303,6 +368,14 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     if args.has("-sorted") {
         return streaming::targets(args, alignment, text_alignment, by_block, out);
     }
+    let fragment = args.get("--unit") == Some("fragment");
+    if command == "coverage"
+        && args.has("-counts")
+        && !fragment
+        && !["-s", "-S", "-split"].iter().any(|flag| args.has(flag))
+    {
+        return endpoint_counts(args, alignment, text_alignment, out);
+    }
     let mut budget = args.budget.remaining;
     let (a, a_format, b, blocks) = if alignment {
         let (rows, blocks) = load_alignment_spans(args, b_path, text_alignment, &mut budget)?;
@@ -330,13 +403,16 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         let (a, a_format) = args.reader(a_path, "--a-format")?;
         (a, a_format, rows, blocks)
     };
-    let fragment = args.get("--unit") == Some("fragment");
     let index = IntervalIndex::with_threads(&b, args.threads, |_| true);
     let filter = Filter::new(args)?;
     let hist = args.has("-hist");
-    let event_cost: usize = if hist || args.has("-d") { 320 } else { 160 };
+    let depth = hist || args.has("-d");
+    let mean = args.has("-mean");
+    let breadth_only = command == "coverage" && !depth && !mean && !args.has("-counts");
+    let ordered_breadth = breadth_only && !filter.split && !fragment;
+    let event_cost: usize = if depth { 320 } else { 48 };
     let reject = command == "subtract" && args.has("-A");
-    let need_spans = !reject && !args.has("-counts");
+    let need_spans = !reject && !args.has("-counts") && !mean && !ordered_breadth;
     let summary = std::sync::Mutex::new((BTreeMap::<usize, u128>::new(), 0u128));
     let max_parts = blocks.iter().map(Vec::len).max().unwrap_or(1);
     parallel::ordered(
@@ -371,6 +447,9 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             let query = kira_intervals::blocks::BlockedInterval::new(&row.interval, parts.as_ref());
             let query_blocks = query.parts;
             let mut count = 0usize;
+            let mut area = 0u128;
+            let mut breadth = 0u64;
+            let mut covered_end = 0u64;
             let mut spans = Vec::new();
             let mut scratch = MemoryBudget { remaining: budget };
             scratch.reserve(
@@ -405,7 +484,13 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     return false;
                 }
                 count += 1;
-                if need_spans {
+                if mean {
+                    area += u128::from(metrics.shared_bases);
+                } else if ordered_breadth {
+                    // IntervalIndex visits by start. Clipping to a fixed domain preserves that order.
+                    let span = row.interval.intersection(other.interval).unwrap();
+                    breadth += extend_breadth(span, &mut covered_end);
+                } else if need_spans {
                     for span in block_intersections(query_blocks, other_blocks) {
                         // Includes vector slack, sorted events, segments and optional zero runs.
                         status = scratch.reserve(event_cost, "overlap events");
@@ -444,18 +529,13 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 writeln!(out, "{}\t{count}", row.payload)?;
                 return Ok(());
             }
-            let segments = coverage(spans);
             let span_length = if by_block {
                 query_blocks.iter().map(|b| b.len()).sum()
             } else {
                 row.interval.len()
             };
-            let breadth: u64 = segments.iter().map(|segment| segment.interval.len()).sum();
-            let area: u128 = segments
-                .iter()
-                .map(|segment| u128::from(segment.interval.len()) * segment.depth as u128)
-                .sum();
-            if hist || args.has("-d") {
+            if depth {
+                let segments = coverage(spans);
                 let mut per_feature = BTreeMap::new();
                 let runs = with_zeros(row.interval, &segments)?;
                 let domains = if by_block {
@@ -517,6 +597,9 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     display_ratio(area, u128::from(span_length))
                 )?;
             } else {
+                if !ordered_breadth {
+                    breadth = merge(spans, 0).iter().map(|s| s.len()).sum();
+                }
                 writeln!(
                     out,
                     "{}\t{count}\t{breadth}\t{span_length}\t{:.7}",

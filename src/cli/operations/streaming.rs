@@ -363,10 +363,7 @@ pub(super) fn targets(
                     if report.mean {
                         target.area += u128::from(common.len());
                     } else if !report.counts {
-                        target.breadth += common
-                            .end()
-                            .saturating_sub(common.start().max(target.covered_end));
-                        target.covered_end = target.covered_end.max(common.end());
+                        target.breadth += extend_breadth(common, &mut target.covered_end);
                     }
                 }
                 continue;
