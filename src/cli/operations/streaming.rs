@@ -5,7 +5,10 @@ use kira_intervals::{
     blocks::{BlockedInterval, Projected},
     formats::{BlockPolicy, sam_blocks},
 };
-use std::collections::VecDeque;
+use std::{cmp::Reverse, collections::BinaryHeap};
+
+mod ready;
+use ready::Ready;
 
 #[derive(Default)]
 struct Depth {
@@ -59,6 +62,19 @@ struct Target {
 }
 
 impl Target {
+    fn new(feature: Projected, bytes: usize) -> Self {
+        Self {
+            feature,
+            count: 0,
+            area: 0,
+            breadth: 0,
+            covered_end: 0,
+            depth: Depth::default(),
+            histogram: BTreeMap::new(),
+            bytes,
+        }
+    }
+
     fn flush(&mut self, before: Option<u64>, hist: bool) -> Result<(), Error> {
         self.depth.drain(before, |start, end, depth| {
             if depth > 0 {
@@ -72,8 +88,7 @@ impl Target {
     }
 }
 
-struct Report<'a> {
-    out: Output<'a>,
+struct Report {
     by_block: bool,
     hist: bool,
     positions: bool,
@@ -83,8 +98,13 @@ struct Report<'a> {
     length: u128,
 }
 
-impl Report<'_> {
-    fn positions_until(&mut self, target: &mut Target, before: Option<u64>) -> Result<(), Error> {
+impl Report {
+    fn positions_until(
+        &self,
+        out: Output<'_>,
+        target: &mut Target,
+        before: Option<u64>,
+    ) -> Result<(), Error> {
         let (row, parts) = &target.feature;
         let query = BlockedInterval::new(&row.interval, parts.as_ref().filter(|_| self.by_block));
         let mut emit = |start: u64, end: u64, depth: usize| -> Result<(), Error> {
@@ -95,7 +115,7 @@ impl Report<'_> {
             {
                 for pos in start.max(block.start())..end.min(block.end()) {
                     writeln!(
-                        self.out,
+                        out,
                         "{}\t{}\t{depth}",
                         row.payload,
                         pos - row.interval.start() + 1
@@ -111,21 +131,17 @@ impl Report<'_> {
         Ok(())
     }
 
-    fn finish(&mut self, mut target: Target) -> Result<(), Error> {
+    fn finish(&mut self, out: Output<'_>, mut target: Target) -> Result<(), Error> {
         let (row, parts) = &target.feature;
         let query = BlockedInterval::new(&row.interval, parts.as_ref().filter(|_| self.by_block));
         let len = query.length;
         let name = &row.payload;
         if self.counts {
-            writeln!(self.out, "{name}\t{}", target.count)?;
+            writeln!(out, "{name}\t{}", target.count)?;
         } else if self.mean {
-            writeln!(
-                self.out,
-                "{name}\t{:.7}",
-                display_ratio(target.area, len.into())
-            )?;
+            writeln!(out, "{name}\t{:.7}", display_ratio(target.area, len.into()))?;
         } else if self.positions {
-            self.positions_until(&mut target, None)?;
+            self.positions_until(out, &mut target, None)?;
         } else {
             target.flush(None, self.hist)?;
             let name = &target.feature.0.payload;
@@ -137,20 +153,91 @@ impl Report<'_> {
                 for (depth, bases) in target.histogram {
                     *self.totals.entry(depth).or_default() += bases;
                     writeln!(
-                        self.out,
+                        out,
                         "{name}\t{depth}\t{bases}\t{len}\t{:.7}",
                         display_ratio(bases, len.into())
                     )?;
                 }
             } else {
                 writeln!(
-                    self.out,
+                    out,
                     "{name}\t{}\t{}\t{len}\t{:.7}",
                     target.count,
                     target.breadth,
                     display_ratio(target.breadth.into(), len.into())
                 )?;
             }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Targets {
+    // Input ordinals also walk active targets by start, so a short B feature
+    // never scans targets previously admitted by a longer B feature to its right.
+    live: BTreeMap<u64, Target>,
+    expiring: BinaryHeap<Reverse<(u64, u64)>>,
+    next_input: u64,
+    next_output: u64,
+    ready: Option<Ready>,
+}
+
+impl Targets {
+    fn admit(&mut self) -> u64 {
+        let ordinal = self.next_input;
+        self.next_input += 1;
+        ordinal
+    }
+
+    fn finish(
+        &mut self,
+        ordinal: u64,
+        target: Target,
+        report: &mut Report,
+        out: Output<'_>,
+        budget: &mut usize,
+    ) -> Result<(), Error> {
+        *budget += target.bytes;
+        if ordinal == self.next_output {
+            report.finish(out, target)?;
+            self.next_output += 1;
+            // Every admitted ordinal missing from the active set is complete.
+            let stop = self
+                .live
+                .first_key_value()
+                .map_or(self.next_input, |(&id, _)| id);
+            if stop > self.next_output {
+                self.ready
+                    .as_mut()
+                    .unwrap()
+                    .drain(self.next_output..stop, out)?;
+                self.next_output = stop;
+            }
+            return Ok(());
+        }
+        if self.ready.is_none() {
+            *budget = budget
+                .checked_sub(ready::BUFFER_BYTES)
+                .ok_or_else(|| invalid("ordered coverage spill buffers exceed --memory-limit"))?;
+            // A later completion always has an ordinal at least this large.
+            self.ready = Some(Ready::new(self.next_output + 1)?);
+        }
+        self.ready
+            .as_mut()
+            .unwrap()
+            .push(ordinal, |out| report.finish(out, target))
+    }
+
+    fn finish_all(
+        &mut self,
+        report: &mut Report,
+        out: Output<'_>,
+        budget: &mut usize,
+    ) -> Result<(), Error> {
+        self.expiring.clear();
+        while let Some((id, target)) = self.live.pop_first() {
+            self.finish(id, target, report, out, budget)?;
         }
         Ok(())
     }
@@ -192,7 +279,6 @@ pub(super) fn targets(
     });
     let mut next = rows.next().transpose()?;
     let mut report = Report {
-        out,
         by_block,
         hist: args.has("-hist"),
         positions: args.has("-d"),
@@ -201,7 +287,7 @@ pub(super) fn targets(
         totals: BTreeMap::new(),
         length: 0,
     };
-    let mut live = VecDeque::<Target>::new();
+    let mut targets = Targets::default();
     let mut previous: Option<(usize, String, u64)> = None;
     let mut memory = args
         .budget
@@ -216,6 +302,12 @@ pub(super) fn targets(
         {
             return Err(invalid("coverage B input is out of order"));
         }
+        if previous
+            .as_ref()
+            .is_some_and(|(_, name, _)| name != feature.contig)
+        {
+            targets.finish_all(&mut report, out, budget)?;
+        }
         if let Some((_, name, pos)) = &mut previous
             && name == feature.contig
         {
@@ -223,47 +315,44 @@ pub(super) fn targets(
         } else {
             previous = Some((key, feature.contig.to_owned(), start));
         }
-        loop {
-            while let Some(front) = live.front() {
-                let row = &front.feature.0;
-                if row.contig == feature.contig && row.interval.end() > start {
-                    break;
-                }
-                let done = live.pop_front().unwrap();
-                *budget += done.bytes;
-                report.finish(done)?;
+        while let Some(&Reverse((end, id))) = targets.expiring.peek() {
+            if end > start {
+                break;
             }
-            let Some((row, _)) = &next else { break };
+            targets.expiring.pop();
+            let done = targets.live.remove(&id).unwrap();
+            targets.finish(id, done, &mut report, out, budget)?;
+        }
+        while let Some((row, _)) = &next {
             let row_key = (rank(&row.contig)?, row.contig.as_str());
             if row_key > here || (row_key == here && row.interval.start() >= feature.span.end()) {
                 break;
             }
+            let finished = row_key < here || row.interval.end() <= start || row.interval.is_empty();
             let pair = next.take().unwrap();
             next = rows.next().transpose()?;
-            let bytes = 384
-                + pair.0.contig.len()
-                + pair.0.payload.len()
-                + pair.1.as_ref().map_or(0, |b| b.heap_bytes());
-            *budget = budget
-                .checked_sub(bytes)
-                .ok_or_else(|| invalid("active coverage targets exceed --memory-limit"))?;
-            live.push_back(Target {
-                feature: pair,
-                count: 0,
-                area: 0,
-                breadth: 0,
-                covered_end: 0,
-                depth: Depth::default(),
-                histogram: BTreeMap::new(),
-                bytes,
-            });
+            let id = targets.admit();
+            if finished {
+                // A target that has already ended needs no active entry.
+                targets.finish(id, Target::new(pair, 0), &mut report, out, budget)?;
+            } else {
+                let bytes = 384
+                    + pair.0.contig.len()
+                    + pair.0.payload.len()
+                    + pair.1.as_ref().map_or(0, |b| b.heap_bytes());
+                *budget = budget
+                    .checked_sub(bytes)
+                    .ok_or_else(|| invalid("active coverage targets exceed --memory-limit"))?;
+                targets.expiring.push(Reverse((pair.0.interval.end(), id)));
+                targets.live.insert(id, Target::new(pair, bytes));
+            }
         }
-        for (i, target) in live.iter_mut().enumerate() {
+        for (&id, target) in &mut targets.live {
             let row = &target.feature.0;
             if row.interval.start() >= feature.span.end() {
                 break;
             }
-            if row.interval.end() <= start || !filter.strand_matches(row.strand, feature.strand) {
+            if !filter.strand_matches(row.strand, feature.strand) {
                 continue;
             }
             // Unsplit intersections arrive by start. Only the rightmost
@@ -283,8 +372,8 @@ pub(super) fn targets(
                 continue;
             }
             let old = target.depth.events.len() + target.histogram.len();
-            if report.positions && i == 0 {
-                report.positions_until(target, Some(start))?;
+            if report.positions && id == targets.next_output {
+                report.positions_until(out, target, Some(start))?;
             } else if !report.positions && !report.counts && !report.mean {
                 target.flush(Some(start), report.hist)?;
             }
@@ -327,25 +416,16 @@ pub(super) fn targets(
             )?;
         }
     }
-    for target in live {
-        report.finish(target)?;
+    targets.finish_all(&mut report, out, &mut memory)?;
+    if let Some(ready) = targets.ready {
+        args.record_spill(ready.bytes());
     }
     for pair in next.into_iter().map(Ok).chain(rows) {
-        let feature = pair?;
-        report.finish(Target {
-            feature,
-            count: 0,
-            area: 0,
-            breadth: 0,
-            covered_end: 0,
-            depth: Depth::default(),
-            histogram: BTreeMap::new(),
-            bytes: 0,
-        })?;
+        report.finish(out, Target::new(pair?, 0))?;
     }
     for (depth, bases) in report.totals {
         writeln!(
-            report.out,
+            out,
             "all\t{depth}\t{bases}\t{}\t{:.7}",
             report.length,
             display_ratio(bases, report.length)

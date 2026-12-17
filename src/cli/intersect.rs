@@ -713,6 +713,7 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
         let file = directory.path().join(format!("{number}.{extension}"));
         let mut sink = std::io::BufWriter::new(std::fs::File::create(&file)?);
         let mut options = Args {
+            spill_bytes: args.spill_bytes.clone(),
             threads: args.threads,
             budget: args.budget,
             switches: BTreeSet::new(),

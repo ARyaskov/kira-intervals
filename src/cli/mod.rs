@@ -171,6 +171,7 @@ impl MemoryBudget {
 
 #[derive(Clone)]
 struct Args {
+    spill_bytes: Arc<std::sync::atomic::AtomicU64>,
     threads: usize,
     budget: MemoryBudget,
     switches: BTreeSet<String>,
@@ -180,9 +181,15 @@ struct Args {
 }
 
 impl Args {
+    fn record_spill(&self, bytes: u64) {
+        self.spill_bytes
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn parse(schema: &Schema, raw: Vec<String>) -> Result<Self, Error> {
         let shared = "--format --variant-overlap --memory-limit --buffer-size --threads --columns --aliases --assembly";
         let mut args = Self {
+            spill_bytes: Arc::default(),
             threads: 1,
             budget: MemoryBudget::default(),
             switches: BTreeSet::new(),
@@ -645,8 +652,9 @@ pub fn run(
     };
     if diagnostics && result.is_ok() {
         eprintln!(
-            "command={command} simd={backend} elapsed_ms={:.3}",
-            start.elapsed().as_secs_f64() * 1000.0
+            "command={command} simd={backend} elapsed_ms={:.3} spill_bytes={}",
+            start.elapsed().as_secs_f64() * 1000.0,
+            args.spill_bytes.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
     result
