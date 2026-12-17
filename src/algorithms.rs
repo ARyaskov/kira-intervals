@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::iter::Fuse;
 use std::sync::Arc;
 
-use crate::{Error, Interval, Record};
+use crate::{
+    Error, Interval, Record,
+    blocks::{Blocks, IntoProjected, Projected},
+};
 
 #[derive(Debug)]
 struct Entry {
@@ -396,10 +399,10 @@ fn visit_subtree(
 /// set `w`, time is O((n + m) log(w + 2) + k) and memory is O(w).
 pub struct SweepJoin<I> {
     input: Fuse<I>,
-    next: Option<(usize, Record)>,
+    next: Option<(usize, Projected)>,
     left_order: InputOrder,
     right_order: InputOrder,
-    active: BTreeMap<(u64, usize), Record>,
+    active: BTreeMap<(u64, usize), Projected>,
     expirations: BinaryHeap<Reverse<(u64, u64, usize)>>,
     contigs: Option<Arc<HashMap<String, usize>>>,
     max_active_bytes: usize,
@@ -409,6 +412,12 @@ pub struct SweepJoin<I> {
 impl<I: Iterator<Item = Result<Record, Error>>> SweepJoin<I> {
     /// Prepare a join over the right-hand input. Reading starts on first use.
     pub fn new(input: I) -> Self {
+        Self::from_projected(input)
+    }
+}
+
+impl<R: IntoProjected, I: Iterator<Item = Result<R, Error>>> SweepJoin<I> {
+    pub fn from_projected(input: I) -> Self {
         Self {
             input: input.fuse(),
             next: None,
@@ -445,6 +454,14 @@ impl<I: Iterator<Item = Result<Record, Error>>> SweepJoin<I> {
         query: &Record,
         mut visitor: impl FnMut(&Record) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.visit_projected(query, |r, _| visitor(r))
+    }
+    /// Visit a cached projection without decoding the right-hand payload again.
+    pub fn visit_projected(
+        &mut self,
+        query: &Record,
+        mut visitor: impl FnMut(&Record, Option<&Blocks>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let contig_changed = self.left_order.contig != query.contig;
         self.left_order
             .observe(query, "left", self.contigs.as_deref())?;
@@ -472,7 +489,7 @@ impl<I: Iterator<Item = Result<Record, Error>>> SweepJoin<I> {
             if self.next.is_none() {
                 self.next = self.read_next()?;
             }
-            let Some((position, record)) = self.next.as_ref() else {
+            let Some((position, (record, _))) = self.next.as_ref() else {
                 break;
             };
             let order = if let Some(ranks) = &self.contigs {
@@ -501,7 +518,7 @@ impl<I: Iterator<Item = Result<Record, Error>>> SweepJoin<I> {
             }
         }
         for (_, record) in self.active.range(..(query_end, 0)) {
-            visitor(record)?;
+            visitor(&record.0, record.1.as_ref())?;
         }
         Ok(())
     }
@@ -512,22 +529,24 @@ impl<I: Iterator<Item = Result<Record, Error>>> SweepJoin<I> {
         Ok(())
     }
 
-    fn read_next(&mut self) -> Result<Option<(usize, Record)>, Error> {
+    fn read_next(&mut self) -> Result<Option<(usize, Projected)>, Error> {
         self.input
             .next()
             .transpose()?
             .map(|record| {
+                let record = record.into_projected();
                 let position =
                     self.right_order
-                        .observe(&record, "right", self.contigs.as_deref())?;
+                        .observe(&record.0, "right", self.contigs.as_deref())?;
                 Ok((position, record))
             })
             .transpose()
     }
 }
 
-fn active_record_bytes(record: &Record) -> usize {
-    std::mem::size_of::<Record>()
+fn active_record_bytes((record, blocks): &Projected) -> usize {
+    std::mem::size_of::<Projected>()
+        .saturating_add(blocks.as_ref().map_or(0, Blocks::heap_bytes))
         .saturating_add(96)
         .saturating_add(record.payload.capacity())
         .saturating_add(record.contig.capacity())

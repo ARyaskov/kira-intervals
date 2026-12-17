@@ -3,6 +3,7 @@
 mod variant;
 pub use variant::VariantOverlap;
 
+use crate::blocks::{Blocks, Projected};
 use crate::{Error, Hardware, Interval, Record, Strand};
 use std::{
     collections::HashMap,
@@ -147,6 +148,8 @@ pub struct IntervalReader<R> {
     variant_overlap: VariantOverlap,
     vcf_version: Option<String>,
     finished: bool,
+    capture: bool,
+    blocks: Option<Blocks>,
 }
 
 impl<R: BufRead> IntervalReader<R> {
@@ -165,6 +168,28 @@ impl<R: BufRead> IntervalReader<R> {
             variant_overlap: VariantOverlap::default(),
             vcf_version: None,
             finished: false,
+            capture: false,
+            blocks: None,
+        })
+    }
+
+    /// Retain the geometry produced by validation, including on split SAM input.
+    pub fn with_blocks(
+        mut self,
+        split: bool,
+    ) -> impl Iterator<Item = Result<(Entry, Option<Blocks>), Error>> {
+        self.capture = split;
+        std::iter::from_fn(move || {
+            self.next()
+                .map(|entry| entry.map(|e| (e, self.blocks.take())))
+        })
+    }
+
+    pub fn projected(self, split: bool) -> impl Iterator<Item = Result<Projected, Error>> {
+        self.with_blocks(split).filter_map(|e| match e {
+            Ok((Entry::Header(_), _)) => None,
+            Ok((Entry::Record(r), blocks)) => Some(Ok((r, blocks))),
+            Err(err) => Some(Err(err)),
         })
     }
 
@@ -269,6 +294,7 @@ impl<R: BufRead> IntervalReader<R> {
                 self.tsv_columns,
                 self.variant_overlap,
                 self.vcf_version.as_deref(),
+                self.capture.then_some(&mut self.blocks),
             )? {
                 if let Some(references) = &self.references {
                     let name = references.canonical(&record.contig);
@@ -354,6 +380,7 @@ pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error>
         TsvColumns::default(),
         VariantOverlap::default(),
         None,
+        None,
     )
 }
 
@@ -363,6 +390,7 @@ fn parse_with_columns(
     tsv_columns: TsvColumns,
     mode: VariantOverlap,
     version: Option<&str>,
+    geometry: Option<&mut Option<Blocks>>,
 ) -> Result<Option<Record>, Error> {
     if line.bytes().any(|byte| matches!(byte, 0 | b'\n' | b'\r')) {
         return Err(invalid("record contains a forbidden control character"));
@@ -428,7 +456,10 @@ fn parse_with_columns(
                 finite_number(columns[3])?;
             }
             if format == Format::Bed && count >= 12 {
-                bed_blocks(span, columns[9], columns[10], columns[11])?;
+                let parts = bed_blocks(span, columns[9], columns[10], columns[11])?;
+                if let Some(target) = geometry {
+                    *target = Some(Blocks::decoded(parts));
+                }
             }
             let orientation = if format == Format::Bed && count >= 6 {
                 strand(columns[5])?
@@ -459,7 +490,14 @@ fn parse_with_columns(
             let start = number(columns[3])?
                 .checked_sub(1)
                 .ok_or_else(|| invalid("mapped SAM POS must be positive"))?;
-            let (end, _) = cigar(columns[5], start, None)?;
+            let (end, parts) = cigar(
+                columns[5],
+                start,
+                geometry.is_some().then_some(BlockPolicy::SPLICED),
+            )?;
+            if let Some(target) = geometry {
+                *target = Some(Blocks::decoded(parts));
+            }
             let direction = if flags & 16 == 0 {
                 Strand::Plus
             } else {

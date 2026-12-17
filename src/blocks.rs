@@ -1,0 +1,110 @@
+//! Geometry for ordered, nonoverlapping reference blocks.
+use crate::{Interval, Record};
+
+/// Blocks computed once while decoding a feature.
+#[derive(Debug)]
+pub struct Blocks {
+    parts: Vec<Interval>,
+    length: u64,
+}
+
+impl Blocks {
+    pub(crate) fn decoded(parts: Vec<Interval>) -> Self {
+        Self {
+            length: parts.iter().map(|b| b.len()).sum(),
+            parts,
+        }
+    }
+    pub fn into_parts(self) -> Vec<Interval> {
+        self.parts
+    }
+    pub fn parts(&self) -> &[Interval] {
+        &self.parts
+    }
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+    pub fn heap_bytes(&self) -> usize {
+        self.parts.capacity() * size_of::<Interval>()
+    }
+}
+
+/// None represents an unblocked interval. An explicit empty list covers no bases.
+pub type Projected = (Record, Option<Blocks>);
+
+pub trait IntoProjected {
+    fn into_projected(self) -> Projected;
+}
+impl IntoProjected for Record {
+    fn into_projected(self) -> Projected {
+        (self, None)
+    }
+}
+impl IntoProjected for Projected {
+    fn into_projected(self) -> Projected {
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct BlockedInterval<'a> {
+    pub parts: &'a [Interval],
+    pub length: u64,
+}
+impl<'a> BlockedInterval<'a> {
+    pub fn new(span: &'a Interval, blocks: Option<&'a Blocks>) -> Self {
+        match blocks {
+            Some(blocks) => Self {
+                parts: blocks.parts(),
+                length: blocks.length(),
+            },
+            None => Self {
+                parts: std::slice::from_ref(span),
+                length: span.len(),
+            },
+        }
+    }
+    pub fn from_parts(parts: &'a [Interval]) -> Self {
+        Self {
+            parts,
+            length: parts.iter().map(|b| b.len()).sum(),
+        }
+    }
+    pub fn overlap(self, other: Self) -> OverlapMetrics {
+        OverlapMetrics {
+            shared_bases: block_intersections(self.parts, other.parts)
+                .map(Interval::len)
+                .sum(),
+            left_bases: self.length,
+            right_bases: other.length,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct OverlapMetrics {
+    pub shared_bases: u64,
+    pub left_bases: u64,
+    pub right_bases: u64,
+}
+
+pub fn block_intersections<'a>(
+    left: &'a [Interval],
+    right: &'a [Interval],
+) -> impl Iterator<Item = Interval> + 'a {
+    let mut left = left.iter().peekable();
+    let mut right = right.iter().peekable();
+    std::iter::from_fn(move || {
+        while let (Some(&a), Some(&b)) = (left.peek().copied(), right.peek().copied()) {
+            if a.end() <= b.end() {
+                left.next();
+            } else {
+                right.next();
+            }
+            if let Some(span) = a.intersection(b) {
+                return Some(span);
+            }
+        }
+        None
+    })
+}

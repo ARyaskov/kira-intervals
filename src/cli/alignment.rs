@@ -352,7 +352,10 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 } else {
                     slice::from_ref(&region.interval)
                 };
-                let overlap = overlap_bases(region_intervals, read.blocks);
+                let overlap =
+                    kira_intervals::blocks::block_intersections(region_intervals, read.blocks)
+                        .map(Interval::len)
+                        .sum::<u64>();
                 if overlap == 0 {
                     return;
                 }
@@ -398,22 +401,6 @@ fn take_memory(available: &mut usize, count: usize, unit: usize) -> Result<(), E
             invalid("multicov exceeds the managed memory budget; raise --memory-limit")
         })?;
     Ok(())
-}
-
-// Both inputs comprise sorted, nonoverlapping blocks inside their parent spans.
-fn overlap_bases(mut left: &[Interval], mut right: &[Interval]) -> u64 {
-    let mut total = 0;
-    while let (Some(a), Some(b)) = (left.first(), right.first()) {
-        if let Some(shared) = a.intersection(*b) {
-            total += shared.len();
-        }
-        if a.end() <= b.end() {
-            left = &left[1..];
-        } else {
-            right = &right[1..];
-        }
-    }
-    total
 }
 
 fn write_bed6(out: Output<'_>, record: Alignment<'_>, span: Interval) -> Result<(), Error> {

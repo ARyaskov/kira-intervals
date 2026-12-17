@@ -2,7 +2,7 @@ use super::*;
 use kira_intervals::{
     Strand,
     algorithms::{EndpointIndex, IntervalIndex, SweepJoin},
-    formats::split_blocks,
+    blocks::{BlockedInterval, Blocks, Projected},
 };
 
 #[derive(Clone, Copy)]
@@ -53,33 +53,21 @@ impl Filter {
         a != Strand::Unknown && b != Strand::Unknown && (a == b) == self.same
     }
 
-    pub(super) fn matches(
+    fn hit_length(
         self,
-        a: (&Record, &[Interval]),
+        a: (&Record, BlockedInterval<'_>),
         b: &Record,
-        b_format: Format,
-    ) -> Result<Option<u64>, Error> {
+        blocks: Option<&Blocks>,
+    ) -> Option<u64> {
         if !self.strand_matches(a.0.strand, b.strand) {
-            return Ok(None);
+            return None;
         }
-        if !self.split {
-            return Ok(a.0.interval.intersection(b.interval).and_then(|span| {
-                self.fractions(span.len(), a.0.interval.len(), b.interval.len())
-                    .then_some(span.len())
-            }));
-        }
-        let right = split_blocks(b, b_format)?;
-        Ok(self.matches_blocks(a.1, &right))
+        let m = a.1.overlap(BlockedInterval::new(&b.interval, blocks));
+        (m.shared_bases > 0 && self.fractions(m.shared_bases, m.left_bases, m.right_bases))
+            .then_some(m.shared_bases)
     }
 
-    pub(super) fn matches_blocks(self, a: &[Interval], b: &[Interval]) -> Option<u64> {
-        let length = block_intersections(a, b).map(Interval::len).sum();
-        let left_len = a.iter().map(|part| part.len()).sum();
-        let right_len = b.iter().map(|part| part.len()).sum();
-        (length > 0 && self.fractions(length, left_len, right_len)).then_some(length)
-    }
-
-    fn fractions(self, overlap: u64, a: u64, b: u64) -> bool {
+    pub(super) fn fractions(self, overlap: u64, a: u64, b: u64) -> bool {
         let passes_a = overlap as f64 / a as f64 >= self.min_a;
         let passes_b = overlap as f64 / b as f64 >= self.min_b;
         if self.either {
@@ -88,27 +76,6 @@ impl Filter {
             passes_a && passes_b
         }
     }
-}
-
-pub(super) fn block_intersections<'a>(
-    left: &'a [Interval],
-    right: &'a [Interval],
-) -> impl Iterator<Item = Interval> + 'a {
-    let mut left = left.iter().peekable();
-    let mut right = right.iter().peekable();
-    std::iter::from_fn(move || {
-        while let (Some(&a), Some(&b)) = (left.peek().copied(), right.peek().copied()) {
-            if a.end() <= b.end() {
-                left.next();
-            } else {
-                right.next();
-            }
-            if let Some(span) = a.intersection(b) {
-                return Some(span);
-            }
-        }
-        None
-    })
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -148,7 +115,7 @@ fn plan(args: &Args) -> Result<Plan, Error> {
     }
 }
 
-type Sweep = SweepJoin<Box<dyn Iterator<Item = Result<Record, Error>>>>;
+type Sweep = SweepJoin<Box<dyn Iterator<Item = Result<Projected, Error>>>>;
 
 struct DatabaseMeta {
     label: String,
@@ -384,15 +351,16 @@ pub(super) fn run(
     let mut memory = args.memory()?;
     let mut metadata = Vec::new();
     let mut stored = Vec::new();
+    let mut geometry = Vec::new();
     let mut endpoint = Vec::new();
     let mut sweeps: Vec<Sweep> = Vec::new();
     for (id, path) in paths.iter().enumerate() {
         let (reader, format) = args.reader(path, "--b-format")?;
-        let mut rows = records(reader).peekable();
+        let mut rows = reader.projected(filter.split).peekable();
         let width = rows
             .peek()
             .and_then(|result| result.as_ref().ok())
-            .map_or(3, |record| record.payload.split('\t').count());
+            .map_or(3, |(record, _)| record.payload.split('\t').count());
         let label = args.list("-names").get(id).cloned().unwrap_or_else(|| {
             if args.has("-filenames") {
                 path.to_owned()
@@ -408,7 +376,7 @@ pub(super) fn run(
         match plan {
             Plan::Endpoint => {
                 endpoint.push(EndpointIndex::from_records(rows.map(|result| {
-                    let record = result?;
+                    let (record, _) = result?;
                     if !record.interval.is_empty() {
                         let estimate = 40usize
                             .checked_add(record.contig.len())
@@ -422,16 +390,28 @@ pub(super) fn run(
             }
             Plan::Indexed => {
                 let mut data = Vec::new();
+                let mut parts = Vec::new();
                 for record in rows {
-                    let record = record?;
+                    let (record, blocks) = record?;
+                    if filter.split {
+                        memory = memory
+                            .checked_sub(
+                                size_of::<Option<Blocks>>()
+                                    + blocks.as_ref().map_or(0, Blocks::heap_bytes),
+                            )
+                            .ok_or_else(|| invalid("blocks exceed --memory-limit"))?;
+                        parts.push(blocks);
+                    }
                     charge(&mut memory, &record)?;
                     data.push(record);
                 }
                 stored.push(data);
+                geometry.push(parts);
             }
             Plan::Sweep => {
-                let stream: Box<dyn Iterator<Item = Result<Record, Error>>> = Box::new(rows);
-                let mut sweep = SweepJoin::new(stream).with_active_limit(memory / paths.len());
+                let stream: Box<dyn Iterator<Item = Result<Projected, Error>>> = Box::new(rows);
+                let mut sweep =
+                    SweepJoin::from_projected(stream).with_active_limit(memory / paths.len());
                 if let Some(order) = &contig_order {
                     sweep = sweep.with_contig_order(std::sync::Arc::clone(order));
                 }
@@ -466,8 +446,9 @@ pub(super) fn run(
     }
     let indices: Vec<_> = stored.iter().map(|rows| IntervalIndex::new(rows)).collect();
     let mut counts = vec![0; metadata.len()];
-    for entry in a_reader {
-        let a = match entry? {
+    for entry in a_reader.with_blocks(filter.split) {
+        let (entry, parts) = entry?;
+        let a = match entry {
             Entry::Record(record) => record,
             Entry::Header(header) => {
                 if args.has("-header") {
@@ -477,11 +458,8 @@ pub(super) fn run(
             }
         };
         counts.fill(0);
-        let a_blocks = if filter.split {
-            split_blocks(&a, a_format)?
-        } else {
-            Vec::new()
-        };
+        let a_blocks = BlockedInterval::new(&a.interval, parts.as_ref());
+        let cached = |id: usize, pos: usize| geometry[id].get(pos).and_then(Option::as_ref);
         if args.has("-sortout") && plan == Plan::Indexed && mode.wb {
             let mut ordered = Vec::new();
             for (database_id, index) in indices.iter().enumerate() {
@@ -492,9 +470,9 @@ pub(super) fn run(
             ordered.sort_unstable_by_key(|&(interval, database_id, record_id, _)| {
                 (interval, database_id, record_id)
             });
-            for (_, id, _, row) in ordered {
+            for (_, id, pos, row) in ordered {
                 let database = &metadata[id];
-                if let Some(length) = filter.matches((&a, &a_blocks), row, database.format)? {
+                if let Some(length) = filter.hit_length((&a, a_blocks), row, cached(id, pos)) {
                     counts[id] += 1;
                     mode.hit(
                         out,
@@ -510,8 +488,8 @@ pub(super) fn run(
             continue;
         }
         for (id, database) in metadata.iter().enumerate() {
-            let mut visit = |b: &Record| -> Result<(), Error> {
-                if let Some(length) = filter.matches((&a, &a_blocks), b, database.format)? {
+            let mut visit = |b: &Record, blocks: Option<&Blocks>| -> Result<(), Error> {
+                if let Some(length) = filter.hit_length((&a, a_blocks), b, blocks) {
                     counts[id] += 1;
                     mode.hit(
                         out,
@@ -526,12 +504,12 @@ pub(super) fn run(
             };
             match plan {
                 Plan::Endpoint => counts[id] = endpoint[id].count(&a.contig, a.interval),
-                Plan::Sweep => sweeps[id].visit(&a, &mut visit)?,
+                Plan::Sweep => sweeps[id].visit_projected(&a, &mut visit)?,
                 Plan::Indexed => {
                     let mut result = Ok(());
-                    indices[id].visit(&a.contig, a.interval, |_, b| {
+                    indices[id].visit(&a.contig, a.interval, |pos, b| {
                         if result.is_ok() {
-                            result = visit(b);
+                            result = visit(b, cached(id, pos));
                         }
                     });
                     result?;

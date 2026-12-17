@@ -12,6 +12,7 @@
 pub mod algorithms;
 #[cfg(feature = "alignment")]
 pub mod alignment;
+pub mod blocks;
 pub mod formats;
 mod hardware;
 pub mod persistent;

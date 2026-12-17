@@ -1,6 +1,6 @@
 //! Shared alignment filtering and fragment projection for coverage and multicov.
 use super::*;
-use kira_intervals::{Strand, algorithms::merge, formats::split_blocks};
+use kira_intervals::{Strand, algorithms::merge, blocks::BlockedInterval};
 
 struct Policy {
     exclude: u16,
@@ -130,8 +130,8 @@ pub(super) fn visit(
         };
     if text {
         let (reader, _) = args.reader(path, "--b-format")?;
-        for row in records(reader) {
-            let row = row?;
+        for item in reader.projected(split) {
+            let (row, blocks) = item?;
             let mut fields = row.payload.split('\t');
             let name = fields.next().unwrap_or("*");
             let flags = fields
@@ -149,13 +149,7 @@ pub(super) fn visit(
                 .skip(6)
                 .find_map(|s| s.strip_prefix("RG:Z:"))
                 .unwrap_or("");
-            let blocks;
-            let parts = if split {
-                blocks = split_blocks(&row, Format::Sam)?;
-                &blocks[..]
-            } else {
-                std::slice::from_ref(&row.interval)
-            };
+            let parts = BlockedInterval::new(&row.interval, blocks.as_ref()).parts;
             accept(
                 Feature {
                     contig: &row.contig,

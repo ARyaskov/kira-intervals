@@ -1,10 +1,11 @@
 use super::{
-    intersect::{Filter, block_intersections, write_clipped, write_null},
+    intersect::{Filter, write_clipped, write_null},
     *,
 };
 use kira_intervals::{
     Strand,
     algorithms::{IntervalIndex, coverage, merge, subtract},
+    blocks::block_intersections,
     formats::split_blocks,
 };
 use std::collections::BTreeMap;
@@ -260,10 +261,10 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     if !binary_alignment && args.has("--reference") {
         return Err(invalid("--reference requires BAM/CRAM B input"));
     }
-    let (a, a_format, b, b_format, alignment_blocks) = if alignment {
+    let (a, a_format, b, blocks) = if alignment {
         let (rows, blocks) = load_alignment_spans(args, b_path, text_alignment)?;
         let (reader, format) = args.reader(a_path, "--a-format")?;
-        (reader, format, rows, Format::Sam, blocks)
+        (reader, format, rows, blocks)
     } else {
         if command == "coverage"
             && [
@@ -282,8 +283,27 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         {
             return Err(invalid("alignment filters require SAM, BAM or CRAM input"));
         }
-        let (a, a_format, b, b_format) = load_pair(args)?;
-        (a, a_format, b, b_format, Vec::new())
+        let (reader, _) = args.reader(b_path, "--b-format")?;
+        let mut budget = args.memory()?;
+        let mut rows = Vec::new();
+        let mut blocks = Vec::new();
+        for item in reader.projected(args.has("-split")) {
+            let (row, parts) = item?;
+            charge(&mut budget, &row)?;
+            if args.has("-split") {
+                let spans = parts.map_or_else(
+                    || vec![row.interval],
+                    kira_intervals::blocks::Blocks::into_parts,
+                );
+                budget = budget
+                    .checked_sub(32 + size_of_val(spans.as_slice()))
+                    .ok_or_else(|| invalid("blocks exceed --memory-limit"))?;
+                blocks.push(spans);
+            }
+            rows.push(row);
+        }
+        let (a, a_format) = args.reader(a_path, "--a-format")?;
+        (a, a_format, rows, blocks)
     };
     let fragment = args.get("--unit") == Some("fragment");
     let index = IntervalIndex::new(&b);
@@ -291,13 +311,10 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let hist = args.has("-hist");
     let mut totals: BTreeMap<usize, u128> = BTreeMap::new();
     let mut grand_length = 0u128;
-    for row in records(a) {
-        let row = row?;
-        let query_blocks = if filter.split {
-            std::borrow::Cow::Owned(split_blocks(&row, a_format)?)
-        } else {
-            std::borrow::Cow::Borrowed(std::slice::from_ref(&row.interval))
-        };
+    for item in a.projected(filter.split) {
+        let (row, parts) = item?;
+        let query = kira_intervals::blocks::BlockedInterval::new(&row.interval, parts.as_ref());
+        let query_blocks = query.parts;
         let mut hits = Vec::new();
         index.visit(&row.contig, row.interval, |id, b| hits.push((id, b)));
         let mut count = 0usize;
@@ -307,25 +324,25 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 continue;
             }
             let other_blocks = if filter.split || fragment {
-                if alignment {
-                    std::borrow::Cow::Borrowed(alignment_blocks[id].as_slice())
-                } else {
-                    std::borrow::Cow::Owned(split_blocks(other, b_format)?)
-                }
+                blocks[id].as_slice()
             } else {
-                std::borrow::Cow::Borrowed(std::slice::from_ref(&other.interval))
+                std::slice::from_ref(&other.interval)
             };
-            let matches = if filter.split || fragment {
-                filter.matches_blocks(&query_blocks, &other_blocks)
-            } else {
-                filter.matches((&row, &[]), other, b_format)?
-            };
-            if matches.is_none() {
+            let metrics = query.overlap(kira_intervals::blocks::BlockedInterval::from_parts(
+                other_blocks,
+            ));
+            if metrics.shared_bases == 0
+                || !filter.fractions(
+                    metrics.shared_bases,
+                    metrics.left_bases,
+                    metrics.right_bases,
+                )
+            {
                 continue;
             }
             count += 1;
             if command != "coverage" || !args.has("-counts") {
-                spans.extend(block_intersections(&query_blocks, &other_blocks));
+                spans.extend(block_intersections(query_blocks, other_blocks));
             }
         }
         if command == "subtract" {
@@ -335,7 +352,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 }
             } else {
                 let domains = if filter.split {
-                    query_blocks.as_ref()
+                    query_blocks
                 } else {
                     std::slice::from_ref(&row.interval)
                 };
@@ -370,7 +387,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             let mut per_feature = BTreeMap::new();
             let runs = with_zeros(row.interval, &segments)?;
             let domains = if by_block {
-                query_blocks.as_ref()
+                query_blocks
             } else {
                 std::slice::from_ref(&row.interval)
             };
