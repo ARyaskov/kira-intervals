@@ -297,6 +297,36 @@ pub(super) fn targets(
     let b = args.require("-b")?;
     check_stdin([a, b].into_iter().chain(args.get("-g")))?;
     let dictionary = args.get("-g").map(|_| genome(args)).transpose()?;
+    if !alignment && request.metric == Metric::Count && !request.split && !request.stranded {
+        use kira_intervals::algorithms::{CountSweep, SweepJoin};
+        let available = args
+            .budget
+            .after_genome(dictionary.as_deref().unwrap_or_default())?
+            .remaining;
+        let _dictionary = args.retained(available)?;
+        let mut right =
+            SweepJoin::new(records(args.reader(b, "--b-format")?.0)).with_active_limit(available);
+        if let Some(dictionary) = dictionary {
+            right = right.with_contig_order(Arc::new(
+                dictionary
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rank, (name, _))| (name, rank))
+                    .collect(),
+            ));
+        }
+        let mut counter = CountSweep::new(right, args.memory())?;
+        for row in records(args.reader(a, "--a-format")?.0) {
+            let row = row?;
+            report::write(
+                out,
+                &row.payload,
+                CoverageResult::Count(counter.count(&row)?),
+                false,
+            )?;
+        }
+        return counter.finish();
+    }
     let mut order = InputOrder::new(dictionary.as_deref());
     let ranks = order.ranks.clone();
     let rank = |name: &str| -> Result<usize, Error> {

@@ -980,6 +980,10 @@ fn window(args: &Args, out: Output<'_>) -> Result<(), Error> {
             row.interval.start().saturating_sub(left),
             row.interval.end().saturating_add(right),
         )?;
+        if args.has("-c") && !args.has("-sm") && !args.has("-Sm") {
+            writeln!(out, "{}\t{}", row.payload, index.count(&row.contig, span))?;
+            continue;
+        }
         let mut count = 0;
         let mut result = Ok(());
         index.any(&row.contig, span, |_, other| {

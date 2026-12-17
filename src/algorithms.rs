@@ -14,6 +14,9 @@ use crate::{
     blocks::{Blocks, IntoProjected, Projected},
 };
 
+mod count_sweep;
+pub use count_sweep::CountSweep;
+
 static INDEX_WORKERS_CREATED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 

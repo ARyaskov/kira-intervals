@@ -583,6 +583,35 @@ pub(super) fn run(
             out,
         );
     }
+    if plan == Plan::Sweep
+        && (mode.total || mode.per_file || mode.presence || mode.absence)
+        && !filter.split
+        && !filter.same
+        && !filter.opposite
+        && filter.min_a.is_zero()
+        && filter.min_b.is_zero()
+    {
+        let mut counters = sweeps
+            .into_iter()
+            .map(|s| kira_intervals::algorithms::CountSweep::new(s, args.memory()))
+            .collect::<Result<Vec<_>, _>>()?;
+        for entry in a_reader {
+            match entry? {
+                Entry::Header(line) if args.has("-header") => writeln!(out, "{line}")?,
+                Entry::Header(_) => (),
+                Entry::Record(row) => {
+                    for (counter, count) in counters.iter_mut().zip(&mut counts) {
+                        *count = counter.count(&row)?;
+                    }
+                    mode.finish(out, &row.payload, &counts, &metadata)?;
+                }
+            }
+        }
+        for sweep in counters {
+            sweep.finish()?;
+        }
+        return Ok(());
+    }
     for entry in a_reader.with_blocks(filter.split) {
         let (entry, parts) = entry?;
         let a = match entry {
