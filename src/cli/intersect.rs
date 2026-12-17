@@ -1,3 +1,4 @@
+use super::schema::RecordSchema;
 use super::*;
 use kira_intervals::{
     Strand,
@@ -120,8 +121,7 @@ type Sweep = SweepJoin<Box<dyn Iterator<Item = Result<Projected, Error>>>>;
 
 struct DatabaseMeta {
     label: String,
-    format: Format,
-    width: usize,
+    schema: Option<RecordSchema>,
 }
 
 #[derive(Clone, Copy)]
@@ -213,11 +213,10 @@ impl Mode {
             if metadata.len() > 1 {
                 write!(out, "\t.")?;
             }
-            let (format, width) = metadata
-                .iter()
-                .max_by_key(|entry| entry.width)
-                .map_or((Format::Bed, 3), |entry| (entry.format, entry.width));
-            write_null(out, format, width)?;
+            metadata[0]
+                .schema
+                .expect("outer join schema")
+                .write_null(out)?;
             if self.overlap {
                 write!(out, "\t0")?;
             }
@@ -225,25 +224,6 @@ impl Mode {
         }
         Ok(())
     }
-}
-
-pub(super) fn write_null(out: Output<'_>, format: Format, width: usize) -> Result<(), Error> {
-    let (negative, minimum): (&[usize], usize) = match format {
-        Format::Bed if width >= 5 => (&[1, 2, 4], 3),
-        Format::Bed | Format::BedGraph | Format::Sam => (&[1, 2], 3),
-        Format::Tsv => (&[1, 2], 0),
-        Format::Gff | Format::Gtf => (&[3, 4], 9),
-        Format::Vcf => (&[1], 8),
-    };
-    for column in 0..width.max(minimum) {
-        let value = if negative.contains(&column) {
-            "-1"
-        } else {
-            "."
-        };
-        write!(out, "\t{value}")?;
-    }
-    Ok(())
 }
 
 pub(super) fn write_clipped(
@@ -299,6 +279,11 @@ pub(super) fn run(
     )?;
     let filter = Filter::new(args)?;
     let mode = Mode::new(args)?;
+    let declared = RecordSchema::explicit_width(args)?;
+    if declared.is_some() && !mode.misses {
+        return Err(invalid("--b-fields requires -wao or -loj"));
+    }
+
     let plan = plan(args)?;
     if args.has("-sortout") && matches!(plan, Plan::Sweep | Plan::External) {
         return Err(invalid("-sortout requires indexed text inputs"));
@@ -357,7 +342,7 @@ pub(super) fn run(
         "count arrays",
     )?;
     let mut memory = budget.remaining;
-    let mut metadata = Vec::new();
+    let mut metadata: Vec<DatabaseMeta> = Vec::new();
     let mut stored = Vec::new();
     let mut geometry = Vec::new();
     let mut endpoint = Vec::new();
@@ -387,20 +372,33 @@ pub(super) fn run(
             endpoint.push(builder.finish_with_threads(args.threads));
             metadata.push(DatabaseMeta {
                 label,
-                format,
-                width: 3,
+                schema: None,
             });
             continue;
         }
-        let mut rows = reader.projected(filter.split).peekable();
-        let width = rows
-            .peek()
-            .and_then(|result| result.as_ref().ok())
-            .map_or(3, |(record, _)| record.payload.split('\t').count());
-        metadata.push(DatabaseMeta {
-            label,
-            format,
-            width,
+        let mut projected = reader.projected(filter.split);
+        let (first, schema) = if mode.misses {
+            let first = projected.next().transpose()?;
+            let schema = RecordSchema::from_text(
+                format,
+                args.tsv_columns,
+                first.as_ref().map(|(row, _)| row.payload.as_str()),
+                declared,
+            )?;
+            if let Some(previous) = metadata.first().and_then(|entry| entry.schema) {
+                previous.require_compatible(schema)?;
+            }
+            (first, Some(schema))
+        } else {
+            (None, None)
+        };
+        metadata.push(DatabaseMeta { label, schema });
+        let rows = first.into_iter().map(Ok).chain(projected).map(move |row| {
+            let (record, blocks) = row?;
+            if let Some(schema) = schema {
+                schema.check(&record.payload)?;
+            }
+            Ok((record, blocks))
         });
         match plan {
             Plan::Endpoint => unreachable!(),
@@ -463,19 +461,13 @@ pub(super) fn run(
                 a_reader = a_reader.with_tsv_columns(columns);
             }
         }
-        let (format, width) = match index.schema() {
-            None | Some((_, 0)) if mode.misses => {
-                return Err(invalid(
-                    "indexed outer joins require a fixed-width schema; rebuild from a uniform source or use -b",
-                ));
-            }
-            Some(schema) => schema,
-            None => (Format::Bed, 3),
-        };
+        let schema = mode
+            .misses
+            .then(|| RecordSchema::from_index(index, declared))
+            .transpose()?;
         metadata.push(DatabaseMeta {
             label: "1".into(),
-            format,
-            width,
+            schema,
         });
     }
     let indices: Vec<_> = stored

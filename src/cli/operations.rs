@@ -1,5 +1,5 @@
 use super::{
-    intersect::{Filter, write_clipped, write_null},
+    intersect::{Filter, write_clipped},
     *,
 };
 use kira_intervals::{
@@ -1045,6 +1045,25 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .iter()
         .map(|path| args.load(path, "--b-format", &mut memory))
         .collect::<Result<Vec<_>, _>>()?;
+    let declared = schema::RecordSchema::explicit_width(args)?;
+    let mut right_schema: Option<schema::RecordSchema> = None;
+    for (rows, format) in &data {
+        let schema = schema::RecordSchema::from_text(
+            *format,
+            args.tsv_columns,
+            rows.first().map(|row| row.payload.as_str()),
+            declared,
+        )?;
+        if let Some(previous) = right_schema {
+            previous.require_compatible(schema)?;
+        } else {
+            right_schema = Some(schema);
+        }
+        for row in rows {
+            schema.check(&row.payload)?;
+        }
+    }
+    let right_schema = right_schema.expect("at least one B input");
     let filter = Filter::new(args)?;
     let strand_index = args.has("-s") || args.has("-S") || direction == "b";
     let strands: &[Option<Strand>] = if strand_index {
@@ -1186,14 +1205,7 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
             if data.len() > 1 {
                 write!(out, "\t.")?;
             }
-            let (right, format) = &data[0];
-            write_null(
-                out,
-                *format,
-                right
-                    .first()
-                    .map_or(3, |record| record.payload.split('\t').count()),
-            )?;
+            right_schema.write_null(out)?;
             if distance_column {
                 write!(out, "\t-1")?;
             }

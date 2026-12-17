@@ -12,6 +12,7 @@ mod reference;
 mod tracks_io;
 use kira_intervals::reference::ReferenceDictionary;
 use reference::IndexKeys;
+mod schema;
 mod sectioned;
 mod sequence;
 mod sort;
@@ -55,7 +56,7 @@ fn schema(command: &str) -> Option<Schema> {
         "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
         "transcripts" => ("-i", "", ""),
         "intersect" | "explain" => (
-            "-a -f -F -g --index --algorithm --tmp-dir --a-format --b-format --reference",
+            "-a -f -F -g --index --algorithm --tmp-dir --a-format --b-format --reference --b-fields",
             "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --explain",
             "-b -names",
         ),
@@ -68,7 +69,7 @@ fn schema(command: &str) -> Option<Schema> {
         ),
         "complement" => ("-i -g", "-L", ""),
         "closest" => (
-            "-a -D -k -t -mdb --min-distance --max-distance --a-format --b-format",
+            "-a -D -k -t -mdb --min-distance --max-distance --a-format --b-format --b-fields",
             "-d -io -iu -id -fu -fd -s -S -header -filenames",
             "-b -names",
         ),
@@ -755,9 +756,7 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                     index.verify_source(std::fs::File::open(source)?)?;
                 }
                 reference::describe(&index, out)?;
-                if let Some((format, width)) = index.schema() {
-                    writeln!(out, "format\t{format:?}\nfields\t{width}")?;
-                }
+                schema::describe(&index, out)?;
                 if let Some(fp) = index.source_fingerprint() {
                     writeln!(
                         out,
