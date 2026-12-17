@@ -193,25 +193,37 @@ impl<'a, 'b> VariantOutput<'a, 'b> {
         Ok(result)
     }
 
-    fn write(&mut self, record: &dyn vcf::variant::Record, batch: &Batch<'_>) -> Result<(), Error> {
-        let Some(start) = record.variant_start().transpose()? else {
-            return Err(invalid("VCF POS must be positive"));
-        };
-        let end = record.variant_end(self.header)?;
-        if !batch.selects((usize::from(start) - 1) as u64, usize::from(end) as u64) {
+    fn write(
+        &mut self,
+        record: &dyn vcf::variant::Record,
+        regions: &Regions,
+        batch: Option<&Batch<'_>>,
+    ) -> Result<(), Error> {
+        let name = record.reference_sequence_name(self.header)?;
+        let Some(spans) = regions.get(name) else {
             return Ok(());
+        };
+        self.line.clear();
+        vcf::io::Writer::new(&mut self.line).write_variant_record(self.header, record)?;
+        let raw = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
+        let line = std::str::from_utf8(raw).map_err(|_| invalid("invalid UTF-8 in variant"))?;
+        let extent = kira_intervals::formats::project_vcf(
+            line,
+            VariantOverlap::RecordSpan,
+            Some(&self.version),
+        )?;
+        let selected = batch.map_or_else(
+            || overlap_any(spans, extent.interval),
+            |batch| batch.selects(extent.interval.start(), extent.interval.end()),
+        );
+        if selected {
+            if let Some(mode) = self.mode {
+                write_projected_variant(self.out, self.names, line, mode, Some(&self.version))?;
+            } else {
+                self.out.write_all(&self.line)?;
+            }
         }
-        if let Some(mode) = self.mode {
-            self.line.clear();
-            vcf::io::Writer::new(&mut self.line).write_variant_record(self.header, record)?;
-            let raw = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
-            let line = std::str::from_utf8(raw).map_err(|_| invalid("invalid UTF-8 in variant"))?;
-            let row = kira_intervals::formats::project_vcf(line, mode, Some(&self.version))?;
-            bed(self.out, self.names.canonical(row.contig), row.interval)
-        } else {
-            vcf::io::Writer::new(&mut *self.out).write_variant_record(self.header, record)?;
-            Ok(())
-        }
+        Ok(())
     }
 }
 
@@ -228,11 +240,17 @@ fn variants(
             .map_err(|e| invalid(format!("cannot open indexed BCF {path}: {e}")))?;
         let header = reader.read_header()?;
         let mut writer = VariantOutput::new(args, &header, out)?;
-        for (name, spans) in regions {
-            for batch in batches(spans) {
-                let query = reader.query(&header, &batch.extent(name)?)?;
-                for record in query.records() {
-                    writer.write(&record?, &batch)?;
+        if variant_requires_scan(&writer.version) || header.infos().contains_key("SVLEN") {
+            for record in reader.records() {
+                writer.write(&record?, regions, None)?;
+            }
+        } else {
+            for (name, spans) in regions {
+                for batch in batches(spans) {
+                    let query = reader.query(&header, &batch.extent(name)?)?;
+                    for record in query.records() {
+                        writer.write(&record?, regions, Some(&batch))?;
+                    }
                 }
             }
         }
@@ -242,11 +260,17 @@ fn variants(
             .map_err(|e| invalid(format!("cannot open indexed VCF {path}: {e}")))?;
         let header = reader.read_header()?;
         let mut writer = VariantOutput::new(args, &header, out)?;
-        for (name, spans) in regions {
-            for batch in batches(spans) {
-                let query = reader.query(&header, &batch.extent(name)?)?;
-                for record in query.records() {
-                    writer.write(&record?, &batch)?;
+        if variant_requires_scan(&writer.version) || header.infos().contains_key("SVLEN") {
+            for record in reader.records() {
+                writer.write(&record?, regions, None)?;
+            }
+        } else {
+            for (name, spans) in regions {
+                for batch in batches(spans) {
+                    let query = reader.query(&header, &batch.extent(name)?)?;
+                    for record in query.records() {
+                        writer.write(&record?, regions, Some(&batch))?;
+                    }
                 }
             }
         }

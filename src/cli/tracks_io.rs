@@ -166,6 +166,32 @@ fn reader(
     Ok((spawn(tool, &opts, args.buffer()?)?, format))
 }
 
+use kira_intervals::formats::VariantOverlap;
+
+fn variant_requires_scan(version: &str) -> bool {
+    version
+        .strip_prefix("VCFv4.")
+        .and_then(|minor| minor.parse::<u32>().ok())
+        .is_some_and(|minor| minor >= 5)
+}
+
+fn overlap_any(spans: &[Interval], extent: Interval) -> bool {
+    spans
+        .get(spans.partition_point(|span| span.end() <= extent.start()))
+        .is_some_and(|span| span.intersection(extent).is_some())
+}
+
+fn write_projected_variant(
+    out: Output<'_>,
+    names: &kira_intervals::reference::ReferenceDictionary,
+    line: &str,
+    mode: VariantOverlap,
+    version: Option<&str>,
+) -> Result<(), Error> {
+    let row = kira_intervals::formats::project_vcf(line, mode, version)?;
+    bed(out, names.canonical(row.contig), row.interval)
+}
+
 type Regions = BTreeMap<String, Vec<Interval>>;
 
 fn validate_region(name: &str, start: u64, end: u64) -> Result<Interval, Error> {
@@ -283,6 +309,9 @@ pub(super) fn fetch(args: &Args, out: Output<'_>) -> Result<(), Error> {
             ));
         }
     }
+    if variant && external_variant_requires_scan(args, path, &kind)? {
+        return scan_external_variants(args, path, &kind, &regions, out);
+    }
     if batch || args.has("--project") {
         return external_regions(args, path, &kind, &regions, out);
     }
@@ -299,6 +328,93 @@ pub(super) fn fetch(args: &Args, out: Output<'_>) -> Result<(), Error> {
     )?;
     io::copy(&mut source, out)?;
     Ok(())
+}
+
+fn external_variant_requires_scan(args: &Args, path: &str, kind: &str) -> Result<bool, Error> {
+    let mut source = if kind == "vcf" {
+        open_text(path, args.buffer()?)?
+    } else {
+        let path = Path::new(path).canonicalize()?;
+        let path = path.to_str().ok_or_else(|| invalid("invalid BCF path"))?;
+        let options = ["view", "--no-version", "-h", path].map(str::to_owned);
+        spawn("bcftools", &options, args.buffer()?)?
+    };
+    let mut line = String::new();
+    let limit = args
+        .budget
+        .remaining
+        .min(kira_intervals::formats::DEFAULT_MAX_LINE);
+    loop {
+        use std::io::Read as _;
+        line.clear();
+        let size = (&mut *source).take(limit as u64 + 1).read_line(&mut line)?;
+        if size > limit {
+            return Err(invalid("variant line exceeds maximum line size"));
+        }
+        if !line.starts_with("##") {
+            return Ok(false);
+        }
+        if line
+            .strip_prefix("##fileformat=")
+            .is_some_and(|value| variant_requires_scan(value.trim_end()))
+            || line.starts_with("##INFO=<ID=SVLEN,")
+        {
+            return Ok(true);
+        }
+    }
+}
+
+fn scan_external_variants(
+    args: &Args,
+    path: &str,
+    kind: &str,
+    regions: &Regions,
+    out: Output<'_>,
+) -> Result<(), Error> {
+    let source = if kind == "vcf" {
+        open_text(path, args.buffer()?)?
+    } else {
+        reader(path, kind, args, None, true)?.0
+    };
+    let mode = args
+        .has("--project")
+        .then(|| args.get("--variant-overlap").unwrap_or("record").parse())
+        .transpose()?;
+    let mut version = None;
+    args.configured_reader(source, Format::Vcf)?
+        .with_variant_overlap(VariantOverlap::RecordSpan)
+        .visit_views(|entry| {
+            match entry {
+                EntryView::Header(line) => {
+                    if let Some(v) = line.strip_prefix("##fileformat=") {
+                        version = Some(v.to_owned());
+                    }
+                    if args.has("-header") {
+                        writeln!(out, "{line}")?;
+                    }
+                }
+                EntryView::Record(row) => {
+                    let raw_name = row.payload.split('\t').next().unwrap_or_default();
+                    if regions
+                        .get(raw_name)
+                        .is_some_and(|spans| overlap_any(spans, row.interval))
+                    {
+                        if let Some(mode) = mode {
+                            write_projected_variant(
+                                out,
+                                &args.references,
+                                row.payload,
+                                mode,
+                                version.as_deref(),
+                            )?;
+                        } else {
+                            writeln!(out, "{}", row.payload)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
 }
 
 fn external_regions(

@@ -17,7 +17,7 @@ Batch queries take nonempty BED regions and select the union. For a native
 query, a record that overlaps two regions is emitted once; two identical
 records in the data remain two records. The BAM and CRAM readers visit
 references in header order. The VCF and BCF readers visit references in
-lexicographic order. Within a reference, results follow the file order.
+lexicographic order for indexed lookup. Within a reference, results follow the file order.
 Nearby regions share a read and widely separated batches seek independently.
 
 The `alignment` feature provides native BAI or CSI for BAM, CRAI for CRAM,
@@ -33,13 +33,17 @@ serialized from the decoded records, and lexical details can differ from
 externally serialized output.
 
 For VCF and BCF, `--project` emits BED3 using the shared POS, record,
-or affected geometry policies. Record selection is performed by the
-index and the reader's record extent. Projection is applied to the
-selected rows, so the emitted interval may extend beyond the request
-or describe an insertion point. This workflow does not find records
-whose projected geometry lies outside the extent represented in the
-source index. A KINT built with the chosen projection can answer queries
-against that projected geometry.
+or affected geometry policies. Record selection precedes projection, so
+the emitted interval may extend beyond the request or describe an
+insertion point. For VCF 4.5 and later 4.x files, or older files declaring
+INFO/SVLEN, fetch scans the records once in file order. It applies the
+shared record-span policy, including the structural variant anchor, the
+legacy END fallback and reference blocks. Standard index extents and
+regional reader filters can disagree with that policy. The sequential
+fallback preserves distinct identical rows and avoids missing the last
+base of a deletion or extending the reference footprint of an insertion.
+Native mode still opens the input index. A KINT built with the desired
+projection supports queries directly against the projected geometry.
 
 With the `alignment` feature, indexed, endpoint, and sorted
 `intersect` plans decode BAM and CRAM natively. They read CIGAR geometry

@@ -382,3 +382,82 @@ fn native_and_external_variant_batches_retain_distinct_identical_rows() {
         }
     }
 }
+
+#[test]
+fn modern_variant_queries_use_shared_record_geometry() {
+    let tools = ["bcftools", "bgzip", "tabix"];
+    if tools.iter().any(|tool| !command_available(tool)) {
+        assert!(std::env::var_os("KIRA_REQUIRE_HTS_TEST_TOOLS").is_none());
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let header = "##fileformat=VCFv4.5\n##contig=<ID=c,length=100000>\n";
+    let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    let rows = concat!(
+        "c\t100\tdel\tA\t<DEL>\t.\tPASS\tSVLEN=20\n",
+        "c\t130\tins\tA\t<INS>\t.\tPASS\tSVLEN=100\n",
+        "c\t300\tdup\tA\t<DUP>\t.\tPASS\tSVLEN=-20\n",
+        "c\t400\tinv\tA\t<INV>\t.\tPASS\tEND=420\n",
+        "c\t500\tcnv\tA\t<CNV>\t.\tPASS\tSVLEN=20\n",
+        "c\t600\tmulti\tA\t<DEL>,<DUP>\t.\tPASS\tSVLEN=10,20\n",
+    );
+    let info = concat!(
+        "##INFO=<ID=SVLEN,Number=A,Type=Integer,Description=\"Length\">\n",
+        "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n",
+    );
+    fs::write(
+        dir.join("variants.vcf"),
+        format!("{header}{info}{columns}{rows}"),
+    )
+    .unwrap();
+    fs::write(dir.join("implicit.vcf"), format!("{header}{columns}{rows}")).unwrap();
+    fs::write(
+        dir.join("regions.bed"),
+        "c\t119\t120\nc\t149\t150\nc\t319\t320\nc\t419\t420\nc\t519\t520\nc\t619\t620\n",
+    )
+    .unwrap();
+    external(dir, "bgzip", &["-k", "variants.vcf"]);
+    external(dir, "bgzip", &["-k", "implicit.vcf"]);
+    external(dir, "tabix", &["-p", "vcf", "implicit.vcf.gz"]);
+    external(dir, "tabix", &["-p", "vcf", "variants.vcf.gz"]);
+    fs::copy(dir.join("variants.vcf.gz"), dir.join("csi.vcf.gz")).unwrap();
+    external(dir, "tabix", &["-C", "-p", "vcf", "csi.vcf.gz"]);
+    external(
+        dir,
+        "bcftools",
+        &["view", "-Ob", "-o", "variants.bcf", "variants.vcf"],
+    );
+    external(dir, "bcftools", &["index", "variants.bcf"]);
+    let expected = b"c\t100\t120\nc\t300\t320\nc\t400\t420\nc\t500\t520\nc\t600\t620\n";
+    for path in [
+        "variants.vcf.gz",
+        "implicit.vcf.gz",
+        "csi.vcf.gz",
+        "variants.bcf",
+    ] {
+        for backend in ["native", "external"] {
+            assert_eq!(
+                success(cli(
+                    dir,
+                    &[
+                        "fetch",
+                        "-i",
+                        path,
+                        "--regions",
+                        "regions.bed",
+                        "--coordinates",
+                        "bed",
+                        "--project",
+                        "--variant-overlap",
+                        "affected",
+                        "--fetch-backend",
+                        backend,
+                    ],
+                )),
+                expected,
+                "{path} {backend}"
+            );
+        }
+    }
+}
