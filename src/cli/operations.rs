@@ -6,7 +6,7 @@ use super::{
 use kira_intervals::{
     Strand,
     algorithms::{IntervalIndex, coverage, merge, subtract, subtract_blocks},
-    blocks::block_intersections,
+    blocks::{block_intersections, extend_breadth},
     formats::split_geometry,
 };
 use std::collections::BTreeMap;
@@ -281,12 +281,6 @@ impl Histogram {
         }
         Ok(())
     }
-}
-
-fn extend_breadth(span: Interval, end: &mut u64) -> u64 {
-    let added = span.end().saturating_sub(span.start().max(*end));
-    *end = (*end).max(span.end());
-    added
 }
 
 fn endpoint_counts(args: &Args, alignment: bool, text: bool, out: Output<'_>) -> Result<(), Error> {

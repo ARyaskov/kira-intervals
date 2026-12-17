@@ -192,3 +192,44 @@ fn shared_pool_can_reject_a_plan_before_any_output() {
     assert!(result.unwrap_err().to_string().contains("--memory-limit"));
     assert_eq!(context.memory().available(), 144);
 }
+
+#[test]
+fn unsplit_breadth_streams_dense_hits_under_a_fixed_budget() {
+    let context = context(128 * 1024);
+    let a = row("c", 0, 100);
+    let long = row("c", 9, 40);
+    let nested = row("c", 11, 16);
+    let distant = row("c", 70, 120);
+    let mut features = vec![Feature::new(&distant); 200];
+    features.extend([Feature::new(&nested); 200]);
+    features.extend([Feature::new(&long); 200]);
+    let mut seen = 0;
+    context
+        .coverage(
+            CoverageOptions {
+                metric: Metric::Breadth,
+                filter: OverlapFilter::default(),
+                block_denominator: false,
+                algorithm: Algorithm::Indexed,
+            },
+            &[Feature::new(&a)],
+            &features,
+            |event| {
+                assert!(matches!(
+                    event,
+                    CoverageEvent::Target {
+                        left: 0,
+                        value: CoverageResult::Breadth {
+                            count: 600,
+                            covered: 61,
+                            length: 100,
+                        },
+                    }
+                ));
+                seen += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(seen, 1);
+}

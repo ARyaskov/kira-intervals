@@ -123,3 +123,10 @@ pub fn block_intersections<'a>(
         None
     })
 }
+
+/// Extend the union length with an interval in nondecreasing start order.
+pub fn extend_breadth(span: Interval, end: &mut u64) -> u64 {
+    let added = span.end().saturating_sub(span.start().max(*end));
+    *end = (*end).max(span.end());
+    added
+}

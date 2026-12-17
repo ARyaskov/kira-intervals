@@ -2,7 +2,7 @@ use super::{CoverageRequest, CoverageResult, Fraction, JoinRequest, Metric, Plan
 use crate::{
     Error, Interval, Record, Strand,
     algorithms::{CoverageSegment, EndpointBuilder, EndpointIndex, IntervalIndex, coverage, merge},
-    blocks::{BlockedInterval, OverlapMetrics, block_intersections},
+    blocks::{BlockedInterval, OverlapMetrics, block_intersections, extend_breadth},
     memory::{Class, Pool, Reservation},
     reference::ReferenceDictionary,
 };
@@ -352,6 +352,8 @@ impl ExecutionContext {
             let mut reduction = Reduction {
                 count: 0,
                 area: 0,
+                covered: 0,
+                covered_end: 0,
                 spans: Vec::new(),
                 memory: self.memory().empty(Class::Scratch),
             };
@@ -368,7 +370,11 @@ impl ExecutionContext {
                     length: domain.length,
                 })?,
                 Metric::Breadth => {
-                    let covered = merge(reduction.spans, 0).iter().map(|x| x.len()).sum();
+                    let covered = if request.filter.split {
+                        merge(reduction.spans, 0).iter().map(|x| x.len()).sum()
+                    } else {
+                        reduction.covered
+                    };
                     report(CoverageResult::Breadth {
                         count: reduction.count,
                         covered,
@@ -423,6 +429,8 @@ enum Index<'a> {
 struct Reduction {
     count: usize,
     area: u128,
+    covered: u64,
+    covered_end: u64,
     spans: Vec<Interval>,
     memory: Reservation,
 }
@@ -437,7 +445,12 @@ impl Reduction {
         if let Some(metrics) = options.filter.includes(target, feature) {
             self.count += 1;
             self.area += u128::from(metrics.shared_bases);
-            if matches!(
+            if options.metric == Metric::Breadth && !options.filter.split {
+                if let Some(span) = target.record.interval.intersection(feature.record.interval) {
+                    // Index traversal preserves start order, including after clipping.
+                    self.covered += extend_breadth(span, &mut self.covered_end);
+                }
+            } else if matches!(
                 options.metric,
                 Metric::Breadth | Metric::Histogram | Metric::Positions
             ) {
