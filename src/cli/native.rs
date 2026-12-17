@@ -392,7 +392,10 @@ pub(super) fn index_input(
     let mut memory = args.budget.remaining;
     let mut rows = Vec::new();
     let mut retained = args.memory().empty(Class::Index);
-    for entry in args.configured_reader(&mut decoded, format)? {
+    for entry in args
+        .configured_reader(&mut decoded, format)?
+        .with_reference_bounds(true)
+    {
         if let Entry::Record(row) = entry? {
             charge(&mut memory, &row)?;
             retained.resize(args.budget.remaining - memory)?;
@@ -452,7 +455,10 @@ pub(super) fn bounded_index(args: &Args, input: &str, output: &str) -> Result<()
     ingest.budget.remaining = budget / 4;
     let mut read = |source: &mut dyn Read| -> Result<(), Error> {
         let mut decoded = kira_intervals::formats::decode_text(source, ingest.buffer()?.min(4096))?;
-        for entry in ingest.configured_reader(&mut decoded, format)? {
+        for entry in ingest
+            .configured_reader(&mut decoded, format)?
+            .with_reference_bounds(true)
+        {
             if let Entry::Record(row) = entry? {
                 stages.push(&row)?;
             }

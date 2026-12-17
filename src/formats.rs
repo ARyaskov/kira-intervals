@@ -255,7 +255,7 @@ impl<R: BufRead> IntervalReader<R> {
         self
     }
 
-    /// Check complete VCF spans against known lengths under narrower projections.
+    /// Check known lengths for projected records and the complete original VCF span.
     pub fn with_reference_bounds(mut self, enabled: bool) -> Self {
         self.reference_bounds = enabled;
         self
@@ -408,6 +408,9 @@ impl<R: BufRead> IntervalReader<R> {
                 }
                 if let Some(references) = &self.references {
                     record.contig = references.canonical(record.contig);
+                    if self.reference_bounds {
+                        references.check_bounds(record.contig, record.interval, false)?;
+                    }
                     if self.reference_bounds
                         && self.format == Format::Vcf
                         && self.variant_overlap != VariantOverlap::RecordSpan
