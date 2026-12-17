@@ -56,7 +56,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let input = args.input()?;
     let ordering_path = args.get("-g");
     check_stdin(std::iter::once(input).chain(ordering_path))?;
-    let memory = args.memory()?;
+    let memory = args.budget.remaining;
     let buffer = args.buffer()?.min((memory / (MAX_FAN_IN * 4)).max(2));
     let mut working_memory = memory;
     let order = ordering_path

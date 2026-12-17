@@ -530,6 +530,11 @@ impl PersistentIndex {
         Self::validate(Storage::Mapped(mapping))
     }
 
+    /// Bytes in the validated snapshot, including directory and payloads.
+    pub fn storage_bytes(&self) -> usize {
+        self.storage.as_ref().len()
+    }
+
     pub fn record_count(&self) -> usize {
         self.records
     }

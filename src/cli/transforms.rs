@@ -25,7 +25,7 @@ pub(super) fn genome(args: &Args, path: &str) -> Result<Vec<(String, u64)>, Erro
     let mut seen = BTreeSet::new();
     let mut line = String::new();
     let mut number = 0;
-    let mut remaining = args.memory()?;
+    let mut remaining = args.budget.remaining;
     loop {
         line.clear();
         let bytes = source.by_ref().take(MAX_LINE + 1).read_line(&mut line)?;
@@ -419,7 +419,7 @@ fn sample(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let (reader, _) = args.reader(args.input()?, "--format")?;
     let mut sample: Vec<(u128, Record, usize)> = Vec::new();
     let mut seen = 0u128;
-    let mut remaining = args.memory()?;
+    let mut remaining = args.budget.remaining;
     for entry in reader {
         let record = match entry? {
             Entry::Header(header) => {
@@ -478,9 +478,9 @@ fn randomize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         .enumerate()
         .map(|(id, (name, _))| (name.as_str(), id))
         .collect();
+    let mut remaining = args.budget.after_genome(&genome)?.remaining;
     let mut masks = vec![Vec::new(); genome.len()];
     if let Some(path) = exclusion {
-        let mut remaining = args.memory()?;
         let reader =
             args.configured_reader(open_text(path, args.buffer()?)?, Format::infer(path)?)?;
         for record in records(reader) {
@@ -518,7 +518,7 @@ fn randomize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             Gaps::new(gaps)
         })
         .collect();
-    let mut distributions = Distributions::new((args.memory()? / 8).min(8 * 1024 * 1024));
+    let mut distributions = Distributions::new((remaining / 8).min(8 * 1024 * 1024));
     let mut rng = Random::new(args)?;
     if shuffle {
         let (reader, format) = args.reader(input, "--format")?;

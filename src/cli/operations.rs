@@ -14,14 +14,14 @@ pub(super) fn genome(args: &Args) -> Result<Vec<(String, u64)>, Error> {
     super::transforms::genome(args, args.require("-g")?)
 }
 
-fn load_pair(args: &Args) -> Result<(Reader, Format, Vec<Record>, Format), Error> {
+fn load_pair(args: &Args) -> Result<(Reader, Vec<Record>, MemoryBudget), Error> {
     let a = args.require("-a")?;
     let b = args.require("-b")?;
     check_stdin([a, b])?;
-    let mut memory = args.memory()?;
-    let (b, b_format) = args.load(b, "--b-format", &mut memory)?;
-    let (a, a_format) = args.reader(a, "--a-format")?;
-    Ok((a, a_format, b, b_format))
+    let mut memory = args.budget.remaining;
+    let (b, _) = args.load(b, "--b-format", &mut memory)?;
+    let (a, _) = args.reader(a, "--a-format")?;
+    Ok((a, b, MemoryBudget { remaining: memory }))
 }
 
 struct InputOrder<'a> {
@@ -80,7 +80,11 @@ fn merge_cluster(command: &str, args: &Args, out: Output<'_>) -> Result<(), Erro
     let mut contig = String::new();
     let mut active: [Option<(Interval, u64)>; 3] = [None; 3];
     let mut cluster = 0u64;
-    let mut remaining = args.memory()?;
+    let available = args
+        .budget
+        .after_genome(dictionary.as_deref().unwrap_or_default())?
+        .remaining;
+    let mut remaining = available;
     let mut pending = Vec::new();
     for row in records(reader) {
         let record = row?;
@@ -94,7 +98,7 @@ fn merge_cluster(command: &str, args: &Args, out: Output<'_>) -> Result<(), Erro
                 for span in pending.drain(..) {
                     bed(out, &contig, span)?;
                 }
-                remaining = args.memory()?;
+                remaining = available;
             }
             active = [None; 3];
             contig.clone_from(&record.contig);
@@ -158,7 +162,7 @@ fn complement(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .iter()
         .map(|(name, len)| (name.as_str(), *len))
         .collect();
-    let mut memory = args.memory()?;
+    let mut memory = args.budget.after_genome(&genome)?.remaining;
     let (rows, _) = args.load(args.input()?, "--format", &mut memory)?;
     let mut by_contig: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
     for record in rows {
@@ -203,12 +207,12 @@ fn load_alignment_spans(
     args: &Args,
     path: &str,
     text: bool,
+    memory: &mut usize,
 ) -> Result<(Vec<Record>, Vec<Vec<Interval>>), Error> {
-    let mut memory = args.memory()?;
     let mut rows = Vec::new();
     let mut blocks = Vec::new();
     let use_blocks = args.has("-split") || args.get("--unit") == Some("fragment");
-    super::counting::visit(args, path, text, false, &mut memory, |feature, budget| {
+    super::counting::visit(args, path, text, false, memory, |feature, budget| {
         let row = Record {
             contig: feature.contig.to_owned(),
             interval: feature.span,
@@ -291,13 +295,13 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     if args.has("-sorted") {
         return streaming::targets(args, alignment, text_alignment, by_block, out);
     }
+    let mut budget = args.budget.remaining;
     let (a, a_format, b, blocks) = if alignment {
-        let (rows, blocks) = load_alignment_spans(args, b_path, text_alignment)?;
+        let (rows, blocks) = load_alignment_spans(args, b_path, text_alignment, &mut budget)?;
         let (reader, format) = args.reader(a_path, "--a-format")?;
         (reader, format, rows, blocks)
     } else {
         let (reader, _) = args.reader(b_path, "--b-format")?;
-        let mut budget = args.memory()?;
         let mut rows = Vec::new();
         let mut blocks = Vec::new();
         for item in reader.projected(args.has("-split")) {
@@ -322,19 +326,30 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let index = IntervalIndex::new(&b);
     let filter = Filter::new(args)?;
     let hist = args.has("-hist");
+    let event_cost = if hist || args.has("-d") { 320 } else { 160 };
+    let need_spans = command != "coverage" || !args.has("-counts");
     let mut totals: BTreeMap<usize, u128> = BTreeMap::new();
     let mut grand_length = 0u128;
     for item in a.projected(filter.split) {
         let (row, parts) = item?;
         let query = kira_intervals::blocks::BlockedInterval::new(&row.interval, parts.as_ref());
         let query_blocks = query.parts;
-        let mut hits = Vec::new();
-        index.visit(&row.contig, row.interval, |id, b| hits.push((id, b)));
         let mut count = 0usize;
         let mut spans = Vec::new();
-        for (id, other) in hits {
+        let mut scratch = MemoryBudget { remaining: budget };
+        scratch.reserve(
+            parts
+                .as_ref()
+                .map_or(0, kira_intervals::blocks::Blocks::heap_bytes),
+            "query blocks",
+        )?;
+        let mut status = Ok(());
+        index.visit(&row.contig, row.interval, |id, other| {
+            if status.is_err() {
+                return;
+            }
             if !filter.strand_matches(row.strand, other.strand) {
-                continue;
+                return;
             }
             let other_blocks = if filter.split || fragment {
                 blocks[id].as_slice()
@@ -351,13 +366,21 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     metrics.right_bases,
                 )
             {
-                continue;
+                return;
             }
             count += 1;
-            if command != "coverage" || !args.has("-counts") {
-                spans.extend(block_intersections(query_blocks, other_blocks));
+            if need_spans {
+                for span in block_intersections(query_blocks, other_blocks) {
+                    // Includes vector slack, sorted events, segments and optional zero runs.
+                    status = scratch.reserve(event_cost, "overlap events");
+                    if status.is_err() {
+                        return;
+                    }
+                    spans.push(span);
+                }
             }
-        }
+        });
+        status?;
         if command == "subtract" {
             if args.has("-A") {
                 if count == 0 {
@@ -556,7 +579,7 @@ fn add_coverage(
         .expect("coverage contig was inserted");
     for span in intervals {
         *remaining = remaining
-            .checked_sub(128)
+            .checked_sub(320)
             .ok_or_else(|| invalid("coverage events exceed --memory-limit"))?;
         spans.push(span);
     }
@@ -568,7 +591,7 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
         split_skips: args.has("-split"),
         split_deletions: !args.has("-ignoreD"),
     };
-    let mut remaining = args.memory()?;
+    let mut remaining;
     let mut contigs = BTreeMap::new();
     if let Some(path) = args.get("-ibam") {
         args.one_of(&["-i", "-ibam"])?;
@@ -580,7 +603,7 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
         #[cfg(feature = "alignment")]
         {
             let mut input = super::alignment::alignment_input(path, args)?;
-            let genome = input
+            let genome: Vec<_> = input
                 .header()
                 .reference_sequences()
                 .iter()
@@ -593,6 +616,7 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
                     ))
                 })
                 .collect::<Result<_, Error>>()?;
+            remaining = args.budget.after_genome(&genome)?.remaining;
             while let Some(read) = input.next_mapped()? {
                 add_coverage(
                     &mut contigs,
@@ -614,6 +638,7 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
     }
     check_stdin([args.input()?, args.require("-g")?])?;
     let genome = genome(args)?;
+    remaining = args.budget.after_genome(&genome)?.remaining;
     let bounds: BTreeMap<_, _> = genome
         .iter()
         .map(|(name, len)| (name.as_str(), *len))
@@ -709,7 +734,7 @@ fn window(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let width = args.number("-w", 1000u64)?;
     let left = args.number("-l", width)?;
     let right = args.number("-r", width)?;
-    let (reader, _, b, _) = load_pair(args)?;
+    let (reader, b, _) = load_pair(args)?;
     let index = IntervalIndex::new(&b);
     for row in records(reader) {
         let row = row?;
@@ -826,7 +851,7 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
         return Err(invalid("-names must contain one label per B input"));
     }
     check_stdin(std::iter::once(a).chain(paths.iter().map(String::as_str)))?;
-    let mut memory = args.memory()?;
+    let mut memory = args.budget.remaining;
     let data = paths
         .iter()
         .map(|path| args.load(path, "--b-format", &mut memory))
@@ -886,6 +911,7 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 continue;
             }
         };
+        let mut scratch = MemoryBudget { remaining: memory };
         let mut results = Vec::new();
         for (database, indexes) in indices.iter().enumerate() {
             let mut candidates = Vec::new();
@@ -906,6 +932,16 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 // Keep one winner per rank inside a strand partition when
                 // the requested tie policy selects a single source record.
                 let mut winner: Option<Nearest<'_>> = None;
+                let mut status = Ok(());
+                let mut retain = |candidate| {
+                    if status.is_ok() {
+                        status =
+                            scratch.reserve(4 * size_of::<Nearest<'_>>(), "nearest candidates");
+                        if status.is_ok() {
+                            candidates.push(candidate);
+                        }
+                    }
+                };
                 index.visit_nearest(
                     &row.contig,
                     row.interval,
@@ -921,13 +957,13 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
                             distance: if left != reversed { -signed } else { signed },
                         };
                         if ties == "all" {
-                            candidates.push(hit);
+                            retain(hit);
                         } else {
                             if winner
                                 .as_ref()
                                 .is_some_and(|best| best.rank() != hit.rank())
                             {
-                                candidates.extend(winner.take());
+                                retain(winner.take().unwrap());
                             }
                             if winner.as_ref().is_none_or(|best| {
                                 if ties == "first" {
@@ -941,7 +977,10 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
                         }
                     },
                 );
-                candidates.extend(winner);
+                if let Some(hit) = winner {
+                    retain(hit);
+                }
+                status?;
             }
             if databases == "each" {
                 select_nearest(&mut candidates, limit, ties);
@@ -996,14 +1035,13 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .ok_or_else(|| invalid("-c must be positive"))?;
     let operation = args.get("-o").unwrap_or("sum");
     Aggregate::new(operation)?;
-    let (reader, _, b, _) = load_pair(args)?;
+    let (reader, b, budget) = load_pair(args)?;
     let index = IntervalIndex::new(&b);
     let filter = Filter::new(args)?;
-    let budget = args.memory()?;
     for row in records(reader) {
         let row = row?;
         let mut values = Aggregate::new(operation)?;
-        let mut remaining = budget;
+        let mut remaining = budget.remaining;
         let mut found = false;
         let mut status = Ok(());
         index.visit(&row.contig, row.interval, |_, b| {
@@ -1030,8 +1068,8 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
 }
 
 fn jaccard(args: &Args, out: Output<'_>) -> Result<(), Error> {
-    let (reader, _, b, _) = load_pair(args)?;
-    let mut memory = args.memory()?;
+    let (reader, b, budget) = load_pair(args)?;
+    let mut memory = budget.remaining;
     let mut left: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
     let mut right: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
     for record in records(reader) {

@@ -605,3 +605,63 @@ fn large_groups_use_constant_space_for_simple_statistics() {
         assert!(String::from_utf8_lossy(&failed.stderr).contains("memory-limit"));
     }
 }
+
+#[test]
+fn live_inputs_and_scratch_share_one_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    fs::write(d.join("a.bed"), "a\t1\t2\n".repeat(3)).unwrap();
+    fs::write(d.join("b.bed"), "a\t1\t2\n".repeat(3)).unwrap();
+    let pair = ["-a", "a.bed", "-b", "b.bed", "--memory-limit", "920"];
+    for prefix in [
+        &["jaccard"][..],
+        &["coverage"],
+        &["closest"],
+        &["intersect", "-wa", "-wb", "-sortout"],
+    ] {
+        let args = [prefix, &pair].concat();
+        let failed = run(d, &args);
+        assert!(!failed.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("memory-limit"),
+            "{args:?} {:?}",
+            failed.stderr
+        );
+        assert!(run(d, &args[..args.len() - 2]).status.success());
+    }
+    assert_eq!(
+        output(d, &[&["coverage", "-counts"][..], &pair].concat()),
+        "a\t1\t2\t3\n".repeat(3)
+    );
+    fs::write(d.join("a.bed"), "a\t1\t2\n".repeat(100)).unwrap();
+    fs::write(d.join("b.bed"), "a\t1\t2\n").unwrap();
+    assert_eq!(
+        output(d, &[&["coverage"][..], &pair].concat()),
+        "a\t1\t2\t1\t1\t1\t1.0000000\n".repeat(100)
+    );
+}
+
+#[test]
+fn aliases_and_group_storage_share_the_execution_budget() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    fs::write(d.join("aliases"), "1\ta\n2\tb\n3\tc\n4\td\n").unwrap();
+    fs::write(d.join("data"), "1\t2\n".repeat(45)).unwrap();
+    let args = [
+        "groupby",
+        "-i",
+        "data",
+        "-g",
+        "1",
+        "-c",
+        "2",
+        "-o",
+        "median",
+        "--memory-limit",
+        "1024",
+    ];
+    assert_eq!(output(d, &args), "1\t2\n");
+    let err = run(d, &[&args[..], &["--aliases", "aliases"]].concat());
+    assert!(!err.status.success());
+    assert!(String::from_utf8_lossy(&err.stderr).contains("memory-limit"));
+}

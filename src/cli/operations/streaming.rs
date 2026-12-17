@@ -203,7 +203,10 @@ pub(super) fn targets(
     };
     let mut live = VecDeque::<Target>::new();
     let mut previous: Option<(usize, String, u64)> = None;
-    let mut memory = args.memory()?;
+    let mut memory = args
+        .budget
+        .after_genome(dictionary.as_deref().unwrap_or_default())?
+        .remaining;
     let mut update = |feature: Feature<'_>, budget: &mut usize| -> Result<(), Error> {
         let key = rank(feature.contig)?;
         let start = feature.span.start();
@@ -356,7 +359,6 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
         split_skips: args.has("-split"),
         split_deletions: !args.has("-ignoreD"),
     };
-    let limit = args.memory()?;
     #[cfg(feature = "alignment")]
     let mut binary = None;
     let genome = if let Some(path) = args.get("-ibam") {
@@ -395,6 +397,7 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
         check_stdin([args.input()?, args.require("-g")?])?;
         genome(args)?
     };
+    let limit = args.budget.after_genome(&genome)?.remaining;
     let ids: HashMap<_, _> = genome
         .iter()
         .enumerate()

@@ -321,7 +321,7 @@ pub(super) fn run(
         writeln!(
             out,
             "algorithm\t{selected}\nsimd\t{backend}\nthreads\t1\nmemory_budget_bytes\t{}\na_file_bytes\t{}\nb_databases\t{}\npersistent_index\t{}\nsorted_input_required\t{}",
-            args.memory()?,
+            args.budget.remaining,
             bytes(a_path),
             paths.len(),
             args.get("--index").unwrap_or("none"),
@@ -336,9 +336,12 @@ pub(super) fn run(
     if plan == Plan::External {
         return external_join(args, backend, out);
     }
+    let mut budget = args.budget;
     let contig_order = if args.has("-g") {
+        let genome = super::operations::genome(args)?;
+        budget = budget.after_genome(&genome)?;
         Some(std::sync::Arc::new(
-            super::operations::genome(args)?
+            genome
                 .into_iter()
                 .enumerate()
                 .map(|(index, (name, _))| (name, index))
@@ -348,7 +351,11 @@ pub(super) fn run(
         None
     };
     let (a_reader, a_format) = args.reader(a_path, "--a-format")?;
-    let mut memory = args.memory()?;
+    budget.reserve(
+        paths.len().max(1).saturating_mul(size_of::<usize>()),
+        "count arrays",
+    )?;
+    let mut memory = budget.remaining;
     let mut metadata = Vec::new();
     let mut stored = Vec::new();
     let mut geometry = Vec::new();
@@ -432,6 +439,11 @@ pub(super) fn run(
         .get("--index")
         .map(|path| PersistentIndex::open_with_limit(path, memory))
         .transpose()?;
+    if let Some(index) = &persistent {
+        memory = MemoryBudget { remaining: memory }
+            .after_index(index, args.references.has_aliases())?
+            .remaining;
+    }
     let keys = persistent
         .as_ref()
         .map(|index| IndexKeys::new(args, index))
@@ -504,11 +516,22 @@ pub(super) fn run(
         let cached = |id: usize, pos: usize| geometry[id].get(pos).and_then(Option::as_ref);
         if args.has("-sortout") && plan == Plan::Indexed && mode.wb {
             let mut ordered = Vec::new();
+            let mut scratch = MemoryBudget { remaining: memory };
+            let mut status = Ok(());
             for (database_id, index) in indices.iter().enumerate() {
                 index.visit(&a.contig, a.interval, |record_id, row| {
-                    ordered.push((row.interval, database_id, record_id, row));
+                    if status.is_ok() {
+                        status = scratch.reserve(
+                            2 * size_of::<(Interval, usize, usize, &Record)>(),
+                            "sorted hits",
+                        );
+                        if status.is_ok() {
+                            ordered.push((row.interval, database_id, record_id, row));
+                        }
+                    }
                 });
             }
+            status?;
             ordered.sort_unstable_by_key(|&(interval, database_id, record_id, _)| {
                 (interval, database_id, record_id)
             });
@@ -636,6 +659,7 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
         let file = directory.path().join(format!("{number}.{extension}"));
         let mut sink = std::io::BufWriter::new(std::fs::File::create(&file)?);
         let mut options = Args {
+            budget: args.budget,
             switches: BTreeSet::new(),
             values: BTreeMap::from([
                 ("-i".into(), vec![path.to_owned()]),

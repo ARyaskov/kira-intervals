@@ -20,8 +20,12 @@ cgroup v2 ancestor limits to choose an initial managed budget. Starting
 values are roughly 1 GiB, 3 GiB, 7 GiB and half of installed memory at the
 4, 8, 16 and larger GiB tiers. Other platforms currently use a 1 GiB default.
 `--memory-limit` overrides the CLI estimate. It is a managed budget, not an
-RSS guarantee. Reader buffers, allocation capacity, OS page cache and
-dependency allocations also consume memory.
+RSS guarantee. The CLI determines it once, subtracts aliases, and passes
+the remainder to each command. Simultaneous inputs share the estimate with
+their indexes, projected blocks, active sets, event arrays and retained
+results. Per-query scratch space is reusable after output. Estimates allow
+for typical vector slack. Reader buffers, allocator overhead, page cache,
+thread stacks and dependency allocations can raise actual RSS further.
 
 The sort command spills through `--tmp-dir` under pressure. Indexed text
 processing that cannot fit its managed allocation returns an error.

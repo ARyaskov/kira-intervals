@@ -19,7 +19,8 @@ pub(super) fn rows(
     path: &str,
 ) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {
     let memory = args
-        .memory()?
+        .budget
+        .remaining
         .min(kira_intervals::formats::DEFAULT_MAX_LINE);
     let mut reader = open_text(path, args.buffer()?)?;
     let mut finished = false;
@@ -82,7 +83,7 @@ fn groupby(args: &Args, out: Output<'_>) -> Result<(), Error> {
             "list lengths for -c and -o must match, or one must contain a single entry",
         ));
     }
-    let budget = args.memory()?;
+    let budget = args.budget.remaining;
     let mut remaining = budget;
     let mut key: Vec<String> = Vec::new();
     let mut values = ops
@@ -127,7 +128,9 @@ fn groupby(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 flush_group(&key, &mut values, &ops, out)?;
             }
             key = current.into_iter().map(str::to_owned).collect();
-            remaining = budget.saturating_sub(key.iter().map(String::len).sum());
+            remaining = budget
+                .checked_sub(key.iter().map(|s| s.len() + size_of::<String>()).sum())
+                .ok_or_else(|| invalid("group key exceeds --memory-limit"))?;
         }
         for (&column, values) in columns.iter().zip(&mut values) {
             let field = take_field(&row, column)?;
@@ -170,10 +173,14 @@ fn expand(args: &Args, out: Output<'_>) -> Result<(), Error> {
 }
 
 fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
-    let index = PersistentIndex::open_with_limit(args.require("--index")?, args.memory()?)?;
+    let index = PersistentIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
+    let mut manifest_args = args.clone();
+    manifest_args.budget = args
+        .budget
+        .after_index(&index, args.references.has_aliases())?;
     let keys = IndexKeys::new(args, &index)?;
     let path = args.require("--manifest")?;
-    let mut rows = rows(args, path)?;
+    let mut rows = rows(&manifest_args, path)?;
     if rows.next().transpose()?.as_deref() != Some("kira-intervals-batch\t1") {
         return Err(invalid(
             "expected manifest header kira-intervals-batch<TAB>1",
@@ -304,7 +311,7 @@ pub(super) fn index_input(
         .get("--format")
         .map_or_else(|| Format::infer(path), str::parse)?;
     let mut decoded = kira_intervals::formats::decode_text(&mut tracked, args.buffer()?)?;
-    let mut memory = args.memory()?;
+    let mut memory = args.budget.remaining;
     let mut rows = Vec::new();
     for entry in args.configured_reader(&mut decoded, format)? {
         if let Entry::Record(row) = entry? {

@@ -314,7 +314,7 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
         return Err(invalid("-f must be between zero and one"));
     }
 
-    let mut remaining = args.memory()?;
+    let mut remaining = args.budget.remaining;
     let (regions, format) = args.load(regions_path, "--format", &mut remaining)?;
     let columns = paths.len();
     let count_cells = regions

@@ -11,7 +11,7 @@ pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Err
     let intervals_path = args.require("-bed")?;
     check_stdin([fasta_path, intervals_path])?;
     let execute = |out: Output<'_>| {
-        let mut memory = args.memory()?;
+        let mut memory = args.budget.remaining;
         let (intervals, format) = args.reader(intervals_path, "--format")?;
         let reference = if command != "maskfasta"
             && !args.has("-fullHeader")

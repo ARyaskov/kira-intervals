@@ -129,8 +129,41 @@ fn schema(command: &str) -> Option<Schema> {
     })
 }
 
+/// Remaining managed bytes at an execution boundary. A child stage may
+/// reuse its parent's remainder only after the previous stage has drained.
+#[derive(Clone, Copy, Default)]
+struct MemoryBudget {
+    remaining: usize,
+}
+
+impl MemoryBudget {
+    fn reserve(&mut self, bytes: usize, what: &str) -> Result<(), Error> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| invalid(format!("{what} exceed --memory-limit")))?;
+        Ok(())
+    }
+
+    fn after_genome(mut self, genome: &[(String, u64)]) -> Result<Self, Error> {
+        for (name, _) in genome {
+            self.reserve(128 + name.len() * 2, "genome dictionary entries")?;
+        }
+        Ok(self)
+    }
+
+    fn after_index(mut self, index: &PersistentIndex, aliases: bool) -> Result<Self, Error> {
+        self.reserve(index.storage_bytes(), "index bytes")?;
+        if aliases {
+            self.reserve(index.contig_count().saturating_mul(80), "index aliases")?;
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Clone)]
 struct Args {
+    budget: MemoryBudget,
     switches: BTreeSet<String>,
     values: BTreeMap<String, Vec<String>>,
     references: Arc<ReferenceDictionary>,
@@ -141,6 +174,7 @@ impl Args {
     fn parse(schema: &Schema, raw: Vec<String>) -> Result<Self, Error> {
         let shared = "--format --variant-overlap --memory-limit --buffer-size --threads --columns --aliases --assembly";
         let mut args = Self {
+            budget: MemoryBudget::default(),
             switches: BTreeSet::new(),
             values: BTreeMap::new(),
             references: Arc::default(),
@@ -185,7 +219,9 @@ impl Args {
         if args.get("--threads").is_some_and(|value| value != "1") {
             return Err(invalid("only --threads 1 is supported"));
         }
-        let budget = args.memory()?;
+        args.budget.remaining = args
+            .get("--memory-limit")
+            .map_or_else(default_memory, |value| size(value, "--memory-limit"))?;
         let buffer = args.buffer()?;
         if let Some(columns) = args.get("--columns") {
             let columns = columns
@@ -210,9 +246,11 @@ impl Args {
                 _ => return Err(invalid("--columns expects CONTIG,START,END[,STRAND]")),
             };
         }
-        if let Some(path) = args.get("--aliases") {
+        if let Some(path) = args.get("--aliases").map(str::to_owned) {
             args.references = Arc::new(ReferenceDictionary::new(Arc::new(read_aliases(
-                path, buffer, budget,
+                &path,
+                buffer,
+                &mut args.budget,
             )?))?);
         }
         if args.get("--assembly") == Some("") {
@@ -265,11 +303,6 @@ impl Args {
         })
     }
 
-    fn memory(&self) -> Result<usize, Error> {
-        self.get("--memory-limit")
-            .map_or_else(default_memory, |value| size(value, "--memory-limit"))
-    }
-
     fn buffer(&self) -> Result<usize, Error> {
         let bytes = self
             .get("--buffer-size")
@@ -303,7 +336,8 @@ impl Args {
             .with_variant_overlap(self.get("--variant-overlap").unwrap_or("record").parse()?)
             .with_tsv_columns(self.tsv_columns)
             .with_max_line(
-                self.memory()?
+                self.budget
+                    .remaining
                     .min(kira_intervals::formats::DEFAULT_MAX_LINE),
             );
         Ok(reader.with_references(Arc::clone(&self.references)))
@@ -329,7 +363,7 @@ impl Args {
 fn read_aliases(
     path: &str,
     buffer: usize,
-    mut budget: usize,
+    budget: &mut MemoryBudget,
 ) -> Result<HashMap<String, String>, Error> {
     if matches!(path, "-" | "stdin") {
         return Err(invalid("--aliases requires a separate file"));
@@ -339,7 +373,9 @@ fn read_aliases(
     let mut line = String::new();
     loop {
         line.clear();
-        let bound = budget.min(kira_intervals::formats::DEFAULT_MAX_LINE);
+        let bound = budget
+            .remaining
+            .min(kira_intervals::formats::DEFAULT_MAX_LINE);
         let bytes = (&mut reader).take(bound as u64 + 1).read_line(&mut line)?;
         if bytes == 0 {
             break;
@@ -366,9 +402,7 @@ fn read_aliases(
                 "alias contigs must be nonempty and free of ASCII whitespace",
             ));
         }
-        budget = budget
-            .checked_sub(bytes + 96)
-            .ok_or_else(|| invalid("aliases exceed --memory-limit"))?;
+        budget.reserve(bytes + 96, "aliases")?;
         if aliases
             .insert(source.to_owned(), canonical.to_owned())
             .is_some()
@@ -660,7 +694,10 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             builder.build(output, &records)
         }
         "query" | "inspect" => {
-            let index = PersistentIndex::open_with_limit(args.require("--index")?, args.memory()?)?;
+            let index =
+                PersistentIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
+            args.budget
+                .after_index(&index, args.references.has_aliases())?;
             let keys = IndexKeys::new(args, &index)?;
             if command == "inspect" {
                 if let Some(source) = args.get("--verify-source") {

@@ -33,7 +33,7 @@ pub(super) fn pairs(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let mut rows = Vec::new();
     let mut endpoints = Vec::new();
     let mut keys = Vec::new();
-    let mut memory = args.memory()?;
+    let mut memory = args.budget.remaining;
     for row in pair_rows(args, b)? {
         let row = row?;
         memory = memory
@@ -115,7 +115,7 @@ struct Model {
 pub(super) fn transcripts(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let reader = args.configured_reader(open_text(args.input()?, args.buffer()?)?, Format::Gff)?;
     let mut models = BTreeMap::<String, Model>::new();
-    let mut memory = args.memory()?;
+    let mut memory = args.budget.remaining;
     for row in records(reader) {
         let row = row?;
         let mut f = row.payload.split('\t');

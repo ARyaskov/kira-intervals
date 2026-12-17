@@ -53,7 +53,7 @@ pub(super) fn combine(
     let mut mask = vec![0u64; paths.len().div_ceil(64)];
     let mut values = vec![None; paths.len()];
     let mut count = 0usize;
-    let budget = args.memory()? / paths.len();
+    let budget = args.budget.after_genome(&genome)?.remaining / paths.len();
     for (id, path) in paths.iter().enumerate() {
         let mut previous = None;
         let indices = &indices;
