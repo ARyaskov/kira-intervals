@@ -247,7 +247,10 @@ fn load_alignment_spans(
     Ok((rows, blocks))
 }
 
+mod report;
 mod streaming;
+use kira_intervals::execution::{CoverageRequest, CoverageResult, Metric, Plan};
+use report::report_ratio;
 
 /// A bin owns its charge until the histogram is consumed or dropped.
 struct Histogram {
@@ -317,11 +320,11 @@ fn endpoint_counts(args: &Args, alignment: bool, text: bool, out: Output<'_>) ->
     if args.threads == 1 {
         return a.visit_views(|entry| {
             if let EntryView::Record(row) = entry {
-                writeln!(
+                report::write(
                     out,
-                    "{}\t{}",
                     row.payload,
-                    index.count(row.contig, row.interval)
+                    CoverageResult::Count(index.count(row.contig, row.interval)),
+                    false,
                 )?;
             }
             Ok(())
@@ -334,13 +337,12 @@ fn endpoint_counts(args: &Args, alignment: bool, text: bool, out: Output<'_>) ->
         records(a),
         |row| (row.payload.capacity() + row.contig.capacity(), 0),
         |row, out, _| {
-            writeln!(
+            report::write(
                 out,
-                "{}\t{}",
-                row.payload,
-                index.count(&row.contig, row.interval)
-            )?;
-            Ok(())
+                &row.payload,
+                CoverageResult::Count(index.count(&row.contig, row.interval)),
+                false,
+            )
         },
         out,
     )
@@ -404,16 +406,35 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     {
         return Err(invalid("alignment filters require SAM, BAM or CRAM input"));
     }
-    if args.has("-sorted") {
-        return streaming::targets(args, alignment, text_alignment, by_block, out);
-    }
     let fragment = args.get("--unit") == Some("fragment");
-    if command == "coverage"
-        && args.has("-counts")
-        && !fragment
-        && !["-s", "-S", "-split"].iter().any(|flag| args.has(flag))
-    {
-        return endpoint_counts(args, alignment, text_alignment, out);
+    let precise = args.has("--high-precision");
+    let request = CoverageRequest {
+        metric: if args.has("-counts") {
+            Metric::Count
+        } else if args.has("-mean") {
+            Metric::Mean
+        } else if args.has("-d") {
+            Metric::Positions
+        } else if args.has("-hist") {
+            Metric::Histogram
+        } else {
+            Metric::Breadth
+        },
+        split: args.has("-split"),
+        block_denominator: by_block,
+        fragment,
+        sorted: args.has("-sorted"),
+        stranded: args.has("-s") || args.has("-S"),
+    };
+    if command == "coverage" {
+        match request.plan()? {
+            Plan::Sweep => {
+                return streaming::targets(args, alignment, text_alignment, request, out);
+            }
+            Plan::Endpoint => return endpoint_counts(args, alignment, text_alignment, out),
+            Plan::Indexed => {}
+            _ => unreachable!("coverage has no external or persistent inputs"),
+        }
     }
     let mut budget = args.budget.remaining;
     let (a, a_format, b, blocks) = if alignment {
@@ -446,9 +467,9 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let _index = args.retained(budget)?;
     let index = Feature::index(&b, args.threads);
     let filter = Filter::new(args)?;
-    let hist = args.has("-hist");
-    let depth = hist || args.has("-d");
-    let mean = args.has("-mean");
+    let hist = request.metric == Metric::Histogram;
+    let depth = hist || request.metric == Metric::Positions;
+    let mean = request.metric == Metric::Mean;
     let breadth_only = command == "coverage" && !depth && !mean && !args.has("-counts");
     let ordered_breadth = breadth_only && !filter.split && !fragment;
     let event_cost: usize = if depth { 320 } else { 48 };
@@ -594,25 +615,16 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 }
                 return Ok(());
             }
-            if args.has("-counts") {
-                writeln!(out, "{}\t{count}", row.payload)?;
-                return Ok(());
+            if request.metric == Metric::Count {
+                return report::write(out, &row.payload, CoverageResult::Count(count), precise);
             }
-            let span_length = if by_block {
-                query_blocks.iter().map(|b| b.len()).sum()
-            } else {
-                row.interval.len()
-            };
+            let domain = request.domain(&row.interval, parts.as_ref());
+            let span_length = domain.length;
             if depth {
                 let segments = coverage(spans);
                 let mut per_feature = Histogram::new(args.memory());
                 let runs = with_zeros(row.interval, &segments)?;
-                let domains = if by_block {
-                    query_blocks
-                } else {
-                    std::slice::from_ref(&row.interval)
-                };
-                let mut remaining = domains;
+                let mut remaining = domain.parts;
                 for (run, depth) in runs {
                     // Walk both sorted partitions once. Keep genomic offsets for -d.
                     while let Some(&domain) = remaining.first() {
@@ -629,11 +641,14 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                             per_feature.add(depth, part.len().into())?;
                         } else {
                             for position in part.start()..part.end() {
-                                writeln!(
+                                report::write(
                                     out,
-                                    "{}\t{}\t{depth}",
-                                    row.payload,
-                                    position - row.interval.start() + 1
+                                    &row.payload,
+                                    CoverageResult::Position {
+                                        offset: position - row.interval.start() + 1,
+                                        depth,
+                                    },
+                                    precise,
                                 )?;
                             }
                         }
@@ -646,38 +661,41 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     *total_length += u128::from(span_length);
                     for (depth, bases) in per_feature.bins {
                         totals.add(depth, bases)?;
-                        writeln!(
+                        report::write(
                             out,
-                            "{}\t{depth}\t{bases}\t{span_length}\t{:.7}",
-                            row.payload,
-                            coverage_ratio(
+                            &row.payload,
+                            CoverageResult::Bin {
+                                depth,
                                 bases,
-                                u128::from(span_length),
-                                args.has("--high-precision")
-                            )
+                                length: span_length.into(),
+                            },
+                            precise,
                         )?;
                     }
                 }
-            } else if args.has("-mean") {
-                writeln!(
+            } else if mean {
+                report::write(
                     out,
-                    "{}\t{:.7}",
-                    row.payload,
-                    coverage_ratio(area, u128::from(span_length), args.has("--high-precision"))
+                    &row.payload,
+                    CoverageResult::Mean {
+                        area,
+                        length: span_length,
+                    },
+                    precise,
                 )?;
             } else {
                 if !ordered_breadth {
                     breadth = merge(spans, 0).iter().map(|s| s.len()).sum();
                 }
-                writeln!(
+                report::write(
                     out,
-                    "{}\t{count}\t{breadth}\t{span_length}\t{:.7}",
-                    row.payload,
-                    coverage_ratio(
-                        u128::from(breadth),
-                        u128::from(span_length),
-                        args.has("--high-precision")
-                    )
+                    &row.payload,
+                    CoverageResult::Breadth {
+                        count,
+                        covered: breadth,
+                        length: span_length,
+                    },
+                    precise,
                 )?;
             }
             Ok(())
@@ -686,88 +704,19 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     )?;
     if hist {
         for (depth, bases) in summary.bins {
-            writeln!(
+            report::write(
                 out,
-                "all\t{depth}\t{bases}\t{grand_length}\t{:.7}",
-                coverage_ratio(bases, grand_length, args.has("--high-precision"))
+                "all",
+                CoverageResult::Bin {
+                    depth,
+                    bases,
+                    length: grand_length,
+                },
+                precise,
             )?;
         }
     }
     Ok(())
-}
-
-fn ratio(numerator: u128, denominator: u128) -> f64 {
-    if denominator == 0 {
-        0.0
-    } else {
-        numerator as f64 / denominator as f64
-    }
-}
-
-// Only round to single precision at the BEDTools output boundary.
-fn display_ratio(numerator: u128, denominator: u128) -> f32 {
-    ratio(numerator, denominator) as f32
-}
-
-struct CoverageRatio {
-    numerator: u128,
-    denominator: u128,
-    high_precision: bool,
-}
-
-impl std::fmt::Display for CoverageRatio {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.high_precision {
-            formatter.write_str(&super::numeric::decimal_ratio(
-                self.numerator,
-                self.denominator,
-            ))
-        } else {
-            std::fmt::Display::fmt(&display_ratio(self.numerator, self.denominator), formatter)
-        }
-    }
-}
-
-fn coverage_ratio(numerator: u128, denominator: u128, high_precision: bool) -> CoverageRatio {
-    CoverageRatio {
-        numerator,
-        denominator,
-        high_precision,
-    }
-}
-
-#[test]
-fn ratios_keep_precision_above_the_single_precision_integer_range() {
-    assert!(ratio(16_777_217, 16_777_216) > 1.);
-    assert_eq!(ratio(0, 0), 0.);
-}
-
-// The reference uses C++ defaultfloat with six significant digits here.
-fn report_ratio(numerator: u128, denominator: u128, high_precision: bool) -> String {
-    if high_precision {
-        return super::numeric::decimal_ratio(numerator, denominator);
-    }
-    let value = display_ratio(numerator, denominator);
-    if value == 0.0 {
-        return "0".to_owned();
-    }
-    let scientific = format!("{value:.5e}");
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("scientific format contains an exponent");
-    let exponent: i32 = exponent.parse().expect("scientific exponent is an integer");
-    if (-4..6).contains(&exponent) {
-        let precision = (5 - exponent) as usize;
-        format!("{value:.precision$}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_owned()
-    } else {
-        format!(
-            "{}e{exponent:+03}",
-            mantissa.trim_end_matches('0').trim_end_matches('.')
-        )
-    }
 }
 
 fn with_zeros(

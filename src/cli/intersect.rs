@@ -81,41 +81,24 @@ impl Filter {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Plan {
-    Indexed,
-    Endpoint,
-    Sweep,
-    Persistent,
-    External,
-}
+use kira_intervals::execution::{JoinRequest, Plan};
 
 fn plan(args: &Args) -> Result<Plan, Error> {
-    let count = args.has("-c") || args.has("-C") || args.has("-u") || args.has("-v");
-    let eligible = count
-        && !["-s", "-S", "-split", "-f", "-F", "-r", "-e"]
-            .iter()
-            .any(|name| args.has(name));
-    let persistent = args.has("--index");
     let sorted = args.has("-sorted");
     if args.has("-g") && !sorted && args.get("--algorithm") != Some("external") {
         return Err(invalid(
             "intersect -g requires -sorted or --algorithm external",
         ));
     }
-    match args.get("--algorithm").unwrap_or("auto") {
-        "auto" if persistent => Ok(Plan::Persistent),
-        "auto" if sorted => Ok(Plan::Sweep),
-        "auto" if eligible => Ok(Plan::Endpoint),
-        "auto" | "indexed" if !sorted && !persistent => Ok(Plan::Indexed),
-        "indexed" if persistent && !sorted => Ok(Plan::Persistent),
-        "endpoint" if eligible && !persistent && !sorted => Ok(Plan::Endpoint),
-        "sweep" if sorted && !persistent => Ok(Plan::Sweep),
-        "external" if !persistent && !sorted => Ok(Plan::External),
-        algorithm => Err(invalid(format!(
-            "algorithm {algorithm:?} is incompatible with these options"
-        ))),
+    JoinRequest {
+        sorted,
+        persistent: args.has("--index"),
+        summary_only: ["-c", "-C", "-u", "-v"].iter().any(|key| args.has(key)),
+        filtered: ["-s", "-S", "-split", "-f", "-F", "-r", "-e"]
+            .iter()
+            .any(|key| args.has(key)),
     }
+    .plan(args.get("--algorithm").unwrap_or("auto"))
 }
 
 type Sweep = SweepJoin<Box<dyn Iterator<Item = Result<Projected, Error>>>>;

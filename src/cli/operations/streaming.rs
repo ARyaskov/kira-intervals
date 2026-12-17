@@ -104,7 +104,7 @@ impl Target {
 }
 
 struct Report {
-    by_block: bool,
+    request: CoverageRequest,
     hist: bool,
     positions: bool,
     counts: bool,
@@ -123,7 +123,7 @@ impl Report {
         before: Option<u64>,
     ) -> Result<(), Error> {
         let (row, parts) = &target.feature;
-        let query = BlockedInterval::new(&row.interval, parts.as_ref().filter(|_| self.by_block));
+        let query = self.request.domain(&row.interval, parts.as_ref());
         let mut emit = |start: u64, end: u64, depth: usize| -> Result<(), Error> {
             let first = query.parts.partition_point(|block| block.end() <= start);
             for block in query.parts[first..]
@@ -131,11 +131,14 @@ impl Report {
                 .take_while(|block| block.start() < end)
             {
                 for pos in start.max(block.start())..end.min(block.end()) {
-                    writeln!(
+                    report::write(
                         out,
-                        "{}\t{}\t{depth}",
-                        row.payload,
-                        pos - row.interval.start() + 1
+                        &row.payload,
+                        CoverageResult::Position {
+                            offset: pos - row.interval.start() + 1,
+                            depth,
+                        },
+                        self.high_precision,
                     )?;
                 }
             }
@@ -150,16 +153,25 @@ impl Report {
 
     fn finish(&mut self, out: Output<'_>, mut target: Target) -> Result<(), Error> {
         let (row, parts) = &target.feature;
-        let query = BlockedInterval::new(&row.interval, parts.as_ref().filter(|_| self.by_block));
+        let query = self.request.domain(&row.interval, parts.as_ref());
         let len = query.length;
         let name = &row.payload;
         if self.counts {
-            writeln!(out, "{name}\t{}", target.count)?;
-        } else if self.mean {
-            writeln!(
+            report::write(
                 out,
-                "{name}\t{:.7}",
-                coverage_ratio(target.area, len.into(), self.high_precision)
+                name,
+                CoverageResult::Count(target.count),
+                self.high_precision,
+            )?;
+        } else if self.mean {
+            report::write(
+                out,
+                name,
+                CoverageResult::Mean {
+                    area: target.area,
+                    length: len,
+                },
+                self.high_precision,
             )?;
         } else if self.positions {
             self.positions_until(out, &mut target, None)?;
@@ -173,19 +185,27 @@ impl Report {
                 self.length += u128::from(len);
                 for (depth, bases) in target.histogram.bins {
                     self.totals.add(depth, bases)?;
-                    writeln!(
+                    report::write(
                         out,
-                        "{name}\t{depth}\t{bases}\t{len}\t{:.7}",
-                        coverage_ratio(bases, len.into(), self.high_precision)
+                        name,
+                        CoverageResult::Bin {
+                            depth,
+                            bases,
+                            length: len.into(),
+                        },
+                        self.high_precision,
                     )?;
                 }
             } else {
-                writeln!(
+                report::write(
                     out,
-                    "{name}\t{}\t{}\t{len}\t{:.7}",
-                    target.count,
-                    target.breadth,
-                    coverage_ratio(target.breadth.into(), len.into(), self.high_precision)
+                    name,
+                    CoverageResult::Breadth {
+                        count: target.count,
+                        covered: target.breadth,
+                        length: len,
+                    },
+                    self.high_precision,
                 )?;
             }
         }
@@ -270,14 +290,9 @@ pub(super) fn targets(
     args: &Args,
     alignment: bool,
     text: bool,
-    by_block: bool,
+    request: CoverageRequest,
     out: Output<'_>,
 ) -> Result<(), Error> {
-    if args.get("--unit") == Some("fragment") {
-        return Err(invalid(
-            "fragment grouping requires the indexed coverage path; omit -sorted",
-        ));
-    }
     let a = args.require("-a")?;
     let b = args.require("-b")?;
     check_stdin([a, b].into_iter().chain(args.get("-g")))?;
@@ -302,11 +317,11 @@ pub(super) fn targets(
     });
     let mut next = rows.next().transpose()?;
     let mut report = Report {
-        by_block,
-        hist: args.has("-hist"),
-        positions: args.has("-d"),
-        counts: args.has("-counts"),
-        mean: args.has("-mean"),
+        request,
+        hist: request.metric == Metric::Histogram,
+        positions: request.metric == Metric::Positions,
+        counts: request.metric == Metric::Count,
+        mean: request.metric == Metric::Mean,
         high_precision: args.has("--high-precision"),
         totals: Histogram::new(args.memory()),
         pool: args.memory().clone(),
@@ -450,11 +465,15 @@ pub(super) fn targets(
         report.finish(out, Target::new(pair?, 0, args.memory())?)?;
     }
     for (depth, bases) in report.totals.bins {
-        writeln!(
+        report::write(
             out,
-            "all\t{depth}\t{bases}\t{}\t{:.7}",
-            report.length,
-            coverage_ratio(bases, report.length, report.high_precision)
+            "all",
+            CoverageResult::Bin {
+                depth,
+                bases,
+                length: report.length,
+            },
+            report.high_precision,
         )?;
     }
     Ok(())
