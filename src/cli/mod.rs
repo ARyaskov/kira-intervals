@@ -128,7 +128,8 @@ fn schema(command: &str) -> Option<Schema> {
         ),
         "query" => ("--index --region", "--bed --sectioned", ""),
         "inspect" => ("--index --verify-source", "--sectioned", ""),
-        "validate" | "stats" => ("-i --input", "", ""),
+        "validate" => ("-i --input", "--strict", ""),
+        "stats" => ("-i --input", "", ""),
         "convert" => ("-i --input --to --ends", "-split", ""),
         _ => return None,
     };
@@ -795,6 +796,9 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 },
                 |format| format == "bedpe",
             );
+            if bedpe && args.has("--strict") {
+                return Err(invalid("--strict requires VCF input"));
+            }
             if bedpe {
                 return native::bedpe(command, args, out);
             }
@@ -802,6 +806,10 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 return Err(invalid("--ends is for BEDPE input"));
             }
             let (reader, format) = args.reader(input, "--format")?;
+            if args.has("--strict") && format != Format::Vcf {
+                return Err(invalid("--strict requires VCF input"));
+            }
+            let reader = reader.with_strict_vcf(args.has("--strict"));
             let to = args.get("--to").unwrap_or("bed");
             if command == "convert" && to != "bed" {
                 return Err(invalid("convert supports only --to bed"));

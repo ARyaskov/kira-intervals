@@ -32,6 +32,7 @@ enum Allele<'a> {
     Structural,
     Insertion,
     Breakend { before_anchor: bool },
+    LegacyBnd,
     ReferenceBlock,
     Missing,
     OtherSymbol,
@@ -44,25 +45,65 @@ fn allele(text: &str) -> Result<Allele<'_>, Error> {
     if matches!(text, "." | "*") {
         return Ok(Allele::Missing);
     }
+    if is_sequence(text) {
+        return Ok(Allele::Sequence(text.as_bytes()));
+    }
     if let Some(symbol) = text
         .strip_prefix('<')
         .and_then(|value| value.strip_suffix('>'))
+        .filter(|value| valid_identifier(value))
     {
         return Ok(match symbol.split(':').next().unwrap_or("") {
             "DEL" | "DUP" | "INV" | "CNV" => Allele::Structural,
             "INS" => Allele::Insertion,
+            "BND" => Allele::LegacyBnd,
             _ => Allele::OtherSymbol,
         });
     }
     if text.contains(['[', ']']) || text.starts_with('.') || text.ends_with('.') {
-        return Ok(Allele::Breakend {
-            before_anchor: text.starts_with(['[', ']', '.']),
-        });
-    }
-    if is_sequence(text) {
-        return Ok(Allele::Sequence(text.as_bytes()));
+        return breakend(text);
     }
     Err(invalid(format!("invalid VCF ALT allele {text:?}")))
+}
+
+fn valid_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ','))
+}
+
+fn breakend(text: &str) -> Result<Allele<'_>, Error> {
+    let invalid_bnd = || invalid(format!("invalid VCF breakend ALT {text:?}"));
+    let before_anchor = if let Some(at) = text.find(['[', ']']) {
+        let (prefix, mate) = text.split_at(at);
+        let bracket = mate.as_bytes()[0] as char;
+        let (locus, suffix) = mate[1..].split_once(bracket).ok_or_else(invalid_bnd)?;
+        let (contig, position) = locus.rsplit_once(':').ok_or_else(invalid_bnd)?;
+        let contig = contig
+            .strip_prefix('<')
+            .and_then(|name| name.strip_suffix('>'))
+            .unwrap_or(contig);
+        // Remote telomeres may use position zero. Only syntax is checked
+        // because the remote contig's length need not be declared locally.
+        if !valid_identifier(contig) || contig.contains(['[', ']']) || number(position).is_err() {
+            return Err(invalid_bnd());
+        }
+        if prefix.is_empty() && is_sequence(suffix) {
+            true
+        } else if suffix.is_empty() && is_sequence(prefix) {
+            false
+        } else {
+            return Err(invalid_bnd());
+        }
+    } else if text.strip_prefix('.').is_some_and(is_sequence) {
+        true
+    } else if text.strip_suffix('.').is_some_and(is_sequence) {
+        false
+    } else {
+        return Err(invalid_bnd());
+    };
+    Ok(Allele::Breakend { before_anchor })
 }
 
 fn is_sequence(text: &str) -> bool {
@@ -79,20 +120,28 @@ fn add(start: u64, length: u64) -> Result<u64, Error> {
 }
 
 fn geometric_info(info: &str) -> Result<(Option<u64>, Option<&str>), Error> {
+    if info == "." {
+        return Ok((None, None));
+    }
     let mut end = None;
     let mut lengths = None;
     for field in info.split(';') {
-        if let Some(value) = field.strip_prefix("END=") {
-            if end.replace(value).is_some() {
-                return Err(invalid("duplicate VCF INFO/END"));
-            }
-        } else if let Some(value) = field.strip_prefix("SVLEN=")
-            && lengths.replace(value).is_some()
-        {
-            return Err(invalid("duplicate VCF INFO/SVLEN"));
+        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+        let slot = match key {
+            "END" => &mut end,
+            "SVLEN" => &mut lengths,
+            _ => continue,
+        };
+        if slot.replace(value).is_some() {
+            return Err(invalid(format!("duplicate VCF INFO/{key}")));
         }
     }
-    let end = end.filter(|value| *value != ".").map(number).transpose()?;
+    let end = end
+        .filter(|value| *value != ".")
+        .map(|value| {
+            number(value).map_err(|_| invalid(format!("invalid VCF INFO/END value {value:?}")))
+        })
+        .transpose()?;
     Ok((end, lengths.filter(|value| *value != ".")))
 }
 
@@ -181,11 +230,19 @@ fn combine_affected(mut spans: Vec<Interval>, fallback: u64) -> Result<Interval,
     Ok(span)
 }
 
-pub(super) fn interval(
-    line: &str,
-    mode: VariantOverlap,
-    version: Option<&str>,
-) -> Result<Interval, Error> {
+#[derive(Default)]
+pub(super) struct Options<'a> {
+    pub mode: VariantOverlap,
+    pub version: Option<&'a str>,
+    pub strict: bool,
+}
+
+pub(super) fn interval(line: &str, options: Options<'_>) -> Result<Interval, Error> {
+    let Options {
+        mode,
+        version,
+        strict,
+    } = options;
     let mut fields = line.split('\t').skip(1);
     let position = number(fields.next().ok_or_else(|| invalid("missing VCF POS"))?)?;
     let start = position
@@ -195,27 +252,29 @@ pub(super) fn interval(
     if !is_sequence(reference) {
         return Err(invalid("VCF REF must contain only A, C, G, T, or N"));
     }
-    if mode == VariantOverlap::Position {
-        return Interval::new(start, position);
-    }
     let alternate = fields.next().ok_or_else(|| invalid("missing VCF ALT"))?;
     let info = fields.nth(2).ok_or_else(|| invalid("missing VCF INFO"))?;
     let (legacy_end, lengths) = geometric_info(info)?;
-    let new_version = version
-        .and_then(|value| value.strip_prefix("VCFv4."))
-        .and_then(|value| value.parse::<u32>().ok())
-        .is_some_and(|minor| minor >= 5);
-    let alternate_count = alternate.split(',').count();
+    let project_span = mode != VariantOverlap::Position || strict;
+    let new_version = project_span
+        && version
+            .and_then(|value| value.strip_prefix("VCFv4."))
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some_and(|minor| minor >= 5);
     let mut lengths = lengths.map(|text| text.split(','));
     if lengths
         .as_ref()
-        .is_some_and(|values| values.clone().count() != alternate_count)
+        .is_some_and(|values| values.clone().count() != alternate.split(',').count())
     {
         return Err(invalid(
             "VCF INFO/SVLEN must supply one value per ALT allele",
         ));
     }
-    let mut end = add(start, reference.len() as u64)?;
+    let mut end = if project_span {
+        add(start, reference.len() as u64)?
+    } else {
+        position
+    };
     let mut affected = Vec::new();
     let mut missing_structural = 0;
     let mut allows_legacy_end = false;
@@ -230,6 +289,15 @@ pub(super) fn interval(
             .map(length)
             .transpose()?
             .flatten();
+        if text == "." && alternate != "." {
+            return Err(invalid("VCF ALT cannot mix missing and alternate alleles"));
+        }
+        if strict && new_version {
+            validate_modern_allele(&projected, svlen)?;
+        }
+        if !project_span {
+            continue;
+        }
         let span = match projected {
             Allele::Sequence(sequence) => {
                 if mode == VariantOverlap::AffectedBases
@@ -265,7 +333,7 @@ pub(super) fn interval(
                 reference_block = true;
                 None
             }
-            Allele::OtherSymbol => {
+            Allele::OtherSymbol | Allele::LegacyBnd => {
                 unknown_symbol = true;
                 None
             }
@@ -278,14 +346,18 @@ pub(super) fn interval(
             affected.push(span);
         }
     }
+    let block_len = sample_block_length(fields)?;
+    if !project_span {
+        return Interval::new(start, position);
+    }
+    if strict && new_version && block_len.is_some() && !reference_block {
+        return Err(invalid(
+            "VCF FORMAT/LEN requires a reference-block ALT allele",
+        ));
+    }
     let mut unresolved_reference_block = false;
     if reference_block {
-        let block_len = if new_version || version.is_none() {
-            sample_block_length(fields)?
-        } else {
-            None
-        };
-        if let Some(length) = block_len {
+        if let Some(length) = block_len.filter(|_| new_version || version.is_none()) {
             end = end.max(add(start, length)?);
         } else {
             allows_legacy_end = true;
@@ -297,7 +369,12 @@ pub(super) fn interval(
             "VCF structural allele needs nonzero INFO/SVLEN or an extending INFO/END",
         ));
     }
-    if let Some(stop) = legacy_end.filter(|_| has_non_breakend) {
+    if strict && missing_structural > 1 {
+        return Err(invalid(
+            "VCF INFO/END cannot determine multiple missing SVLEN values",
+        ));
+    }
+    if let Some(stop) = legacy_end.filter(|_| has_non_breakend || (strict && new_version)) {
         if stop < position {
             return Err(invalid("VCF INFO/END is before POS"));
         }
@@ -313,7 +390,9 @@ pub(super) fn interval(
         }
         end = end.max(stop);
     }
-    if mode == VariantOverlap::AffectedBases {
+    if mode == VariantOverlap::Position {
+        Interval::new(start, position)
+    } else if mode == VariantOverlap::AffectedBases {
         if unknown_symbol {
             return Err(invalid(
                 "cannot infer affected bases for an unknown VCF symbolic allele",
@@ -322,5 +401,22 @@ pub(super) fn interval(
         combine_affected(affected, start)
     } else {
         Interval::new(start, end)
+    }
+}
+
+fn validate_modern_allele(allele: &Allele<'_>, svlen: Option<u64>) -> Result<(), Error> {
+    match allele {
+        Allele::LegacyBnd => Err(invalid("VCF 4.5 breakend ALT requires breakend notation")),
+        Allele::Structural | Allele::Insertion if svlen == Some(0) => Err(invalid(
+            "VCF INFO/SVLEN must be nonzero for a symbolic structural allele",
+        )),
+        Allele::Insertion if svlen.is_none() => Err(invalid(
+            "VCF symbolic INS needs INFO/SVLEN to specify its length",
+        )),
+        Allele::Structural | Allele::Insertion => Ok(()),
+        _ if svlen.is_some() => Err(invalid(
+            "VCF INFO/SVLEN requires a symbolic structural ALT allele",
+        )),
+        _ => Ok(()),
     }
 }

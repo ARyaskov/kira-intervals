@@ -187,6 +187,7 @@ pub struct IntervalReader<R> {
     sam_body_started: bool,
     variant_overlap: VariantOverlap,
     vcf_version: Option<String>,
+    strict_vcf: bool,
     finished: bool,
     capture: bool,
     blocks: Option<Blocks>,
@@ -209,6 +210,7 @@ impl<R: BufRead> IntervalReader<R> {
             sam_body_started: false,
             variant_overlap: VariantOverlap::default(),
             vcf_version: None,
+            strict_vcf: false,
             finished: false,
             capture: false,
             blocks: None,
@@ -243,6 +245,12 @@ impl<R: BufRead> IntervalReader<R> {
     /// Choose the reference projection for VCF entries only.
     pub fn with_variant_overlap(mut self, mode: VariantOverlap) -> Self {
         self.variant_overlap = mode;
+        self
+    }
+
+    /// Check VCF geometry field consistency even for POS-only projection.
+    pub fn with_strict_vcf(mut self, strict: bool) -> Self {
+        self.strict_vcf = strict;
         self
     }
 
@@ -351,8 +359,11 @@ impl<R: BufRead> IntervalReader<R> {
                 line,
                 self.format,
                 self.tsv_columns,
-                self.variant_overlap,
-                self.vcf_version.as_deref(),
+                variant::Options {
+                    mode: self.variant_overlap,
+                    version: self.vcf_version.as_deref(),
+                    strict: self.strict_vcf,
+                },
                 self.capture.then_some(&mut self.blocks),
                 Some(&self.sam_references),
             )? {
@@ -455,8 +466,7 @@ pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error>
         line,
         format,
         TsvColumns::default(),
-        VariantOverlap::default(),
-        None,
+        variant::Options::default(),
         None,
         None,
     )
@@ -467,8 +477,7 @@ fn parse_with_columns<'a>(
     line: &'a str,
     format: Format,
     tsv_columns: TsvColumns,
-    mode: VariantOverlap,
-    version: Option<&str>,
+    variant: variant::Options<'_>,
     geometry: Option<&mut Option<Blocks>>,
     sam_references: Option<&HashMap<String, ReferenceBounds>>,
 ) -> Result<Option<RecordView<'a>>, Error> {
@@ -555,7 +564,7 @@ fn parse_with_columns<'a>(
         ),
         Format::Vcf => (
             columns[0],
-            variant::interval(line, mode, version)?,
+            variant::interval(line, variant)?,
             Strand::Unknown,
         ),
         Format::Sam => {
