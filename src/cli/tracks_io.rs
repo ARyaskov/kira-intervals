@@ -347,10 +347,41 @@ pub(super) fn fetch(args: &Args, out: Output<'_>) -> Result<(), Error> {
     if args.has("--project") && args.has("-header") {
         return Err(invalid("--project and -header cannot be combined"));
     }
+    args.one_of(&["--variant-index", "--build-variant-index"])?;
+    let variant_index = args.has("--variant-index") || args.has("--build-variant-index");
+    if variant_index && (!variant || backend == "external") {
+        return Err(invalid(
+            "variant extent indexes require the native VCF or BCF backend",
+        ));
+    }
+    #[cfg(not(feature = "alignment"))]
+    if variant_index {
+        return Err(invalid(
+            "variant extent indexes require the alignment feature",
+        ));
+    }
+    #[cfg(feature = "alignment")]
+    if let Some(target) = args.get("--build-variant-index") {
+        if [
+            "--region",
+            "--regions",
+            "--coordinates",
+            "--project",
+            "-header",
+        ]
+        .iter()
+        .any(|key| args.has(key))
+        {
+            return Err(invalid(
+                "building a variant extent index does not take query or output options",
+            ));
+        }
+        return indexed::build_variant_index(args, path, &kind, target);
+    }
     let (regions, _held) = read_regions(args)?;
     let batch = args.has("--regions");
     let explicit_native = backend == "native";
-    if explicit_native || (backend == "auto" && (batch || args.has("--project"))) {
+    if explicit_native || (backend == "auto" && (batch || args.has("--project") || variant_index)) {
         #[cfg(feature = "alignment")]
         if alignment || variant {
             return indexed::fetch(args, path, &kind, &regions, out);

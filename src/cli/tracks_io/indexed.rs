@@ -1,6 +1,7 @@
 //! Local HTS query sessions with bounded gaps between batched regions.
 
 use super::*;
+mod extent_index;
 use noodles_core::Region;
 use noodles_sam::{self as sam, alignment::io::Write as _};
 use noodles_vcf::{self as vcf, variant::io::Write as _};
@@ -184,11 +185,7 @@ impl<'a, 'b> VariantOutput<'a, 'b> {
                 .then(|| args.get("--variant-overlap").unwrap_or("record").parse())
                 .transpose()?,
             names: &args.references,
-            version: format!(
-                "VCFv{}.{}",
-                header.file_format().major(),
-                header.file_format().minor()
-            ),
+            version: version(header),
             line: Vec::new(),
             out,
         };
@@ -211,28 +208,111 @@ impl<'a, 'b> VariantOutput<'a, 'b> {
         let Some(spans) = regions.get(name) else {
             return Ok(());
         };
-        self.line.clear();
-        vcf::io::Writer::new(&mut self.line).write_variant_record(self.header, record)?;
-        let raw = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
-        let line = std::str::from_utf8(raw).map_err(|_| invalid("invalid UTF-8 in variant"))?;
-        let extent = kira_intervals::formats::project_vcf(
-            line,
+        let extent = project(
+            record,
+            self.header,
             VariantOverlap::RecordSpan,
-            Some(&self.version),
+            &self.version,
         )?;
         let selected = batch.map_or_else(
-            || overlap_any(spans, extent.interval),
-            |batch| batch.selects(extent.interval.start(), extent.interval.end()),
+            || overlap_any(spans, extent),
+            |batch| batch.selects(extent.start(), extent.end()),
         );
         if selected {
             if let Some(mode) = self.mode {
-                write_projected_variant(self.out, self.names, line, mode, Some(&self.version))?;
+                let projected = if mode == VariantOverlap::RecordSpan {
+                    extent
+                } else {
+                    project(record, self.header, mode, &self.version)?
+                };
+                bed(self.out, self.names.canonical(name), projected)?;
             } else {
-                self.out.write_all(&self.line)?;
+                vcf::io::Writer::new(&mut *self.out).write_variant_record(self.header, record)?;
             }
         }
         Ok(())
     }
+}
+
+fn project(
+    record: &dyn vcf::variant::Record,
+    header: &vcf::Header,
+    mode: VariantOverlap,
+    version: &str,
+) -> Result<Interval, Error> {
+    kira_intervals::formats::project_variant_record(header, record, mode, version).or_else(|_| {
+        let mut line = Vec::new();
+        vcf::io::Writer::new(&mut line).write_variant_record(header, record)?;
+        let raw = std::str::from_utf8(line.strip_suffix(b"\n").unwrap_or(&line))
+            .map_err(|_| invalid("invalid UTF-8 in variant"))?;
+        Ok(kira_intervals::formats::project_vcf(raw, mode, Some(version))?.interval)
+    })
+}
+
+fn version(header: &vcf::Header) -> String {
+    format!(
+        "VCFv{}.{}",
+        header.file_format().major(),
+        header.file_format().minor()
+    )
+}
+
+macro_rules! build_extents {
+    ($args:expr, $reader:expr, $record:ty, $target:expr) => {{
+        let header = $reader.read_header()?;
+        let version = version(&header);
+        let mut index = extent_index::Builder::new($args, $target, $reader.get_ref().get_ref())?;
+        let mut record = <$record>::default();
+        loop {
+            let offset = u64::from($reader.get_ref().virtual_position());
+            if $reader.read_record(&mut record)? == 0 {
+                break;
+            }
+            let name = vcf::variant::Record::reference_sequence_name(&record, &header)?;
+            let geometry = project(&record, &header, VariantOverlap::RecordSpan, &version)?;
+            index.push(name, offset, geometry)?;
+        }
+        index.finish($target, $reader.get_ref().get_ref())
+    }};
+}
+
+pub(super) fn build_variant_index(
+    args: &Args,
+    path: &str,
+    kind: &str,
+    target: &str,
+) -> Result<(), Error> {
+    if kind == "bcf" {
+        let mut reader =
+            noodles_bcf::io::indexed_reader::Builder::default().build_from_path(path)?;
+        build_extents!(args, reader, noodles_bcf::Record, target)
+    } else {
+        let mut reader = vcf::io::indexed_reader::Builder::default().build_from_path(path)?;
+        build_extents!(args, reader, vcf::Record, target)
+    }
+}
+
+macro_rules! fetch_extents {
+    ($args:expr, $reader:expr, $record:ty, $regions:expr, $writer:expr) => {
+        if let Some(index) = $args
+            .get("--variant-index")
+            .and_then(|path| extent_index::Index::open($args, path, $reader.get_ref().get_ref()))
+        {
+            let mut record = <$record>::default();
+            for block in index.matching(&$regions) {
+                if u64::from($reader.get_ref().virtual_position()) != block.offset {
+                    $reader.get_mut().seek(block.offset.into())?;
+                }
+                for _ in 0..block.count {
+                    if $reader.read_record(&mut record)? == 0 {
+                        return Err(invalid("unexpected end of indexed variant block"));
+                    }
+                    $writer.write(&record, &$regions, None)?;
+                }
+            }
+            return Ok(());
+        }
+    };
 }
 
 fn variants(
@@ -253,6 +333,7 @@ fn variants(
             .map(|(name, data)| (name.as_str(), data.length().map(|length| length as u64)));
         let (regions, _resolved) = resolve_regions(args, regions, declared)?;
         let mut writer = VariantOutput::new(args, &header, out)?;
+        fetch_extents!(args, reader, noodles_bcf::Record, regions, writer);
         if variant_requires_scan(&writer.version) || header.infos().contains_key("SVLEN") {
             for record in reader.records() {
                 writer.write(&record?, &regions, None)?;
@@ -294,6 +375,7 @@ fn variants(
             resolve_regions(args, regions, declared)?
         };
         let mut writer = VariantOutput::new(args, &header, out)?;
+        fetch_extents!(args, reader, vcf::Record, regions, writer);
         if variant_requires_scan(&writer.version) || header.infos().contains_key("SVLEN") {
             for record in reader.records() {
                 writer.write(&record?, &regions, None)?;

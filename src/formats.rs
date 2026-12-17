@@ -2,6 +2,8 @@
 
 pub(crate) mod sam_tags;
 mod variant;
+#[cfg(feature = "alignment")]
+pub use variant::project_variant_record;
 pub use variant::{RemoteBreakend, VariantOverlap, vcf_remote_breakend};
 
 use crate::blocks::{Blocks, Projected};

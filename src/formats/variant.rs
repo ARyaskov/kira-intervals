@@ -271,38 +271,81 @@ pub(super) struct Options<'a> {
 }
 
 pub(super) fn interval(line: &str, options: Options<'_>) -> Result<Interval, Error> {
+    let mut fields = line.split('\t').skip(1);
+    let position = number(fields.next().ok_or_else(|| invalid("missing VCF POS"))?)?;
+    let reference = fields.nth(1).ok_or_else(|| invalid("missing VCF REF"))?;
+    let alternate = fields.next().ok_or_else(|| invalid("missing VCF ALT"))?;
+    let info = fields.nth(2).ok_or_else(|| invalid("missing VCF INFO"))?;
+    let (legacy_end, lengths) = geometric_info(info)?;
+    let mut lengths = lengths.map(|text| text.split(','));
+    let alt = alternate.split(',');
+    let multiple = alternate.contains(',');
+    if lengths
+        .as_ref()
+        .is_some_and(|values| values.clone().count() != alt.clone().count())
+    {
+        return Err(invalid(
+            "VCF INFO/SVLEN must supply one value per ALT allele",
+        ));
+    }
+    let alleles = alt.map(|text| {
+        let svlen = lengths
+            .as_mut()
+            .and_then(Iterator::next)
+            .map(length)
+            .transpose()?
+            .flatten();
+        Ok((text, svlen))
+    });
+    project(
+        Fields {
+            position,
+            reference,
+            legacy_end,
+            multiple,
+        },
+        alleles,
+        || sample_block_length(fields),
+        options,
+    )
+}
+
+struct Fields<'a> {
+    position: u64,
+    reference: &'a str,
+    legacy_end: Option<u64>,
+    multiple: bool,
+}
+
+fn project<'a>(
+    fields: Fields<'_>,
+    alleles: impl Iterator<Item = Result<(&'a str, Option<u64>), Error>>,
+    block_length: impl FnOnce() -> Result<Option<u64>, Error>,
+    options: Options<'_>,
+) -> Result<Interval, Error> {
     let Options {
         mode,
         version,
         strict,
     } = options;
-    let mut fields = line.split('\t').skip(1);
-    let position = number(fields.next().ok_or_else(|| invalid("missing VCF POS"))?)?;
+    let Fields {
+        position,
+        reference,
+        legacy_end,
+        multiple,
+    } = fields;
     let start = position
         .checked_sub(1)
         .ok_or_else(|| invalid("VCF POS must be positive"))?;
-    let reference = fields.nth(1).ok_or_else(|| invalid("missing VCF REF"))?;
     if !is_sequence(reference) {
         return Err(invalid("VCF REF must contain only A, C, G, T, or N"));
     }
-    let alternate = fields.next().ok_or_else(|| invalid("missing VCF ALT"))?;
-    let info = fields.nth(2).ok_or_else(|| invalid("missing VCF INFO"))?;
-    let (legacy_end, lengths) = geometric_info(info)?;
     let project_span = mode != VariantOverlap::Position || strict;
     let new_version = project_span
         && version
             .and_then(|value| value.strip_prefix("VCFv4."))
             .and_then(|value| value.parse::<u32>().ok())
             .is_some_and(|minor| minor >= 5);
-    let mut lengths = lengths.map(|text| text.split(','));
-    if lengths
-        .as_ref()
-        .is_some_and(|values| values.clone().count() != alternate.split(',').count())
-    {
-        return Err(invalid(
-            "VCF INFO/SVLEN must supply one value per ALT allele",
-        ));
-    }
     let mut end = if project_span {
         add(start, reference.len() as u64)?
     } else {
@@ -314,15 +357,10 @@ pub(super) fn interval(line: &str, options: Options<'_>) -> Result<Interval, Err
     let mut reference_block = false;
     let mut unknown_symbol = false;
     let mut has_non_breakend = false;
-    for text in alternate.split(',') {
+    for item in alleles {
+        let (text, svlen) = item?;
         let projected = allele(text)?;
-        let svlen = lengths
-            .as_mut()
-            .and_then(Iterator::next)
-            .map(length)
-            .transpose()?
-            .flatten();
-        if text == "." && alternate != "." {
+        if text == "." && multiple {
             return Err(invalid("VCF ALT cannot mix missing and alternate alleles"));
         }
         if strict && new_version {
@@ -379,7 +417,7 @@ pub(super) fn interval(line: &str, options: Options<'_>) -> Result<Interval, Err
             affected.push(span);
         }
     }
-    let block_len = sample_block_length(fields)?;
+    let block_len = block_length()?;
     if !project_span {
         return Interval::new(start, position);
     }
@@ -452,4 +490,125 @@ fn validate_modern_allele(allele: &Allele<'_>, svlen: Option<u64>) -> Result<(),
         )),
         _ => Ok(()),
     }
+}
+
+/// Compute an interval from a typed variant record without writing a VCF row.
+#[cfg(feature = "alignment")]
+pub fn project_variant_record(
+    header: &noodles_vcf::Header,
+    record: &dyn noodles_vcf::variant::Record,
+    mode: VariantOverlap,
+    version: &str,
+) -> Result<Interval, Error> {
+    use noodles_vcf::variant::record::{
+        info::field::{Value, value::Array},
+        samples::series::Value as SampleValue,
+    };
+    let position = record
+        .variant_start()
+        .transpose()?
+        .map_or(0, |position| position.get() as u64);
+    let ref_bytes = record
+        .reference_bases()
+        .iter()
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let reference = std::str::from_utf8(&ref_bytes).map_err(|_| invalid("invalid VCF REF"))?;
+    let alts = record.alternate_bases();
+    let info = record.info();
+    let (mut legacy_end, mut lengths) = (None, None);
+    for item in info.iter(header) {
+        let (key, value) = item?;
+        match key {
+            "END" if legacy_end.is_some() => return Err(invalid("duplicate VCF INFO/END")),
+            "END" => {
+                legacy_end = Some(match value {
+                    None => None,
+                    Some(Value::Integer(value)) => {
+                        Some(u64::try_from(value).map_err(|_| invalid("invalid VCF INFO/END"))?)
+                    }
+                    _ => return Err(invalid("invalid VCF INFO/END")),
+                })
+            }
+            "SVLEN" if lengths.is_some() => return Err(invalid("duplicate VCF INFO/SVLEN")),
+            "SVLEN" => {
+                lengths = Some(match value {
+                    None => None,
+                    Some(Value::Integer(value)) => {
+                        Some(vec![Some(u64::from(value.unsigned_abs()))])
+                    }
+                    Some(Value::Array(Array::Integer(values))) => Some(
+                        values
+                            .iter()
+                            .map(|item| {
+                                item.map(|value| value.map(|value| u64::from(value.unsigned_abs())))
+                            })
+                            .collect::<std::io::Result<Vec<_>>>()?,
+                    ),
+                    _ => return Err(invalid("invalid VCF INFO/SVLEN")),
+                })
+            }
+            _ => {}
+        }
+    }
+    let lengths = lengths.flatten();
+    if lengths
+        .as_ref()
+        .is_some_and(|values| values.len() != alts.len().max(1))
+    {
+        return Err(invalid(
+            "VCF INFO/SVLEN must supply one value per ALT allele",
+        ));
+    }
+    let missing = alts.is_empty();
+    let alleles = alts
+        .iter()
+        .chain(missing.then_some(Ok(None)))
+        .enumerate()
+        .map(|(i, item)| {
+            Ok((
+                item?.unwrap_or("."),
+                lengths.as_ref().and_then(|values| values[i]),
+            ))
+        });
+    project(
+        Fields {
+            position,
+            reference,
+            legacy_end: legacy_end.flatten(),
+            multiple: alts.len() > 1,
+        },
+        alleles,
+        || {
+            let samples = record.samples()?;
+            let mut keys = samples.column_names(header);
+            let mut found = false;
+            keys.try_for_each(|key| {
+                if key? == "LEN" && std::mem::replace(&mut found, true) {
+                    return Err(invalid("duplicate VCF FORMAT/LEN"));
+                }
+                Ok(())
+            })?;
+            if !found {
+                return Ok(None);
+            }
+            let mut length = None;
+            if let Some(series) = samples.select(header, "LEN").transpose()? {
+                for item in series.iter(header) {
+                    match item? {
+                        None => {}
+                        Some(SampleValue::Integer(value)) if value > 0 => {
+                            length = length.max(Some(value as u64));
+                        }
+                        _ => return Err(invalid("VCF FORMAT/LEN must be a positive integer")),
+                    }
+                }
+            }
+            Ok(length)
+        },
+        Options {
+            mode,
+            version: Some(version),
+            strict: false,
+        },
+    )
 }
