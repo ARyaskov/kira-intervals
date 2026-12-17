@@ -146,7 +146,7 @@ pub(super) fn decode(header: &[u8], format: Format) -> Result<Projection, Error>
         previous = name;
     }
     if header[104] == 2 {
-        read_identities(&mut bytes, None)?;
+        read_identities(&mut bytes, |_| Ok(()))?;
     }
     if bytes.len() >= 8 || bytes.iter().any(|&byte| byte != 0) {
         return Err(invalid("invalid projection padding"));
@@ -160,7 +160,10 @@ pub(super) fn decode(header: &[u8], format: Format) -> Result<Projection, Error>
     })
 }
 
-fn read_identities(bytes: &mut &[u8], refs: Option<&ReferenceDictionary>) -> Result<(), Error> {
+fn read_identities(
+    bytes: &mut &[u8],
+    mut visit: impl FnMut([&str; 4]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let err = || invalid("invalid reference identity table");
     let size = |bytes: &mut &[u8]| {
         let (prefix, tail) = bytes.split_at_checked(8).ok_or_else(err)?;
@@ -191,15 +194,7 @@ fn read_identities(bytes: &mut &[u8], refs: Option<&ReferenceDictionary>) -> Res
             return Err(err());
         }
         previous = name;
-        if let Some(refs) = refs {
-            refs.declare_sequence(
-                name,
-                None,
-                Some(assembly),
-                (!md5.is_empty()).then_some(md5),
-                (!topology.is_empty()).then_some(topology),
-            )?;
-        }
+        visit(fields)?;
     }
     Ok(())
 }
@@ -207,12 +202,29 @@ fn read_identities(bytes: &mut &[u8], refs: Option<&ReferenceDictionary>) -> Res
 impl PersistentIndex {
     /// Register per-contig declarations when the index carries identity metadata.
     pub fn register_identities(&self, refs: &ReferenceDictionary) -> Result<(), Error> {
+        self.visit_reference_identities(|[name, assembly, md5, topology]| {
+            refs.declare_sequence(
+                name,
+                None,
+                Some(assembly),
+                (!md5.is_empty()).then_some(md5),
+                (!topology.is_empty()).then_some(topology),
+            )
+        })
+    }
+
+    /// Visit stored contig, assembly, MD5 and topology declarations, in name order.
+    /// Empty fields are unknown. This does not verify the underlying sequence.
+    pub fn visit_reference_identities(
+        &self,
+        visit: impl FnMut([&str; 4]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if let Some(policy) = self.projection().filter(|p| p.version == 2) {
             let mut bytes = &self.storage.as_ref()[FIXED..self.layout.directory];
             for _ in 0..policy.length_count {
                 next_length(&mut bytes)?;
             }
-            read_identities(&mut bytes, Some(refs))?;
+            read_identities(&mut bytes, visit)?;
         }
         Ok(())
     }

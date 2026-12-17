@@ -151,7 +151,11 @@ fn schema(command: &str) -> Option<Schema> {
         ),
         "query" => ("--index --region", "--bed --sectioned", ""),
         "inspect" => ("--index --verify-source", "--sectioned", ""),
-        "validate" => ("-i --input -g --check-ref --breakends", "--strict", ""),
+        "validate" => (
+            "-i --input -g --check-ref --breakends --verify-reference",
+            "--strict --identity-report",
+            "",
+        ),
         "stats" => ("-i --input", "", ""),
         "convert" => ("-i --input --to --ends", "-split", ""),
         _ => return None,
@@ -982,6 +986,14 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             Ok(())
         }
         "validate" | "stats" | "convert" => {
+            if (args.has("--verify-reference") || args.has("--identity-report"))
+                && !args.has("--check-ref")
+            {
+                return Err(invalid(
+                    "--verify-reference and --identity-report require --check-ref",
+                ));
+            }
+
             let input = args.input()?;
             let bedpe = args.get("--format").map_or_else(
                 || {
@@ -1094,6 +1106,17 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             })?;
             if let Some(validation) = breakends {
                 validation.finish()?;
+            }
+            if args.has("--identity-report") {
+                let manifest = if args.has("--verify-reference") {
+                    "verified"
+                } else {
+                    "unchecked"
+                };
+                writeln!(
+                    out,
+                    "reference_manifest_crc32\t{manifest}\nref_records_matched\t{count}\nreference_bases_checked\tREF-only"
+                )?;
             }
             if command == "stats" {
                 writeln!(out, "records\t{count}\nspan_bases\t{bases}")?;

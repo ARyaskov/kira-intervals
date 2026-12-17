@@ -13,26 +13,7 @@ pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Err
     let execute = |out: Output<'_>| {
         let mut memory = args.budget.remaining;
         let (intervals, format) = args.reader(intervals_path, "--format")?;
-        let manifest = args.get("--verify-reference");
-        let reference = if command != "maskfasta"
-            && !args.has("-fullHeader")
-            && !matches!(fasta_path, "-" | "stdin")
-            && Path::new(&format!("{fasta_path}.fai")).try_exists()?
-        {
-            faidx::open(fasta_path, &args.references, &mut memory, manifest)?
-        } else {
-            if manifest.is_some() {
-                return Err(invalid(
-                    "--verify-reference requires indexed FASTA without -fullHeader",
-                ));
-            }
-            Reference::read(
-                open_text(fasta_path, args.buffer()?)?,
-                args.has("-fullHeader"),
-                &args.references,
-                &mut memory,
-            )?
-        };
+        let reference = Reference::open(args, fasta_path, &mut memory, command != "maskfasta")?;
         match command {
             "getfasta" => getfasta(args, reference, intervals, format, out),
             "maskfasta" => maskfasta(args, reference, intervals, memory, out),
@@ -90,6 +71,29 @@ struct Reference {
 }
 
 impl Reference {
+    fn open(args: &Args, path: &str, memory: &mut usize, indexed: bool) -> Result<Self, Error> {
+        let manifest = args.get("--verify-reference");
+        let full_header = args.has("-fullHeader");
+        if indexed
+            && !full_header
+            && !matches!(path, "-" | "stdin")
+            && Path::new(&format!("{path}.fai")).try_exists()?
+        {
+            return faidx::open(path, &args.references, memory, manifest);
+        }
+        if manifest.is_some() {
+            return Err(invalid(
+                "--verify-reference requires indexed FASTA without -fullHeader",
+            ));
+        }
+        Self::read(
+            open_text(path, args.buffer()?)?,
+            full_header,
+            &args.references,
+            memory,
+        )
+    }
+
     fn read(
         mut input: impl BufRead,
         full_header: bool,
@@ -608,17 +612,7 @@ impl VariantReference {
     pub(super) fn open(args: &Args, path: &str) -> Result<Self, Error> {
         let initial = args.memory().available();
         let mut memory = initial;
-        let source =
-            if !matches!(path, "-" | "stdin") && Path::new(&format!("{path}.fai")).try_exists()? {
-                faidx::open(path, &args.references, &mut memory, None)?
-            } else {
-                Reference::read(
-                    open_text(path, args.buffer()?)?,
-                    false,
-                    &args.references,
-                    &mut memory,
-                )?
-            };
+        let source = Reference::open(args, path, &mut memory, true)?;
         Ok(Self {
             source,
             _charge: args.memory().reserve(Class::Index, initial - memory)?,

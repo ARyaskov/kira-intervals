@@ -119,5 +119,12 @@ pub(super) fn describe(index: &PersistentIndex, out: Output<'_>) -> Result<(), E
     for (name, length) in index.reference_lengths() {
         writeln!(out, "reference_length\t{name}\t{length}")?;
     }
+    index.visit_reference_identities(|[name, assembly, md5, topology]| {
+        writeln!(
+            out,
+            "reference_identity\t{name}\t{assembly}\t{md5}\t{topology}\tdeclared"
+        )?;
+        Ok(())
+    })?;
     Ok(())
 }
