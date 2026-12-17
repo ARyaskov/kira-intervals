@@ -5,6 +5,8 @@ use kira_intervals::{
     formats::parse_bedpe,
 };
 
+mod hierarchy;
+
 fn pair_rows<'a>(
     args: &'a Args,
     path: &'a str,
@@ -165,6 +167,13 @@ struct Model {
 }
 
 pub(super) fn transcripts(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    if args.has("--model")
+        || args.has("--annotation-format")
+        || args.has("--missing-parent")
+        || Format::infer(args.input()?).is_ok_and(|format| format == Format::Gtf)
+    {
+        return hierarchy::run(args, out);
+    }
     let reader = args.configured_reader(open_text(args.input()?, args.buffer()?)?, Format::Gff)?;
     let mut models = BTreeMap::<String, Model>::new();
     let mut memory = args.budget.remaining;

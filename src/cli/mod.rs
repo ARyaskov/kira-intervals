@@ -57,7 +57,7 @@ fn schema(command: &str) -> Option<Schema> {
     let (values, switches, lists) = match command {
         "fetch" => ("-i --region --coordinates --reference", "-header", ""),
         "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
-        "transcripts" => ("-i", "", ""),
+        "transcripts" => ("-i --annotation-format --model --missing-parent", "", ""),
         "intersect" | "explain" => (
             "-a -f -F -g --index --algorithm --tmp-dir --a-format --b-format --reference --b-fields",
             "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --explain",
