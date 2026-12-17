@@ -78,12 +78,12 @@ fn schema(command: &str) -> Option<Schema> {
             "",
         ),
         "coverage" => (
-            "-a -b --a-format --b-format --reference -q --missing-mapq --unit --denominator -g",
+            "-a -b --a-format --b-format --reference -q --missing-mapq --unit --denominator -g --fragment-order --tmp-dir",
             "-counts -mean -d -hist -sorted -s -S -split -p --primary-only --exclude-secondary --exclude-supplementary --exclude-duplicates --exclude-qcfail",
             "",
         ),
         "genomecov" => (
-            "-i -g -ibam --reference",
+            "-i -g -ibam --reference --unit --fragment-order --tmp-dir",
             "-bg -bga -d -dz -split -ignoreD -sorted",
             "",
         ),
@@ -117,7 +117,7 @@ fn schema(command: &str) -> Option<Schema> {
         "bamtobed" => ("-i --reference", "-split -splitD -bed12 -cigar", ""),
         "bedtobam" => ("-i -g -mapq", "-bed12 -ubam", ""),
         "multicov" => (
-            "-bed -q -f --reference --unit --missing-mapq",
+            "-bed -q -f --reference --unit --missing-mapq --fragment-order --tmp-dir",
             "-split -s -S -r -D -F -p --bedtools --primary-only --exclude-secondary --exclude-supplementary",
             "-bams",
         ),
@@ -278,6 +278,9 @@ impl Args {
         }
         if args.get("--assembly") == Some("") {
             return Err(invalid("empty assembly label"));
+        }
+        if args.has("--fragment-order") && args.get("--unit") != Some("fragment") {
+            return Err(invalid("--fragment-order requires --unit fragment"));
         }
         args.references.declare("", None, args.get("--assembly"))?;
         Ok(args)
@@ -618,6 +621,17 @@ pub fn run(
         return Ok(());
     }
     let args = Args::parse(&schema, raw)?;
+    if matches!(command.as_str(), "coverage" | "genomecov" | "multicov")
+        && args.has("--tmp-dir")
+        && !matches!(
+            args.get("--fragment-order"),
+            Some("external" | "coordinate")
+        )
+    {
+        return Err(invalid(
+            "--tmp-dir requires external or coordinate fragment grouping",
+        ));
+    }
     let start = std::time::Instant::now();
     let diagnostics = !args.has("--quiet")
         && (args.has("--stats")

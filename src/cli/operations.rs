@@ -663,6 +663,23 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
                 })
                 .collect::<Result<_, Error>>()?;
             remaining = args.budget.after_genome(&genome)?.remaining;
+            if args.has("--unit") {
+                counting::visit_with_policy(
+                    args,
+                    counting::Source::Binary(&mut input),
+                    &mut remaining,
+                    policy,
+                    |feature, memory| {
+                        add_coverage(
+                            &mut contigs,
+                            memory,
+                            feature.contig,
+                            feature.blocks.iter().copied(),
+                        )
+                    },
+                )?;
+                return Ok((genome, contigs, remaining));
+            }
             while let Some(read) = input.next_mapped()? {
                 add_coverage(
                     &mut contigs,
@@ -689,6 +706,24 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
         .iter()
         .map(|(name, len)| (name.as_str(), *len))
         .collect();
+    if args.has("--unit") {
+        counting::visit_with_policy(
+            args,
+            counting::Source::Sam(args.input()?),
+            &mut remaining,
+            policy,
+            |feature, memory| {
+                validate_bounds(&bounds, feature.contig, feature.span)?;
+                add_coverage(
+                    &mut contigs,
+                    memory,
+                    feature.contig,
+                    feature.blocks.iter().copied(),
+                )
+            },
+        )?;
+        return Ok((genome, contigs, remaining));
+    }
     let (reader, format) = args.reader(args.input()?, "--format")?;
     if args.has("-ignoreD") && format != Format::Sam {
         return Err(invalid("-ignoreD requires alignment input"));
@@ -724,6 +759,11 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
 fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     args.one_of(&["-bg", "-bga", "-d", "-dz"])?;
     if args.has("-sorted") {
+        if args.has("--unit") {
+            return Err(invalid(
+                "genomecov --unit requires grouping before depth calculation; omit -sorted",
+            ));
+        }
         return streaming::genome_depth(args, out);
     }
     let (genome, mut contigs, remaining) = genomecov_input(args)?;
