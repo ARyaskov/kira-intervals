@@ -62,3 +62,13 @@ transcript. Anonymous CDS parts are checked together within their parent
 model. Conflicting phase values on identical spans fail validation. A
 recognized RefSeq translation exception permits overlapping segments and
 phase shifts across one- or two-base gaps.
+
+## Sequence regions
+
+GFF3 readers enforce both endpoints of each `##sequence-region` declaration.
+Declare each region once in the header. Use an `Is_circular=true` landmark
+spanning the whole sequence before any of its origin-crossing features.
+Circular features may start within the sequence and cover at most one full
+traversal. Interval operations retain the unrolled GFF3 coordinate system.
+For overlaps across the origin, project wrapped features into two intervals
+relative to the same landmark before performing linear interval operations.

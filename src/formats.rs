@@ -174,6 +174,12 @@ pub enum EntryView<'a> {
     Record(RecordView<'a>),
 }
 
+#[derive(Default)]
+struct AnnotationRegion {
+    declared: Option<Interval>,
+    circular_length: Option<u64>,
+}
+
 /// Iterates over validated records and original header lines in source order.
 pub struct IntervalReader<R> {
     source: R,
@@ -187,6 +193,8 @@ pub struct IntervalReader<R> {
     references: Option<Arc<crate::reference::ReferenceDictionary>>,
     declared: std::collections::HashSet<String>,
     sam_references: HashMap<String, ReferenceBounds>,
+    annotation_regions: HashMap<String, AnnotationRegion>,
+    annotation_body_started: bool,
     sam_body_started: bool,
     sam_read_groups: std::collections::HashSet<String>,
     header_memory: Option<crate::memory::Reservation>,
@@ -213,6 +221,8 @@ impl<R: BufRead> IntervalReader<R> {
             references: None,
             declared: Default::default(),
             sam_references: HashMap::new(),
+            annotation_regions: HashMap::new(),
+            annotation_body_started: false,
             sam_body_started: false,
             sam_read_groups: Default::default(),
             header_memory: None,
@@ -330,6 +340,59 @@ impl<R: BufRead> IntervalReader<R> {
             if self.format == Format::Gff && line == "##FASTA" {
                 return Ok(None);
             }
+            if self.format == Format::Gff
+                && let Some(rest) = line.strip_prefix("##sequence-region")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                if self.annotation_body_started {
+                    return Err(invalid(
+                        "GFF3 sequence-region declaration after feature data",
+                    ));
+                }
+                let mut fields = rest.split_whitespace();
+                let name = fields
+                    .next()
+                    .ok_or_else(|| invalid("missing GFF3 sequence-region ID"))?;
+                let start = fields
+                    .next()
+                    .ok_or_else(|| invalid("missing GFF3 sequence-region start"))?;
+                let end = fields
+                    .next()
+                    .ok_or_else(|| invalid("missing GFF3 sequence-region end"))?;
+                if fields.next().is_some() {
+                    return Err(invalid(
+                        "GFF3 sequence-region requires exactly three fields",
+                    ));
+                }
+                let span = Interval::from_inclusive(number(start)?, number(end)?)?;
+                let name = if let Some(dictionary) = &self.references {
+                    dictionary.canonical(name)
+                } else {
+                    self.aliases
+                        .as_ref()
+                        .and_then(|aliases| aliases.get(name))
+                        .map_or(name, String::as_str)
+                };
+                if let Some(dictionary) = &self.references {
+                    dictionary.check_bounds(name, span, false)?;
+                }
+                if let Some(memory) = &mut self.header_memory {
+                    memory.grow(112 + name.len())?;
+                }
+                if self
+                    .annotation_regions
+                    .insert(
+                        name.to_owned(),
+                        AnnotationRegion {
+                            declared: Some(span),
+                            circular_length: None,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(invalid(format!("duplicate GFF3 sequence-region {name:?}")));
+                }
+            }
             if self.format == Format::Vcf
                 && let Some(version) = line.strip_prefix("##fileformat=")
             {
@@ -390,6 +453,7 @@ impl<R: BufRead> IntervalReader<R> {
                 return Ok(Some(project(EntryView::Header(line))));
             }
             self.sam_body_started |= self.format == Format::Sam;
+            self.annotation_body_started |= self.format == Format::Gff;
             if let Some(mut record) = parse_with_columns(
                 line,
                 self.format,
@@ -410,7 +474,7 @@ impl<R: BufRead> IntervalReader<R> {
                 }
                 if let Some(references) = &self.references {
                     record.contig = references.canonical(record.contig);
-                    if self.reference_bounds {
+                    if self.reference_bounds && self.format != Format::Gff {
                         references.check_bounds(record.contig, record.interval, false)?;
                     }
                     if self.reference_bounds
@@ -434,6 +498,66 @@ impl<R: BufRead> IntervalReader<R> {
                     .and_then(|aliases| aliases.get(record.contig))
                 {
                     record.contig = name;
+                }
+                if self.format == Format::Gff {
+                    let name = record.contig;
+                    let span = record.interval;
+                    if line.rsplit_once('\t').is_some_and(|(_, attrs)| {
+                        attrs.contains("Is_circular=")
+                            && attrs.split(';').any(|attr| attr == "Is_circular=true")
+                    }) {
+                        if span.start() != 0 {
+                            return Err(invalid(
+                                "GFF3 circular landmark must start at position one",
+                            ));
+                        }
+                        if !self.annotation_regions.contains_key(name)
+                            && let Some(memory) = &mut self.header_memory
+                        {
+                            memory.grow(112 + name.len())?;
+                        }
+                        let region = self.annotation_regions.entry(name.to_owned()).or_default();
+                        if region.declared.is_some_and(|declared| declared != span)
+                            || region
+                                .circular_length
+                                .replace(span.end())
+                                .is_some_and(|prior| prior != span.end())
+                        {
+                            return Err(invalid(
+                                "conflicting GFF3 circular landmark and sequence-region bounds",
+                            ));
+                        }
+                        if let Some(dictionary) = &self.references {
+                            dictionary.declare_sequence(
+                                name,
+                                Some(span.end()),
+                                None,
+                                None,
+                                Some("circular"),
+                            )?;
+                        }
+                    }
+                    let region = self.annotation_regions.get(name);
+                    if let Some(length) = region.and_then(|region| region.circular_length) {
+                        if span.start() >= length || span.len() > length {
+                            return Err(invalid(
+                                "GFF3 feature exceeds one circular reference traversal",
+                            ));
+                        }
+                    } else {
+                        if let Some(bounds) = region.and_then(|region| region.declared)
+                            && (span.start() < bounds.start() || span.end() > bounds.end())
+                        {
+                            return Err(invalid(format!(
+                                "GFF3 feature lies outside sequence-region {name:?}"
+                            )));
+                        }
+                        if self.reference_bounds
+                            && let Some(dictionary) = &self.references
+                        {
+                            dictionary.check_bounds(name, span, false)?;
+                        }
+                    }
                 }
                 return Ok(Some(project(EntryView::Record(record))));
             }

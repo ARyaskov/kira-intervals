@@ -1084,11 +1084,7 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                             record.contig
                         )));
                     }
-                    args.references.check_bounds(
-                        record.contig,
-                        record.interval,
-                        known.is_some(),
-                    )?;
+                    // The reader checks full and projected bounds, including circular GFF3.
                     if let Some(reference) = &mut reference {
                         reference.check(record)?;
                     }
