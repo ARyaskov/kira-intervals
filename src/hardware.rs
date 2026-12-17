@@ -57,10 +57,9 @@ impl Hardware {
 unsafe fn find_byte_neon(bytes: &[u8], needle: u8) -> Option<usize> {
     use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
     let target = vdupq_n_u8(needle);
-    let chunks = bytes.chunks_exact(16);
-    let tail = chunks.remainder();
-    for (index, chunk) in chunks.enumerate() {
-        // SAFETY: chunks_exact yields at least 16 readable bytes at this address.
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    for (index, chunk) in chunks.iter().enumerate() {
+        // SAFETY: as_chunks yields at least 16 readable bytes at this address.
         let input = unsafe { vld1q_u8(chunk.as_ptr()) };
         if vmaxvq_u8(vceqq_u8(input, target)) != 0 {
             return chunk

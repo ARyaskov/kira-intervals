@@ -200,7 +200,7 @@ impl<R: BufRead> IntervalReader<R> {
             if self.format == Format::Gff && line == "##FASTA" {
                 return Ok(None);
             }
-            if line.starts_with('#')
+            if (self.format != Format::Sam && line.starts_with('#'))
                 || (matches!(self.format, Format::Bed | Format::BedGraph)
                     && (line.starts_with("track ") || line.starts_with("browser ")))
                 || (self.format == Format::Sam
