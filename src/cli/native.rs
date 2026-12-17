@@ -412,9 +412,15 @@ pub(super) fn index_input(
     Ok((rows, format, fingerprint))
 }
 
-pub(super) fn bounded_index(args: &Args, input: &str, output: &str) -> Result<(), Error> {
+pub(super) fn bounded_index(
+    args: &Args,
+    input: &str,
+    output: &str,
+    page_bytes: Option<usize>,
+    numeric: Option<usize>,
+) -> Result<(), Error> {
     use kira_intervals::persistent::StagedIndex;
-    use std::io::{self, BufWriter, Seek};
+    use std::io::{self, BufWriter};
     let external = match args.get("--algorithm") {
         None if args.has("-sorted") => false,
         Some("external") if !args.has("-sorted") => true,
@@ -436,21 +442,33 @@ pub(super) fn bounded_index(args: &Args, input: &str, output: &str) -> Result<()
         .get("--format")
         .map_or_else(|| Format::infer(input), str::parse)?;
     let budget = args.memory().available();
-    if budget < 64 * 1024 {
-        return Err(invalid(
-            "bounded index construction requires at least 64 KiB of managed memory",
-        ));
+    let split = args.has("-split");
+    let projection_scratch = if split || numeric.is_some() {
+        8 * 1024
+    } else {
+        0
+    };
+    let minimum = 64 * 1024 + projection_scratch;
+    if budget < minimum {
+        return Err(invalid(format!(
+            "bounded index construction requires at least {} KiB of managed memory",
+            minimum / 1024
+        )));
     }
     let _staging = args
         .memory()
-        .reserve(Class::Scratch, budget / 8 + 48 * 1024)?;
+        .reserve(Class::Scratch, budget / 8 + 48 * 1024 + projection_scratch)?;
     let mut stages = StagedIndex::new(
         dir,
         format,
         args.has("--sectioned"),
         !args.has("--compact"),
         budget / 8,
-    )?;
+    )?
+    .with_geometry(split, numeric)?;
+    if let Some(page_bytes) = page_bytes {
+        stages = stages.with_page_bytes(page_bytes)?;
+    }
     let mut ingest = args.clone();
     ingest.budget.remaining = budget / 4;
     let mut read = |source: &mut dyn Read| -> Result<(), Error> {
@@ -481,7 +499,6 @@ pub(super) fn bounded_index(args: &Args, input: &str, output: &str) -> Result<()
             bytes: tracked.bytes,
             crc32: tracked.checksum.finalize(),
         };
-        let mut sorted = temporary()?;
         let mut sort = args.clone();
         sort.budget.remaining = args.memory().available();
         sort.switches.insert("-header".into());
@@ -506,13 +523,29 @@ pub(super) fn bounded_index(args: &Args, input: &str, output: &str) -> Result<()
             Format::Tsv => "tsv",
         };
         sort.values.insert("--format".into(), vec![kind.into()]);
-        {
-            let mut sink = BufWriter::with_capacity(4096, sorted.as_file_mut());
-            super::sort::run(&sort, &mut sink)?;
-            sink.flush()?;
-        }
-        sorted.as_file_mut().rewind()?;
-        read(sorted.as_file_mut())?;
+        // Feed the final merge directly to the staged writer through a
+        // kernel-buffered pipe. Earlier run files and provenance are unchanged.
+        let (mut pipe_in, pipe_out) = io::pipe()?;
+        std::thread::scope(|scope| {
+            let sorting = scope.spawn(move || {
+                let mut output = BufWriter::with_capacity(4096, pipe_out);
+                super::sort::run(&sort, &mut output)?;
+                output.flush()?;
+                Ok(())
+            });
+            let writing = read(&mut pipe_in);
+            drop(pipe_in);
+            let sorted = sorting
+                .join()
+                .map_err(|_| invalid("index sort worker panicked"))?;
+            if matches!(&sorted, Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe) {
+                writing?;
+                sorted
+            } else {
+                sorted?;
+                writing
+            }
+        })?;
         fingerprint
     } else {
         let mut tracked = TrackedSource {
@@ -529,6 +562,7 @@ pub(super) fn bounded_index(args: &Args, input: &str, output: &str) -> Result<()
 
     let mut builder = IndexBuilder::new()
         .with_source(input)
+        .with_geometry(split, numeric)
         .with_format(format)
         .with_fingerprint(fingerprint);
     if !args.has("--compact") {

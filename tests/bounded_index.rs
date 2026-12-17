@@ -116,3 +116,44 @@ fn external_build_sorts_stable_records_and_checks_original_provenance() {
         fs::read(path.join("bounded")).unwrap()
     );
 }
+
+#[test]
+fn projected_and_paged_disk_builds_match_in_memory_serialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let mut rows = String::new();
+    for (name, start) in [("a", 0), ("b", 0), ("b", 91)]
+        .into_iter()
+        .chain((1..100).map(|i| ("c", i * 13)))
+    {
+        writeln!(
+            rows,
+            "{name}\t{start}\t{}\tread\t1.5\t+\t{start}\t{}\t0\t2\t2,2\t0,16",
+            start + 20,
+            start + 20
+        )
+        .unwrap();
+    }
+    fs::write(path.join("source.bed"), rows).unwrap();
+    for layout in [
+        &["-split", "--numeric-column", "5"][..],
+        &["--sectioned", "--section-page-bytes", "1024"],
+    ] {
+        let mut options = vec!["index", "-i", "source.bed", "--output", "ordinary"];
+        options.extend(layout);
+        success(cli(path, &options));
+        let ordinary = fs::read(path.join("ordinary")).unwrap();
+        options[4] = "bounded";
+        options.extend(["--memory-limit", "256K"]);
+        for sort in [&["-sorted"][..], &["--algorithm", "external"]] {
+            let mut bounded = options.clone();
+            bounded.extend(sort);
+            success(cli(path, &bounded));
+            assert_eq!(
+                ordinary,
+                fs::read(path.join("bounded")).unwrap(),
+                "{bounded:?}"
+            );
+        }
+    }
+}

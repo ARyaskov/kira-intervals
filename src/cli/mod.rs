@@ -875,14 +875,8 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             let page_bytes = args
                 .get("--section-page-bytes")
                 .map(|text| {
-                    if !args.has("--sectioned")
-                        || args.has("-sorted")
-                        || args.has("--algorithm")
-                        || args.has("--tmp-dir")
-                    {
-                        return Err(invalid(
-                            "--section-page-bytes requires a standard --sectioned build",
-                        ));
+                    if !args.has("--sectioned") {
+                        return Err(invalid("--section-page-bytes requires --sectioned"));
                     }
                     text.parse::<usize>()
                         .ok()
@@ -902,22 +896,14 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 })
                 .transpose()?;
             if (args.has("-split") || numeric.is_some())
-                && [
-                    "--compact",
-                    "--sectioned",
-                    "-sorted",
-                    "--algorithm",
-                    "--tmp-dir",
-                ]
-                .iter()
-                .any(|k| args.has(k))
+                && (args.has("--compact") || args.has("--sectioned"))
             {
                 return Err(invalid(
-                    "cached projections require a standard non-sectioned index build",
+                    "cached projections require a non-compact KINT build",
                 ));
             }
             if args.has("-sorted") || args.has("--algorithm") || args.has("--tmp-dir") {
-                return native::bounded_index(args, input, output);
+                return native::bounded_index(args, input, output, page_bytes, numeric);
             }
             let (records, format, fingerprint) = native::index_input(args, input)?;
             let mut builder = IndexBuilder::new()

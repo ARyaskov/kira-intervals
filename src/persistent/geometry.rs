@@ -5,9 +5,9 @@ pub(super) const VERSION: u16 = 5;
 pub(super) const HEADER_TRAILER: usize = 16;
 const ROW: usize = 32;
 const BLOCK: usize = 16;
-const MISSING: u64 = 0x7ff8_0000_0000_0000;
+pub(super) const MISSING: u64 = 0x7ff8_0000_0000_0000;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Options {
     pub(super) split: bool,
     pub(super) numeric: Option<usize>,
@@ -77,7 +77,7 @@ fn block_length(
     Ok(length)
 }
 
-fn numeric(column: Option<usize>, payload: &str) -> Option<f64> {
+pub(super) fn numeric(column: Option<usize>, payload: &str) -> Option<f64> {
     payload
         .split('\t')
         .nth(column?)?

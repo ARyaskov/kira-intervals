@@ -286,11 +286,11 @@ and by ascending projected start within each contig. This validates the
 declared order, preserves input order for ties and stages payloads and index
 tables on disk. Use `index --algorithm external` for unordered input.
 External construction snapshots and fingerprints the original byte stream,
-then sorts the snapshot using the existing external sort. Temporary files
+then streams the final merge directly into the index writer. Temporary files
 are placed under `--tmp-dir` when specified. Both paths accept stdin with an
 explicit format.
 
-These modes support KINT and `--sectioned` KSEC. They write the same layout,
+These modes support KINT, `--sectioned` KSEC, and paged KSC2. They write the same layout,
 metadata and payload order as ordinary construction and atomically replace
 the result only after successful completion. The budget controls decoder
 line limits, metadata and the endpoint sort workspace. Temporary disk
@@ -299,7 +299,7 @@ staged index tables and payloads in both modes.
 
 ## Version 5 optional record projections
 
-A standard KINT build can store split blocks, a selected numeric field,
+A non-compact KINT build can store split blocks, a selected numeric field,
 or both. Older index versions remain readable. The version 5 header
 has an additional 16 bytes after the ordinary schema or padded
 projection header. The first unsigned 64-bit word is 1 for split
@@ -325,7 +325,7 @@ projection preserves stored geometry and length without parsing the
 source payload for each indexed hit.
 
 Use `index -split --numeric-column 5` to store blocks and the fifth
-field. Either option can be selected independently. An ordinary, unpaged
-build is required. Both `intersect -split --index` and `map --index`
+field. Either option can be selected independently and works with in-memory
+and disk-staged KINT builds. Both `intersect -split --index` and `map --index`
 can also read older schema-bearing indexes by decoding the original
 payload. Text aggregations preserve the original spelling of numbers.
