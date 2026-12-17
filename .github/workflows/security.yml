@@ -2,9 +2,10 @@ name: Security
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ['**']
+  merge_group:
   schedule:
-    - cron: '35 4 * * 1'
+    - cron: '35 4 * * *'
   workflow_call:
   workflow_dispatch:
 permissions:
@@ -16,7 +17,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo install --locked cargo-audit --version 0.23.0
-      - run: cargo install --locked cargo-deny --version 0.20.2
-      - run: cargo audit
-      - run: cargo deny --all-features check
+      - name: Install verified RustSec and cargo-deny binaries
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mkdir -p security-tools
+          audit=cargo-audit-x86_64-unknown-linux-musl-v0.23.0
+          deny=cargo-deny-0.22.3-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$audit.tgz" -o audit.tgz
+          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$deny.tar.gz" -o deny.tgz
+          echo '4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  audit.tgz' | sha256sum --check
+          echo 'f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  deny.tgz' | sha256sum --check
+          tar -xzf audit.tgz -C security-tools --strip-components=1 "$audit/cargo-audit"
+          tar -xzf deny.tgz -C security-tools --strip-components=1 "$deny/cargo-deny"
+          echo "$RUNNER_TEMP/security-tools" >> "$GITHUB_PATH"
+      - name: Audit locked dependencies against RustSec
+        run: |
+          git clone --depth 1 https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/advisories"
+          cargo audit --no-fetch --db "$RUNNER_TEMP/advisories" --file Cargo.lock
+      - name: Audit the fuzz workspace against the same advisories
+        run: |
+          cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null
+          cargo audit --no-fetch --db "$RUNNER_TEMP/advisories" --file fuzz/Cargo.lock
+      - name: Check advisories, yanked crates, licenses, bans and sources
+        run: cargo deny --locked --all-features check

@@ -1,7 +1,10 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directory: /
+    directories: ["/", "/fuzz"]
+    groups:
+      noodles:
+        patterns: ["noodles-*", "kira-bam"]
     schedule:
       interval: weekly
   - package-ecosystem: github-actions

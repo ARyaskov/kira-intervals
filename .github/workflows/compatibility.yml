@@ -1,6 +1,7 @@
 name: Compatibility
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
   workflow_call:
@@ -17,6 +18,11 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && '0' || '1' }}
+      - name: Install BEDTools and HTS build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libbz2-dev libcurl4-openssl-dev liblzma-dev libncurses-dev libssl-dev zlib1g-dev
       - name: Build BEDTools 2.31.1 from pinned source
         run: |
           curl --fail --silent --show-error --location --retry 3 \
