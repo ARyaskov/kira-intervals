@@ -1,5 +1,14 @@
 //! Pure execution decisions shared by library requests and the CLI.
 //! Planning precedes acquisition of indexes, workers and input streams.
+mod fraction;
+mod runtime;
+
+pub use fraction::Fraction;
+pub use runtime::{
+    Algorithm, CoverageEvent, CoverageOptions, ExecutionContext, Feature, IntersectionEvent,
+    IntersectionOutput, IntersectionRequest, OverlapFilter, StrandFilter,
+};
+
 use crate::{
     Error, Interval,
     blocks::{BlockedInterval, Blocks},
