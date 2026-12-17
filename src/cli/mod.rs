@@ -2,6 +2,7 @@ mod aggregate;
 #[cfg(feature = "alignment")]
 mod alignment;
 use aggregate::Aggregate;
+mod compact;
 mod counting;
 mod features;
 mod intersect;

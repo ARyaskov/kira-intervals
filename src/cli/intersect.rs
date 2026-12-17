@@ -1,8 +1,11 @@
-use super::schema::RecordSchema;
+use super::{
+    compact::{Feature, Names},
+    schema::RecordSchema,
+};
 use super::{numeric::Threshold, *};
 use kira_intervals::{
     Strand,
-    algorithms::{EndpointBuilder, IntervalIndex, SweepJoin},
+    algorithms::{EndpointBuilder, SweepJoin},
     blocks::{BlockedInterval, Blocks, Projected},
     formats::RecordView,
 };
@@ -56,7 +59,7 @@ impl Filter {
     fn hit_length(
         self,
         a: (&Record, BlockedInterval<'_>),
-        b: &Record,
+        b: RecordView<'_>,
         blocks: Option<&Blocks>,
     ) -> Option<u64> {
         if !self.strand_matches(a.0.strand, b.strand) {
@@ -402,6 +405,7 @@ pub(super) fn run(
             Plan::Endpoint => unreachable!(),
             Plan::Indexed => {
                 let mut data = Vec::new();
+                let mut names = Names::default();
                 let mut parts = Vec::new();
                 for record in rows {
                     let (record, blocks) = record?;
@@ -414,8 +418,13 @@ pub(super) fn run(
                             .ok_or_else(|| invalid("blocks exceed --memory-limit"))?;
                         parts.push(blocks);
                     }
-                    charge(&mut memory, &record)?;
-                    data.push(record);
+                    let text: Box<str> = if mode.wb {
+                        record.payload.as_str().into()
+                    } else {
+                        "".into()
+                    };
+                    let len = text.len();
+                    data.push(names.feature(&mut memory, (&record).into(), text, len)?);
                 }
                 stored.push(data);
                 geometry.push(parts);
@@ -482,7 +491,7 @@ pub(super) fn run(
     }
     let indices: Vec<_> = stored
         .iter()
-        .map(|rows| IntervalIndex::with_threads(rows, args.threads, |_| true))
+        .map(|rows| Feature::index(rows, args.threads))
         .collect();
     let mut counts = vec![0; metadata.len()];
     if matches!(plan, Plan::Endpoint | Plan::Persistent) {
@@ -597,7 +606,7 @@ pub(super) fn run(
                 index.visit(&a.contig, a.interval, |record_id, row| {
                     if status.is_ok() {
                         status = scratch.reserve(
-                            2 * size_of::<(Interval, usize, usize, &Record)>(),
+                            2 * size_of::<(Interval, usize, usize, &Feature<Box<str>>)>(),
                             "sorted hits",
                         );
                         if status.is_ok() {
@@ -612,7 +621,8 @@ pub(super) fn run(
             });
             for (_, id, pos, row) in ordered {
                 let database = &metadata[id];
-                if let Some(length) = filter.hit_length((&a, a_blocks), row, cached(id, pos)) {
+                if let Some(length) = filter.hit_length((&a, a_blocks), row.view(), cached(id, pos))
+                {
                     counts[id] += 1;
                     mode.hit(
                         out,
@@ -631,7 +641,7 @@ pub(super) fn run(
             if plan == Plan::Indexed && (mode.presence || mode.absence) {
                 if indices[id].any(&a.contig, a.interval, |pos, b| {
                     filter
-                        .hit_length((&a, a_blocks), b, cached(id, pos))
+                        .hit_length((&a, a_blocks), b.view(), cached(id, pos))
                         .is_some()
                 }) {
                     counts[id] = 1;
@@ -639,14 +649,14 @@ pub(super) fn run(
                 }
                 continue;
             }
-            let mut visit = |b: &Record, blocks: Option<&Blocks>| -> Result<(), Error> {
+            let mut visit = |b: RecordView<'_>, blocks: Option<&Blocks>| -> Result<(), Error> {
                 if let Some(length) = filter.hit_length((&a, a_blocks), b, blocks) {
                     counts[id] += 1;
                     mode.hit(
                         out,
                         (&a).into(),
                         a_format,
-                        (b.interval, &b.payload),
+                        (b.interval, b.payload),
                         length,
                         (metadata.len() > 1).then_some(database),
                     )?;
@@ -655,12 +665,12 @@ pub(super) fn run(
             };
             match plan {
                 Plan::Endpoint => unreachable!(),
-                Plan::Sweep => sweeps[id].visit_projected(&a, &mut visit)?,
+                Plan::Sweep => sweeps[id].visit_projected(&a, |b, parts| visit(b.into(), parts))?,
                 Plan::Indexed => {
                     let mut result = Ok(());
                     indices[id].visit(&a.contig, a.interval, |pos, b| {
                         if result.is_ok() {
-                            result = visit(b, cached(id, pos));
+                            result = visit(b.view(), cached(id, pos));
                         }
                     });
                     result?;

@@ -45,6 +45,15 @@ impl Aggregate {
     }
 
     pub fn push(&mut self, field: &str, remaining: &mut usize) -> Result<(), Error> {
+        self.push_cached(field, None, remaining)
+    }
+
+    pub fn push_cached(
+        &mut self,
+        field: &str,
+        cached: Option<f64>,
+        remaining: &mut usize,
+    ) -> Result<(), Error> {
         let mut reserve = |bytes| -> Result<(), Error> {
             *remaining = remaining
                 .checked_sub(bytes)
@@ -52,9 +61,8 @@ impl Aggregate {
             Ok(())
         };
         let number = || {
-            field
-                .parse::<f64>()
-                .ok()
+            cached
+                .or_else(|| field.parse::<f64>().ok())
                 .filter(|n| n.is_finite())
                 .ok_or_else(|| invalid(format!("invalid finite numeric value {field:?}")))
         };

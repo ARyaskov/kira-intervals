@@ -1,4 +1,5 @@
 use super::{
+    compact::{Feature, Names},
     intersect::{Filter, write_clipped},
     *,
 };
@@ -171,14 +172,13 @@ fn complement(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .map(|(name, len)| (name.as_str(), *len))
         .collect();
     let mut memory = args.budget.after_genome(&genome)?.remaining;
-    let (rows, _) = args.load(args.input()?, "--format", &mut memory)?;
-    let mut by_contig: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
-    for record in rows {
-        validate_bounds(&bounds, &record.contig, record.interval)?;
-        by_contig
-            .entry(record.contig)
-            .or_default()
-            .push(record.interval);
+    let (reader, _) = args.reader(args.input()?, "--format")?;
+    let mut by_contig = compact::intervals(reader, &mut memory)?;
+    let _held = args.retained(memory)?;
+    for (name, spans) in &by_contig {
+        for &span in spans {
+            validate_bounds(&bounds, name, span)?;
+        }
     }
     for (name, len) in genome {
         if args.has("-L") && !by_contig.contains_key(&name) {
@@ -211,23 +211,30 @@ fn validate_bounds(
     Ok(())
 }
 
+type AlignmentSpans = (Vec<Feature<()>>, Vec<Vec<Interval>>);
+
 fn load_alignment_spans(
     args: &Args,
     path: &str,
     text: bool,
     memory: &mut usize,
-) -> Result<(Vec<Record>, Vec<Vec<Interval>>), Error> {
+) -> Result<AlignmentSpans, Error> {
+    let mut names = Names::default();
     let mut rows = Vec::new();
     let mut blocks = Vec::new();
     let use_blocks = args.has("-split") || args.get("--unit") == Some("fragment");
     super::counting::visit(args, path, text, false, memory, |feature, budget| {
-        let row = Record {
-            contig: feature.contig.to_owned(),
-            interval: feature.span,
-            strand: feature.strand,
-            payload: String::new(),
-        };
-        charge(budget, &row)?;
+        let row = names.feature(
+            budget,
+            kira_intervals::formats::RecordView {
+                contig: feature.contig,
+                interval: feature.span,
+                strand: feature.strand,
+                payload: "",
+            },
+            (),
+            0,
+        )?;
         if use_blocks {
             *budget = budget
                 .checked_sub(size_of_val(feature.blocks) + 32)
@@ -410,9 +417,10 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         let (reader, _) = args.reader(b_path, "--b-format")?;
         let mut rows = Vec::new();
         let mut blocks = Vec::new();
+        let mut names = Names::default();
         for item in reader.projected(args.has("-split")) {
             let (row, parts) = item?;
-            charge(&mut budget, &row)?;
+            let row = names.feature(&mut budget, (&row).into(), (), 0)?;
             if args.has("-split") {
                 let spans = parts.map_or_else(
                     || vec![row.interval],
@@ -429,7 +437,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         (a, a_format, rows, blocks)
     };
     let _index = args.retained(budget)?;
-    let index = IntervalIndex::with_threads(&b, args.threads, |_| true);
+    let index = Feature::index(&b, args.threads);
     let filter = Filter::new(args)?;
     let hist = args.has("-hist");
     let depth = hist || args.has("-d");
@@ -1048,7 +1056,7 @@ fn window(args: &Args, out: Output<'_>) -> Result<(), Error> {
 }
 
 struct Nearest<'a> {
-    row: &'a Record,
+    row: &'a Feature<Box<str>>,
     database: usize,
     ordinal: usize,
     distance: i128,
@@ -1129,7 +1137,23 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let mut memory = args.budget.remaining;
     let data = paths
         .iter()
-        .map(|path| args.load(path, "--b-format", &mut memory))
+        .map(|path| {
+            let (reader, format) = args.reader(path, "--b-format")?;
+            let mut rows = Vec::new();
+            let mut names = Names::default();
+            reader.visit_views(|entry| {
+                if let EntryView::Record(row) = entry {
+                    rows.push(names.feature(
+                        &mut memory,
+                        row,
+                        Box::<str>::from(row.payload),
+                        row.payload.len(),
+                    )?);
+                }
+                Ok(())
+            })?;
+            Ok::<_, Error>((rows, format))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let declared = schema::RecordSchema::explicit_width(args)?;
     let mut right_schema: Option<schema::RecordSchema> = None;
@@ -1137,7 +1161,7 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
         let schema = schema::RecordSchema::from_text(
             *format,
             args.tsv_columns,
-            rows.first().map(|row| row.payload.as_str()),
+            rows.first().map(|row| row.payload.as_ref()),
             declared,
         )?;
         if let Some(previous) = right_schema {
@@ -1167,8 +1191,8 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
             strands
                 .iter()
                 .map(|&strand| {
-                    IntervalIndex::with_threads(rows, args.threads, |row| {
-                        strand.is_none_or(|s| s == row.strand)
+                    IntervalIndex::projected(rows, args.threads, |row| {
+                        strand.is_none_or(|s| s == row.strand).then(|| row.key())
                     })
                 })
                 .collect::<Vec<_>>()
@@ -1324,9 +1348,40 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .ok_or_else(|| invalid("-c must be positive"))?;
     let operation = args.get("-o").unwrap_or("sum");
     Aggregate::new(operation)?;
-    let (reader, b, budget) = load_pair(args)?;
+    enum Field {
+        Missing,
+        Number(f64),
+        Text(Box<str>),
+    }
+    let mut names = Names::default();
+    let mut b = Vec::new();
+    let mut budget = args.budget;
+    check_stdin([args.require("-a")?, args.require("-b")?])?;
+    let (right, _) = args.reader(args.require("-b")?, "--b-format")?;
+    right.visit_views(|entry| {
+        if let EntryView::Record(row) = entry {
+            let field = match row.payload.split('\t').nth(column) {
+                None => Field::Missing,
+                Some(_) if operation == "count" => Field::Number(0.),
+                Some(value) if matches!(operation, "distinct" | "collapse") => {
+                    Field::Text(value.into())
+                }
+                Some(value) => match value.parse::<f64>() {
+                    Ok(v) if v.is_finite() => Field::Number(v),
+                    _ => Field::Text(value.into()),
+                },
+            };
+            let bytes = match &field {
+                Field::Text(s) => s.len(),
+                _ => 0,
+            };
+            b.push(names.feature(&mut budget.remaining, row, field, bytes)?);
+        }
+        Ok(())
+    })?;
+    let (reader, _) = args.reader(args.require("-a")?, "--a-format")?;
     let _index = args.retained(budget.remaining)?;
-    let index = IntervalIndex::with_threads(&b, args.threads, |_| true);
+    let index = Feature::index(&b, args.threads);
     let filter = Filter::new(args)?;
     for row in records(reader) {
         let row = row?;
@@ -1339,12 +1394,11 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 return;
             }
             found = true;
-            status = b
-                .payload
-                .split('\t')
-                .nth(column)
-                .ok_or_else(|| invalid(format!("B input lacks column {}", column + 1)))
-                .and_then(|field| values.push(field, &mut remaining));
+            status = match &b.payload {
+                Field::Missing => Err(invalid(format!("B input lacks column {}", column + 1))),
+                Field::Number(x) => values.push_cached("", Some(*x), &mut remaining),
+                Field::Text(s) => values.push(s, &mut remaining),
+            };
         });
         status?;
         let _scratch = args
@@ -1362,21 +1416,17 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
 }
 
 fn jaccard(args: &Args, out: Output<'_>) -> Result<(), Error> {
-    let (reader, b, budget) = load_pair(args)?;
-    let mut memory = budget.remaining;
-    let mut left: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
-    let mut right: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
-    for record in records(reader) {
-        let record = record?;
-        charge(&mut memory, &record)?;
-        left.entry(record.contig).or_default().push(record.interval);
-    }
-    for record in b {
-        right
-            .entry(record.contig)
-            .or_default()
-            .push(record.interval);
-    }
+    check_stdin([args.require("-a")?, args.require("-b")?])?;
+    let mut memory = args.budget.remaining;
+    let mut right = compact::intervals(
+        args.reader(args.require("-b")?, "--b-format")?.0,
+        &mut memory,
+    )?;
+    let left = compact::intervals(
+        args.reader(args.require("-a")?, "--a-format")?.0,
+        &mut memory,
+    )?;
+    let _held = args.retained(memory)?;
     let mut total = 0u128;
     let mut overlap = 0u128;
     let mut intersections = 0u128;

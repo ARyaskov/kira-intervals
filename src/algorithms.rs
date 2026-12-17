@@ -84,8 +84,8 @@ impl ContigIndex {
 /// Its construction uses O(n) auxiliary storage and O(n log n) time. Traversal
 /// reports hits in ascending start, end, and original record position order.
 #[derive(Debug)]
-pub struct IntervalIndex<'a> {
-    records: &'a [Record],
+pub struct IntervalIndex<'a, T = Record> {
+    records: &'a [T],
     contigs: HashMap<&'a str, ContigIndex>,
 }
 
@@ -119,17 +119,30 @@ impl<'a> IntervalIndex<'a> {
         threads: usize,
         mut keep: impl FnMut(&Record) -> bool,
     ) -> Self {
+        Self::projected(records, threads, |row| {
+            keep(row).then_some((row.contig.as_str(), row.interval))
+        })
+    }
+}
+
+impl<'a, T> IntervalIndex<'a, T> {
+    /// Borrow arbitrary rows and index their coordinates once. Returning None
+    /// omits a row without changing the ordinals of subsequent rows.
+    pub fn projected(
+        records: &'a [T],
+        threads: usize,
+        mut project: impl FnMut(&'a T) -> Option<(&'a str, Interval)>,
+    ) -> Self {
         let mut contigs = HashMap::<&str, ContigIndex>::new();
         for (record, value) in records.iter().enumerate() {
-            if !value.interval.is_empty() && keep(value) {
+            if let Some((name, interval)) = project(value)
+                && !interval.is_empty()
+            {
                 contigs
-                    .entry(value.contig.as_str())
+                    .entry(name)
                     .or_default()
                     .entries
-                    .push(Entry {
-                        interval: value.interval,
-                        record,
-                    });
+                    .push(Entry { interval, record });
             }
         }
         build_contigs(&mut contigs, threads, ContigIndex::build);
@@ -141,7 +154,7 @@ impl<'a> IntervalIndex<'a> {
     /// The callback receives the zero-based source record position and a
     /// borrowed record. A subtree can be skipped when all its records end at
     /// or before the query start, or start at or after the query end.
-    pub fn visit(&self, contig: &str, query: Interval, mut visitor: impl FnMut(usize, &'a Record)) {
+    pub fn visit(&self, contig: &str, query: Interval, mut visitor: impl FnMut(usize, &'a T)) {
         let _: ControlFlow<()> = self.try_visit(contig, query, |id, r| {
             visitor(id, r);
             ControlFlow::Continue(())
@@ -153,7 +166,7 @@ impl<'a> IntervalIndex<'a> {
         &self,
         contig: &str,
         query: Interval,
-        mut visitor: impl FnMut(usize, &'a Record) -> ControlFlow<B>,
+        mut visitor: impl FnMut(usize, &'a T) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
         if !query.is_empty()
             && let Some(index) = self.contigs.get(contig)
@@ -170,7 +183,7 @@ impl<'a> IntervalIndex<'a> {
         &self,
         contig: &str,
         query: Interval,
-        mut matches: impl FnMut(usize, &'a Record) -> bool,
+        mut matches: impl FnMut(usize, &'a T) -> bool,
     ) -> bool {
         self.try_visit(contig, query, |id, r| {
             if matches(id, r) {
@@ -214,7 +227,7 @@ impl<'a> IntervalIndex<'a> {
         contig: &str,
         query: Interval,
         search: NearestSearch,
-        mut visit: impl FnMut(usize, &'a Record, u8, u64),
+        mut visit: impl FnMut(usize, &'a T, u8, u64),
     ) {
         if query.is_empty() || search.max_ranks == 0 || search.min_distance > search.max_distance {
             return;
@@ -311,7 +324,7 @@ impl<'a> IntervalIndex<'a> {
     /// unsigned distance. Overlaps have distance zero, adjacent intervals
     /// have distance one, and other intervals have distance equal to the
     /// intervening gap plus one. Empty queries have no nearest hits.
-    pub fn closest(&self, contig: &str, query: Interval) -> Vec<(usize, &'a Record, u64)> {
+    pub fn closest(&self, contig: &str, query: Interval) -> Vec<(usize, &'a T, u64)> {
         if query.is_empty() {
             return Vec::new();
         }
