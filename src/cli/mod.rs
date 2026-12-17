@@ -23,6 +23,7 @@ mod sequence;
 mod sort;
 mod table;
 mod transforms;
+mod variants_validate;
 
 use kira_intervals::{
     Backend, Error, Interval, Record,
@@ -150,7 +151,7 @@ fn schema(command: &str) -> Option<Schema> {
         ),
         "query" => ("--index --region", "--bed --sectioned", ""),
         "inspect" => ("--index --verify-source", "--sectioned", ""),
-        "validate" => ("-i --input -g --check-ref", "--strict", ""),
+        "validate" => ("-i --input -g --check-ref --breakends", "--strict", ""),
         "stats" => ("-i --input", "", ""),
         "convert" => ("-i --input --to --ends", "-split", ""),
         _ => return None,
@@ -1028,6 +1029,9 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             if bedpe && args.has("--check-ref") {
                 return Err(invalid("--check-ref requires VCF input"));
             }
+            if bedpe && args.has("--breakends") {
+                return Err(invalid("--breakends requires VCF input"));
+            }
             if bedpe && args.has("--strict") {
                 return Err(invalid("--strict requires VCF input"));
             }
@@ -1053,6 +1057,10 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                     sequence::VariantReference::open(args, path)
                 })
                 .transpose()?;
+            let mut breakends = args
+                .get("--breakends")
+                .map(|mode| variants_validate::Breakends::new(mode, format, known.as_ref(), args))
+                .transpose()?;
             let to = args.get("--to").unwrap_or("bed");
             if command == "convert" && to != "bed" {
                 return Err(invalid("convert supports only --to bed"));
@@ -1060,6 +1068,9 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             let mut count = 0u128;
             let mut bases = 0u128;
             reader.visit_views(|entry| {
+                if let Some(validation) = &mut breakends {
+                    validation.visit(&entry)?;
+                }
                 let EntryView::Record(record) = entry else {
                     return Ok(());
                 };
@@ -1099,6 +1110,9 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 bases += u128::from(record.interval.len());
                 Ok(())
             })?;
+            if let Some(validation) = breakends {
+                validation.finish()?;
+            }
             if command == "stats" {
                 writeln!(out, "records\t{count}\nspan_bases\t{bases}")?;
             }

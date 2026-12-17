@@ -61,7 +61,8 @@ fn allele(text: &str) -> Result<Allele<'_>, Error> {
         });
     }
     if text.contains(['[', ']']) || text.starts_with('.') || text.ends_with('.') {
-        return breakend(text);
+        let (before_anchor, _) = breakend(text)?;
+        return Ok(Allele::Breakend { before_anchor });
     }
     Err(invalid(format!("invalid VCF ALT allele {text:?}")))
 }
@@ -73,37 +74,69 @@ fn valid_identifier(text: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ','))
 }
 
-fn breakend(text: &str) -> Result<Allele<'_>, Error> {
+/// A remote locus explicitly linked by a VCF breakend allele.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteBreakend<'a> {
+    /// Remote reference or virtual contig name.
+    pub contig: &'a str,
+    /// One-based position, including the reserved telomere offsets.
+    pub position: u64,
+    /// The mate must join a remote sequence extending to the right.
+    pub extends_right: bool,
+    /// The junction occurs before the local anchor.
+    pub before_anchor: bool,
+    /// The remote reference names a virtual contig.
+    pub virtual_contig: bool,
+}
+
+/// Return the remote locus of a paired breakend ALT, if present.
+pub fn vcf_remote_breakend(text: &str) -> Result<Option<RemoteBreakend<'_>>, Error> {
+    if text.contains(['[', ']']) {
+        return breakend(text).map(|(_, remote)| remote);
+    }
+    Ok(None)
+}
+
+fn breakend(text: &str) -> Result<(bool, Option<RemoteBreakend<'_>>), Error> {
     let invalid_bnd = || invalid(format!("invalid VCF breakend ALT {text:?}"));
-    let before_anchor = if let Some(at) = text.find(['[', ']']) {
+    if let Some(at) = text.find(['[', ']']) {
         let (prefix, mate) = text.split_at(at);
         let bracket = mate.as_bytes()[0] as char;
         let (locus, suffix) = mate[1..].split_once(bracket).ok_or_else(invalid_bnd)?;
-        let (contig, position) = locus.rsplit_once(':').ok_or_else(invalid_bnd)?;
-        let contig = contig
+        let (name, position) = locus.rsplit_once(':').ok_or_else(invalid_bnd)?;
+        let virtual_name = name
             .strip_prefix('<')
-            .and_then(|name| name.strip_suffix('>'))
-            .unwrap_or(contig);
-        // Remote telomeres may use position zero. Only syntax is checked
-        // because the remote contig's length need not be declared locally.
-        if !valid_identifier(contig) || contig.contains(['[', ']']) || number(position).is_err() {
+            .and_then(|name| name.strip_suffix('>'));
+        let contig = virtual_name.unwrap_or(name);
+        if !valid_identifier(contig) || contig.contains(['[', ']']) {
             return Err(invalid_bnd());
         }
-        if prefix.is_empty() && is_sequence(suffix) {
+        let position = number(position).map_err(|_| invalid_bnd())?;
+        let before_anchor = if prefix.is_empty() && is_sequence(suffix) {
             true
         } else if suffix.is_empty() && is_sequence(prefix) {
             false
         } else {
             return Err(invalid_bnd());
-        }
-    } else if text.strip_prefix('.').is_some_and(is_sequence) {
-        true
+        };
+        return Ok((
+            before_anchor,
+            Some(RemoteBreakend {
+                contig,
+                position,
+                extends_right: bracket == '[',
+                before_anchor,
+                virtual_contig: virtual_name.is_some(),
+            }),
+        ));
+    }
+    if text.strip_prefix('.').is_some_and(is_sequence) {
+        Ok((true, None))
     } else if text.strip_suffix('.').is_some_and(is_sequence) {
-        false
+        Ok((false, None))
     } else {
-        return Err(invalid_bnd());
-    };
-    Ok(Allele::Breakend { before_anchor })
+        Err(invalid_bnd())
+    }
 }
 
 fn is_sequence(text: &str) -> bool {

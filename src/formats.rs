@@ -2,7 +2,7 @@
 
 pub(crate) mod sam_tags;
 mod variant;
-pub use variant::VariantOverlap;
+pub use variant::{RemoteBreakend, VariantOverlap, vcf_remote_breakend};
 
 use crate::blocks::{Blocks, Projected};
 use crate::{Error, Hardware, Interval, Record, Strand};
