@@ -555,31 +555,13 @@ pub(super) fn run(
         if args.threads == 1 {
             return a_reader.visit_views(|entry| render(entry, out, &mut counts));
         }
-        return parallel::ordered(
+        return parallel::ordered_views(
             args,
-            memory,
-            4096,
-            a_reader,
-            |entry| {
-                (
-                    match entry {
-                        Entry::Header(line) => line.capacity(),
-                        Entry::Record(row) => row.contig.capacity() + row.payload.capacity(),
-                    },
-                    metadata.len() * size_of::<usize>(),
-                )
-            },
-            |entry, out, _| {
-                let borrowed = match &entry {
-                    Entry::Header(line) => EntryView::Header(line),
-                    Entry::Record(row) => EntryView::Record(row.into()),
-                };
-                if metadata.len() == 1 {
-                    render(borrowed, out, &mut [0])
-                } else {
-                    render(borrowed, out, &mut vec![0; metadata.len()])
-                }
-            },
+            (memory, 4096),
+            |visit| a_reader.visit_views(visit),
+            metadata.len() * size_of::<usize>(),
+            || vec![0; metadata.len()],
+            |counts, entry, out| render(entry, out, counts),
             out,
         );
     }

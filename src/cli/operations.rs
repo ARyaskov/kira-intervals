@@ -330,19 +330,22 @@ fn endpoint_counts(args: &Args, alignment: bool, text: bool, out: Output<'_>) ->
             Ok(())
         });
     }
-    parallel::ordered(
+    parallel::ordered_views(
         args,
-        remaining,
-        2048,
-        records(a),
-        |row| (row.payload.capacity() + row.contig.capacity(), 0),
-        |row, out, _| {
-            report::write(
-                out,
-                &row.payload,
-                CoverageResult::Count(index.count(&row.contig, row.interval)),
-                false,
-            )
+        (remaining, 2048),
+        |visit| a.visit_views(visit),
+        0,
+        || (),
+        |(), entry, out| {
+            if let EntryView::Record(row) = entry {
+                report::write(
+                    out,
+                    row.payload,
+                    CoverageResult::Count(index.count(row.contig, row.interval)),
+                    false,
+                )?;
+            }
+            Ok(())
         },
         out,
     )

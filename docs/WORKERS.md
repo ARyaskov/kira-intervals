@@ -25,3 +25,10 @@ ties in input order.
 The `workers_created` field of `--stats` reports the cumulative number of
 threads started by interval report pools, external sort pools, and
 contig index construction in the command process.
+
+Endpoint and persistent intersect reports and endpoint coverage can
+transfer decoded rows between threads in reusable text slabs. One
+descriptor per row points to the payload and contig, and contiguous
+records on the same contig share its stored name. Oversized rows render
+on the caller after earlier output drains. The chunk controller also
+uses source admission and FIFO wait and drain times on these paths.

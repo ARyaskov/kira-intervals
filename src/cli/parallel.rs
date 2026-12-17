@@ -67,20 +67,20 @@ impl<T: Send, R: Send> Worker<T, R> {
     }
 }
 
-struct Rendered<T, S> {
-    chunk: Vec<T>,
+struct Rendered<C, S> {
+    chunk: C,
     output: SpooledTempFile,
     state: S,
     rows: usize,
     duration: Duration,
 }
 
-fn drain<T, S>(
+fn drain<C, S>(
     args: &Args,
-    mut result: Rendered<T, S>,
+    mut result: Rendered<C, S>,
     merge: &mut dyn FnMut(S) -> Result<(), Error>,
     out: Output<'_>,
-) -> Result<Vec<T>, Error> {
+) -> Result<C, Error> {
     merge(result.state)?;
     if result.output.is_rolled() {
         args.record_spill(result.output.seek(io::SeekFrom::End(0))?);
@@ -144,13 +144,13 @@ pub(super) fn ordered_with_state<T: Send, S: Send>(
         input * (workers + 1) + (2 * spool + write_buffer) * workers,
     )?;
     thread::scope(|scope| {
-        let mut scheduler = Scheduler::<T, S>::new();
+        let mut scheduler = Scheduler::<Vec<T>, S>::new();
         let state = &state;
         let render = &render;
         let mut chunk = Vec::new();
         let mut used = 0;
         let mut target_rows = max_rows.min(512);
-        let dispatch = |scheduler: &mut Scheduler<T, S>,
+        let dispatch = |scheduler: &mut Scheduler<Vec<T>, S>,
                         chunk: &mut Vec<T>,
                         out: Output<'_>,
                         merge: &mut dyn FnMut(S) -> Result<(), Error>,
@@ -264,20 +264,20 @@ pub(super) fn ordered_with_state<T: Send, S: Send>(
     })
 }
 
-struct Scheduler<T, S> {
-    lanes: Vec<Worker<Vec<T>, Rendered<T, S>>>,
+struct Scheduler<C, S> {
+    lanes: Vec<Worker<C, Rendered<C, S>>>,
     pending: VecDeque<usize>,
     idle: Vec<usize>,
-    spare: Vec<T>,
+    spare: C,
 }
 
-impl<T: Send, S: Send> Scheduler<T, S> {
+impl<C: Default + Send, S: Send> Scheduler<C, S> {
     fn new() -> Self {
         Self {
             lanes: Vec::new(),
             pending: VecDeque::new(),
             idle: Vec::new(),
-            spare: Vec::new(),
+            spare: C::default(),
         }
     }
 
@@ -294,3 +294,6 @@ impl<T: Send, S: Send> Scheduler<T, S> {
         Ok(())
     }
 }
+
+mod views;
+pub(super) use views::ordered_views;
