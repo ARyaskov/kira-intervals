@@ -217,6 +217,9 @@ impl StagedIndex {
     }
 
     pub fn finish(mut self, builder: &IndexBuilder<'_>, output: &Path) -> Result<(), Error> {
+        if builder.geometry.enabled() {
+            return Err(invalid("stored geometry is unavailable for staged builds"));
+        }
         self.finish_group()?;
         if builder.format != Some(self.format) || builder.endpoints != self.endpoints {
             return Err(invalid("staged index options do not match the builder"));

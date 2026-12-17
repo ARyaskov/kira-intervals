@@ -62,6 +62,11 @@ impl IndexBuilder<'_> {
         records: &[Record],
         page_bytes: Option<usize>,
     ) -> Result<(), Error> {
+        if self.geometry.enabled() {
+            return Err(invalid(
+                "stored geometry is unavailable for sectioned builds",
+            ));
+        }
         let mut sorted = Vec::new();
         sorted
             .try_reserve_exact(records.len())

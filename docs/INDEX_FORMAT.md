@@ -296,3 +296,36 @@ the result only after successful completion. The budget controls decoder
 line limits, metadata and the endpoint sort workspace. Temporary disk
 capacity must accommodate the snapshot and sort runs in external mode, plus
 staged index tables and payloads in both modes.
+
+## Version 5 optional record projections
+
+A standard KINT build can store split blocks, a selected numeric field,
+or both. Older index versions remain readable. The version 5 header
+has an additional 16 bytes after the ordinary schema or padded
+projection header. The first unsigned 64-bit word is 1 for split
+blocks and 0 otherwise. The second stores the one-based source field
+number, or zero when numeric projection is disabled. Version 5 always
+contains endpoint arrays.
+
+After the original text section are 32 bytes for every record in stored
+order. The four unsigned 64-bit words are the index of the first block,
+the number of blocks, their total length, and the bits of the numeric
+value. Finite values are stored as IEEE binary64. The canonical quiet
+NaN bit pattern 0x7ff8000000000000 encodes unavailable values. An absent
+or nonnumeric field can still exist in the original payload. Interval
+blocks follow the record projection table as start and end pairs, each
+an unsigned 64-bit coordinate. Blocks are counted from zero and are
+ordered, nonoverlapping, and within their parent span. Explicit empty
+block lists are valid.
+
+The checksum covers the header extension and all appended bytes.
+Readers also check table and block bounds, verify total lengths, and
+compare block coordinates and numeric cache entries to the original text. A block
+projection preserves stored geometry and length without parsing the
+source payload for each indexed hit.
+
+Use `index -split --numeric-column 5` to store blocks and the fifth
+field. Either option can be selected independently. An ordinary, unpaged
+build is required. Both `intersect -split --index` and `map --index`
+can also read older schema-bearing indexes by decoding the original
+payload. Text aggregations preserve the original spelling of numbers.

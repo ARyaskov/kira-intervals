@@ -15,6 +15,10 @@ impl Blocks {
             parts,
         }
     }
+    pub(crate) fn stored(parts: Vec<Interval>, length: u64) -> Self {
+        Self { parts, length }
+    }
+
     pub fn into_parts(self) -> Vec<Interval> {
         self.parts
     }

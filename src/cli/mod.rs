@@ -106,7 +106,11 @@ fn schema(command: &str) -> Option<Schema> {
             "",
         ),
         "multiinter" | "unionbedg" => ("-g -filler", "-header -empty", "-i -names"),
-        "map" => ("-a -b -c -o -null --a-format --b-format", "-s -S", ""),
+        "map" => (
+            "-a -b -c -o -null --a-format --b-format --index",
+            "-s -S",
+            "",
+        ),
         "jaccard" => ("-a -b --a-format --b-format", "--high-precision", ""),
         "slop" | "flank" => ("-i -g -b -l -r", "-s -pct -header", ""),
         "shift" => ("-i -g -s -p -m", "-pct -header", ""),
@@ -140,8 +144,8 @@ fn schema(command: &str) -> Option<Schema> {
             "-bams",
         ),
         "index" => (
-            "-i --input --output --assembly --algorithm --tmp-dir --section-page-bytes",
-            "--compact --sectioned -sorted",
+            "-i --input --output --assembly --algorithm --tmp-dir --numeric-column --section-page-bytes",
+            "--compact --sectioned -sorted -split",
             "",
         ),
         "query" => ("--index --region", "--bed --sectioned", ""),
@@ -887,12 +891,37 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                         })
                 })
                 .transpose()?;
+            let numeric = args
+                .get("--numeric-column")
+                .map(|s| {
+                    s.parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .ok_or_else(|| invalid("--numeric-column requires a positive column"))
+                })
+                .transpose()?;
+            if (args.has("-split") || numeric.is_some())
+                && [
+                    "--compact",
+                    "--sectioned",
+                    "-sorted",
+                    "--algorithm",
+                    "--tmp-dir",
+                ]
+                .iter()
+                .any(|k| args.has(k))
+            {
+                return Err(invalid(
+                    "cached projections require a standard non-sectioned index build",
+                ));
+            }
             if args.has("-sorted") || args.has("--algorithm") || args.has("--tmp-dir") {
                 return native::bounded_index(args, input, output);
             }
             let (records, format, fingerprint) = native::index_input(args, input)?;
             let mut builder = IndexBuilder::new()
                 .with_source(input)
+                .with_geometry(args.has("-split"), numeric)
                 .with_format(format)
                 .with_fingerprint(fingerprint);
             if !args.has("--compact") {

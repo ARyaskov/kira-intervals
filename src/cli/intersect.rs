@@ -250,7 +250,7 @@ pub(super) fn run(
         return Err(invalid("-names must contain one label for each B input"));
     }
     if args.has("--index")
-        && ["-sorted", "-split", "-filenames", "-names", "-sortout"]
+        && ["-sorted", "-filenames", "-names", "-sortout"]
             .iter()
             .any(|flag| args.has(flag))
     {
@@ -494,8 +494,22 @@ pub(super) fn run(
         .collect();
     let mut counts = vec![0; metadata.len()];
     if matches!(plan, Plan::Endpoint | Plan::Persistent) {
-        let unfiltered =
-            !filter.same && !filter.opposite && filter.min_a.is_zero() && filter.min_b.is_zero();
+        let split_format = if filter.split {
+            Some(
+                persistent
+                    .as_ref()
+                    .and_then(|index| index.schema())
+                    .ok_or_else(|| invalid("split join requires an index with a format"))?
+                    .0,
+            )
+        } else {
+            None
+        };
+        let unfiltered = !filter.split
+            && !filter.same
+            && !filter.opposite
+            && filter.min_a.is_zero()
+            && filter.min_b.is_zero();
         let render =
             |entry: EntryView<'_>, out: Output<'_>, counts: &mut [usize]| -> Result<(), Error> {
                 match entry {
@@ -513,15 +527,55 @@ pub(super) fn run(
                                 counts[0] = usize::from(index.exists(key, a.interval));
                             } else {
                                 counts[0] = 0;
+                                let a_parts = if filter.split {
+                                    Some(kira_intervals::formats::split_geometry(
+                                        a.interval, a.payload, a_format,
+                                    )?)
+                                } else {
+                                    None
+                                };
+                                let _a_charge = args.memory().reserve(
+                                    Class::Scratch,
+                                    a_parts
+                                        .as_ref()
+                                        .map_or(0, |v| v.capacity() * size_of::<Interval>()),
+                                )?;
+                                let left = a_parts.as_deref().map_or_else(
+                                    || BlockedInterval::new(&a.interval, None),
+                                    BlockedInterval::from_parts,
+                                );
                                 for hit in index.overlapping(key, a.interval) {
-                                    let length =
-                                        a.interval.intersection(hit.interval).unwrap().len();
-                                    if !filter.strand_matches(a.strand, hit.strand())
-                                        || !filter.fractions(
-                                            length,
-                                            a.interval.len(),
-                                            hit.interval.len(),
-                                        )
+                                    if !filter.strand_matches(a.strand, hit.strand()) {
+                                        continue;
+                                    }
+                                    let decoded;
+                                    let cached;
+                                    let right = if let Some(format) = split_format {
+                                        cached = hit.blocks();
+                                        if let Some(parts) = &cached {
+                                            BlockedInterval::new(&hit.interval, Some(parts))
+                                        } else {
+                                            decoded = kira_intervals::formats::split_geometry(
+                                                hit.interval,
+                                                hit.payload(),
+                                                format,
+                                            )?;
+                                            BlockedInterval::from_parts(&decoded)
+                                        }
+                                    } else {
+                                        BlockedInterval::new(&hit.interval, None)
+                                    };
+                                    let _b_charge = args.memory().reserve(
+                                        Class::Scratch,
+                                        if filter.split {
+                                            size_of_val(right.parts)
+                                        } else {
+                                            0
+                                        },
+                                    )?;
+                                    let length = left.overlap(right).shared_bases;
+                                    if length == 0
+                                        || !filter.fractions(length, left.length, right.length)
                                     {
                                         continue;
                                     }

@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 use crate::{Error, Interval, Record, Strand, formats::Format};
 
 mod bounded;
+mod geometry;
 mod projection;
 use crate::{
     formats::{TsvColumns, VariantOverlap},
@@ -77,6 +78,7 @@ pub struct IndexBuilder<'a> {
     format: Option<Format>,
     endpoints: bool,
     projection: Option<(VariantOverlap, TsvColumns, &'a ReferenceDictionary)>,
+    geometry: geometry::Options,
 }
 
 impl<'a> IndexBuilder<'a> {
@@ -122,6 +124,13 @@ impl<'a> IndexBuilder<'a> {
     ) -> Self {
         self.projection = Some((mode, columns, references));
         self.with_endpoints()
+    }
+
+    /// Store the split projection and/or a selected zero-based numeric column.
+    /// Geometry requires a declared input format and selects KINT version 5.
+    pub fn with_geometry(mut self, split: bool, numeric: Option<usize>) -> Self {
+        self.geometry = geometry::Options { split, numeric };
+        self
     }
 
     /// Writes a temporary file alongside the destination and atomically replaces
@@ -182,26 +191,30 @@ impl<'a> IndexBuilder<'a> {
             }
         }
         let mut header = vec![0; SCHEMA_HEADER_SIZE];
-        let (version, header_size) = if let Some((mode, columns, references)) = self.projection {
-            let format = self
-                .format
-                .ok_or_else(|| invalid("projection requires a format"))?;
-            projection::encode(&mut header, format, mode, columns, references)?;
-            (VERSION_WITH_PROJECTION, header.len())
-        } else if self.endpoints {
-            (VERSION_WITH_ENDPOINTS, SCHEMA_HEADER_SIZE)
-        } else if self.format.is_some() {
-            (VERSION_WITH_SCHEMA, SCHEMA_HEADER_SIZE)
-        } else {
-            (VERSION_WITHOUT_SCHEMA, HEADER_SIZE)
-        };
-        let layout = Layout::new(
-            header_size,
-            groups.len(),
-            sorted.len(),
-            text_len,
-            self.endpoints,
-        )?;
+        let (mut version, mut header_size) =
+            if let Some((mode, columns, references)) = self.projection {
+                let format = self
+                    .format
+                    .ok_or_else(|| invalid("projection requires a format"))?;
+                projection::encode(&mut header, format, mode, columns, references)?;
+                (VERSION_WITH_PROJECTION, header.len())
+            } else if self.endpoints {
+                (VERSION_WITH_ENDPOINTS, SCHEMA_HEADER_SIZE)
+            } else if self.format.is_some() {
+                (VERSION_WITH_SCHEMA, SCHEMA_HEADER_SIZE)
+            } else {
+                (VERSION_WITHOUT_SCHEMA, HEADER_SIZE)
+            };
+        let endpoints = self.endpoints || self.geometry.enabled();
+        if self.geometry.enabled() {
+            if self.format.is_none() {
+                return Err(invalid("stored geometry requires an input format"));
+            }
+            self.geometry.encode(&mut header)?;
+            version = geometry::VERSION;
+            header_size = header.len();
+        }
+        let layout = Layout::new(header_size, groups.len(), sorted.len(), text_len, endpoints)?;
 
         let mut maxima = Vec::new();
         maxima
@@ -264,7 +277,7 @@ impl<'a> IndexBuilder<'a> {
             checked.write(&row)?;
             text_offset += record.payload.len();
         }
-        if self.endpoints {
+        if endpoints {
             let mut ends = Vec::new();
             for (_, range) in &groups {
                 ends.clear();
@@ -294,8 +307,12 @@ impl<'a> IndexBuilder<'a> {
         for (name, _) in groups {
             checked.write(name.as_bytes())?;
         }
-        for (_, record) in sorted {
+        for (_, record) in &sorted {
             checked.write(record.payload.as_bytes())?;
+        }
+        if self.geometry.enabled() {
+            self.geometry
+                .write(&mut checked, self.format.unwrap(), &sorted)?;
         }
         let checksum = checked.hasher.finalize();
         let end = writer.stream_position()?;
@@ -503,6 +520,7 @@ pub struct PersistentIndex {
     fingerprint: Option<SourceFingerprint>,
     schema: Option<(Format, usize)>,
     projection: Option<Projection>,
+    geometry: Option<geometry::Geometry>,
     validation_scratch: usize,
 }
 
@@ -521,6 +539,7 @@ pub struct IndexHit<'a> {
     index: &'a PersistentIndex,
     contig: &'a [u8],
     row: &'a [u8],
+    id: usize,
     pub interval: Interval,
 }
 
@@ -534,6 +553,30 @@ impl<'a> IndexHit<'a> {
             read_u64(self.row, 24) as usize,
             read_u32(self.row, 32) as usize,
         )
+    }
+
+    /// Returns the cached finite value when this index stores a numeric column.
+    pub fn numeric(self) -> Option<f64> {
+        self.index
+            .geometry
+            .as_ref()?
+            .numeric(self.index.storage.as_ref(), self.id)
+    }
+
+    /// Returns the cached split geometry when the index stores blocks.
+    pub fn blocks(self) -> Option<crate::blocks::Blocks> {
+        self.index
+            .geometry
+            .as_ref()?
+            .blocks(self.index.storage.as_ref(), self.id)
+    }
+
+    /// Returns the number of reference bases in the stored blocks, if enabled.
+    pub fn block_length(self) -> Option<u64> {
+        self.index
+            .geometry
+            .as_ref()?
+            .block_length(self.index.storage.as_ref(), self.id)
     }
 }
 
@@ -688,6 +731,18 @@ impl PersistentIndex {
         u16::from_le_bytes(self.storage.as_ref()[8..10].try_into().unwrap())
     }
 
+    /// Reports whether this index stores the split geometry of each record.
+    pub fn has_blocks(&self) -> bool {
+        self.geometry
+            .as_ref()
+            .is_some_and(geometry::Geometry::has_blocks)
+    }
+
+    /// Returns the zero-based source column of the cached numeric projection.
+    pub fn numeric_column(&self) -> Option<usize> {
+        self.geometry.as_ref()?.numeric_column()
+    }
+
     /// Versions 1 through 3 did not record how input rows were projected.
     pub fn projection(&self) -> Option<Projection> {
         self.projection
@@ -793,7 +848,10 @@ impl PersistentIndex {
         let version = u16::from_le_bytes(bytes[8..10].try_into().expect("two bytes"));
         let (header_size, schema) = match version {
             VERSION_WITHOUT_SCHEMA => (HEADER_SIZE, None),
-            VERSION_WITH_SCHEMA | VERSION_WITH_ENDPOINTS | VERSION_WITH_PROJECTION => {
+            VERSION_WITH_SCHEMA
+            | VERSION_WITH_ENDPOINTS
+            | VERSION_WITH_PROJECTION
+            | geometry::VERSION => {
                 if bytes.len() < SCHEMA_HEADER_SIZE || bytes[97..100] != [0; 3] {
                     return Err(invalid("truncated or invalid schema header"));
                 }
@@ -802,7 +860,7 @@ impl PersistentIndex {
                 } else {
                     let format = decode_format(bytes[96])?;
                     (
-                        if version == VERSION_WITH_PROJECTION {
+                        if version >= VERSION_WITH_PROJECTION {
                             read_size(bytes, 32)?
                         } else {
                             SCHEMA_HEADER_SIZE
@@ -831,7 +889,8 @@ impl PersistentIndex {
         if read_size(bytes, 32)? != layout.directory
             || read_size(bytes, 40)? != layout.records
             || read_size(bytes, 48)? != layout.text
-            || bytes.len() != layout.size
+            || bytes.len() < layout.size
+            || (version != geometry::VERSION && bytes.len() != layout.size)
         {
             return Err(invalid(
                 "section offsets or file length do not match the header",
@@ -857,10 +916,30 @@ impl PersistentIndex {
             return Err(invalid("checksum mismatch"));
         }
 
-        let projection = if version == VERSION_WITH_PROJECTION {
+        let base_header = if version == geometry::VERSION {
+            header_size
+                .checked_sub(geometry::HEADER_TRAILER)
+                .filter(|&length| length >= SCHEMA_HEADER_SIZE)
+                .ok_or_else(|| invalid("short geometry header"))?
+        } else {
+            header_size
+        };
+        let projection = if version == VERSION_WITH_PROJECTION
+            || (version == geometry::VERSION && base_header > SCHEMA_HEADER_SIZE)
+        {
             Some(projection::decode(
-                &bytes[..header_size],
+                &bytes[..base_header],
                 schema.unwrap().0,
+            )?)
+        } else {
+            None
+        };
+        let geometry = if version == geometry::VERSION {
+            Some(geometry::Geometry::decode(
+                bytes,
+                base_header,
+                layout,
+                records,
             )?)
         } else {
             None
@@ -868,6 +947,7 @@ impl PersistentIndex {
         let mut index = Self {
             validation_scratch: 0,
             projection,
+            geometry,
             storage,
             layout,
             contigs,
@@ -913,6 +993,7 @@ impl PersistentIndex {
         }
 
         let mut ends = Vec::new();
+        let mut next_block = 0;
         for index in 0..self.contigs {
             let row = self.directory_row(index);
             let range = self.contig_records(row);
@@ -933,6 +1014,16 @@ impl PersistentIndex {
                 if self.schema.is_some() {
                     observe_width(&mut width, payload);
                 }
+                if let Some(geometry) = &self.geometry {
+                    geometry.validate(
+                        self.storage.as_ref(),
+                        id,
+                        &mut next_block,
+                        Interval::new(start, end)?,
+                        payload,
+                        self.schema.expect("geometry requires a schema").0,
+                    )?;
+                }
                 decode_strand(record[36])?;
                 if record[37..40] != [0; 3] {
                     return Err(invalid("nonzero reserved record bytes"));
@@ -942,6 +1033,9 @@ impl PersistentIndex {
                 self.validate_endpoints(range.clone(), &mut ends, scratch_limit)?;
             }
             self.validate_maxima(range)?;
+        }
+        if let Some(geometry) = &self.geometry {
+            geometry.validate_end(next_block)?;
         }
         if text_offset != self.layout.text_len {
             return Err(invalid("unreferenced data in the text section"));
@@ -1164,6 +1258,7 @@ impl<'a> Iterator for Query<'a> {
                     index: self.index,
                     contig: self.contig,
                     row,
+                    id: mid,
                     interval,
                 });
             }

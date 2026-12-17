@@ -1323,6 +1323,58 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .ok_or_else(|| invalid("-c must be positive"))?;
     let operation = args.get("-o").unwrap_or("sum");
     Aggregate::new(operation)?;
+    args.one_of(&["-b", "--index"])?;
+    if let Some(path) = args.get("--index") {
+        let index = PersistentIndex::open_with_limit(path, args.memory().available())?;
+        let _held = args.index_memory(&index)?;
+        let _aliases = args.memory().reserve(
+            Class::Index,
+            if args.references.has_aliases() {
+                index.contig_count().saturating_mul(80)
+            } else {
+                0
+            },
+        )?;
+        let keys = IndexKeys::new(args, &index)?;
+        let filter = Filter::new(args)?;
+        let cached =
+            index.numeric_column() == Some(column) && !matches!(operation, "distinct" | "collapse");
+        let (reader, _) = args.reader(args.require("-a")?, "--a-format")?;
+        return reader.visit_views(|entry| {
+            let EntryView::Record(row) = entry else {
+                return Ok(());
+            };
+            let mut values = Aggregate::new(operation)?;
+            let mut found = false;
+            let initial = args.memory().available();
+            let mut remaining = initial;
+            for hit in index.overlapping(keys.lookup(row.contig), row.interval) {
+                if !filter.strand_matches(row.strand, hit.strand()) {
+                    continue;
+                }
+                found = true;
+                let number = if cached { hit.numeric() } else { None };
+                let field = if number.is_some() {
+                    ""
+                } else {
+                    hit.payload()
+                        .split('\t')
+                        .nth(column)
+                        .ok_or_else(|| invalid(format!("B input lacks column {}", column + 1)))?
+                };
+                values.push_cached(field, number, &mut remaining)?;
+            }
+            let _scratch = args.memory().reserve(Class::Scratch, initial - remaining)?;
+            write!(out, "{}\t", row.payload)?;
+            if found {
+                values.write(out)?;
+            } else {
+                out.write_all(args.get("-null").unwrap_or(".").as_bytes())?;
+            }
+            writeln!(out)?;
+            Ok(())
+        });
+    }
     enum Field {
         Missing,
         Number(f64),
