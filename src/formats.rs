@@ -191,6 +191,7 @@ pub struct IntervalReader<R> {
     variant_overlap: VariantOverlap,
     vcf_version: Option<String>,
     strict_vcf: bool,
+    reference_bounds: bool,
     finished: bool,
     capture: bool,
     blocks: Option<Blocks>,
@@ -216,6 +217,7 @@ impl<R: BufRead> IntervalReader<R> {
             variant_overlap: VariantOverlap::default(),
             vcf_version: None,
             strict_vcf: false,
+            reference_bounds: false,
             finished: false,
             capture: false,
             blocks: None,
@@ -250,6 +252,12 @@ impl<R: BufRead> IntervalReader<R> {
     /// Choose the reference projection for VCF entries only.
     pub fn with_variant_overlap(mut self, mode: VariantOverlap) -> Self {
         self.variant_overlap = mode;
+        self
+    }
+
+    /// Check complete VCF spans against known lengths under narrower projections.
+    pub fn with_reference_bounds(mut self, enabled: bool) -> Self {
+        self.reference_bounds = enabled;
         self
     }
 
@@ -400,6 +408,21 @@ impl<R: BufRead> IntervalReader<R> {
                 }
                 if let Some(references) = &self.references {
                     record.contig = references.canonical(record.contig);
+                    if self.reference_bounds
+                        && self.format == Format::Vcf
+                        && self.variant_overlap != VariantOverlap::RecordSpan
+                        && references.has_length(record.contig)
+                    {
+                        let full = variant::interval(
+                            line,
+                            variant::Options {
+                                mode: VariantOverlap::RecordSpan,
+                                version: self.vcf_version.as_deref(),
+                                strict: self.strict_vcf,
+                            },
+                        )?;
+                        references.check_bounds(record.contig, full, true)?;
+                    }
                 } else if let Some(name) = self
                     .aliases
                     .as_ref()

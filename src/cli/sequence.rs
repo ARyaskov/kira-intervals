@@ -599,6 +599,79 @@ fn nuc(
     Ok(())
 }
 
+pub(super) struct VariantReference {
+    source: Reference,
+    _charge: Reservation,
+}
+
+impl VariantReference {
+    pub(super) fn open(args: &Args, path: &str) -> Result<Self, Error> {
+        let initial = args.memory().available();
+        let mut memory = initial;
+        let source =
+            if !matches!(path, "-" | "stdin") && Path::new(&format!("{path}.fai")).try_exists()? {
+                faidx::open(path, &args.references, &mut memory, None)?
+            } else {
+                Reference::read(
+                    open_text(path, args.buffer()?)?,
+                    false,
+                    &args.references,
+                    &mut memory,
+                )?
+            };
+        Ok(Self {
+            source,
+            _charge: args.memory().reserve(Class::Index, initial - memory)?,
+        })
+    }
+
+    pub(super) fn check(
+        &mut self,
+        row: kira_intervals::formats::RecordView<'_>,
+    ) -> Result<(), Error> {
+        let &id = self
+            .source
+            .ids
+            .get(row.contig)
+            .ok_or_else(|| invalid(format!("unknown FASTA contig {:?}", row.contig)))?;
+        if let Some(indexed) = &mut self.source.indexed {
+            indexed.validate_contig(&self.source.contigs[id], id)?;
+        }
+        let expected = row
+            .payload
+            .split('\t')
+            .nth(3)
+            .ok_or_else(|| invalid("missing REF allele"))?
+            .as_bytes();
+        let start = row
+            .payload
+            .split('\t')
+            .nth(1)
+            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|pos| pos.checked_sub(1))
+            .ok_or_else(|| invalid("invalid VCF position"))?;
+        let end = start
+            .checked_add(expected.len() as u64)
+            .ok_or_else(|| invalid("REF coordinate overflow"))?;
+        if end > self.source.contigs[id].len {
+            return Err(invalid("REF exceeds FASTA length"));
+        }
+        let mut offset = 0;
+        self.source
+            .visit(id, &[Interval::new(start, end)?], false, false, |chunk| {
+                if !chunk.eq_ignore_ascii_case(&expected[offset..offset + chunk.len()]) {
+                    return Err(invalid(format!(
+                        "VCF REF mismatch at {}:{}",
+                        row.contig,
+                        start + 1
+                    )));
+                }
+                offset += chunk.len();
+                Ok(())
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -326,6 +326,10 @@ pub(super) fn bedpe(command: &str, args: &Args, out: Output<'_>) -> Result<(), E
         count += 1;
         for (orientation, data) in [("first", pair.first), ("second", pair.second)] {
             if let Some(end) = data {
+                if args.has("-g") {
+                    args.references
+                        .check_bounds(end.contig, end.interval, true)?;
+                }
                 bases += u128::from(end.interval.len());
                 if command == "convert" && (ends == "both" || ends == orientation) {
                     let contig = args.references.canonical(end.contig);

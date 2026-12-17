@@ -74,6 +74,35 @@ impl ReferenceDictionary {
         self.aliases.get(name).map_or(name, String::as_str)
     }
 
+    pub(crate) fn has_length(&self, name: &str) -> bool {
+        self.metadata
+            .lock()
+            .is_ok_and(|m| m.lengths.contains_key(self.canonical(name)))
+    }
+
+    /// Check a full record span against a known canonical reference length.
+    pub fn check_bounds(
+        &self,
+        name: &str,
+        span: crate::Interval,
+        required: bool,
+    ) -> Result<(), Error> {
+        let name = self.canonical(name);
+        let meta = self
+            .metadata
+            .lock()
+            .map_err(|_| Error::Invalid("reference dictionary unavailable".into()))?;
+        match meta.lengths.get(name) {
+            Some(&length) if span.end() > length => Err(Error::Invalid(format!(
+                "interval {name}:{}-{} exceeds reference length {length}",
+                span.start(),
+                span.end()
+            ))),
+            None if required => Err(Error::Invalid(format!("unknown reference {name:?}"))),
+            _ => Ok(()),
+        }
+    }
+
     pub fn has_aliases(&self) -> bool {
         !self.aliases.is_empty()
     }

@@ -146,7 +146,7 @@ fn schema(command: &str) -> Option<Schema> {
         ),
         "query" => ("--index --region", "--bed --sectioned", ""),
         "inspect" => ("--index --verify-source", "--sectioned", ""),
-        "validate" => ("-i --input", "--strict", ""),
+        "validate" => ("-i --input -g --check-ref", "--strict", ""),
         "stats" => ("-i --input", "", ""),
         "convert" => ("-i --input --to --ends", "-split", ""),
         _ => return None,
@@ -976,6 +976,29 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 },
                 |format| format == "bedpe",
             );
+            check_stdin(
+                std::iter::once(input)
+                    .chain(args.get("-g"))
+                    .chain(args.get("--check-ref")),
+            )?;
+            let sizes = args
+                .get("-g")
+                .map(|path| transforms::genome(args, path))
+                .transpose()?;
+            let remaining = args
+                .budget
+                .after_genome(sizes.as_deref().unwrap_or_default())?
+                .remaining;
+            let _sizes = args.retained(remaining)?;
+            let known = sizes.map(|sizes| {
+                sizes
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect::<BTreeSet<_>>()
+            });
+            if bedpe && args.has("--check-ref") {
+                return Err(invalid("--check-ref requires VCF input"));
+            }
             if bedpe && args.has("--strict") {
                 return Err(invalid("--strict requires VCF input"));
             }
@@ -989,7 +1012,18 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             if args.has("--strict") && format != Format::Vcf {
                 return Err(invalid("--strict requires VCF input"));
             }
-            let reader = reader.with_strict_vcf(args.has("--strict"));
+            let reader = reader
+                .with_strict_vcf(args.has("--strict"))
+                .with_reference_bounds(command == "validate");
+            let mut reference = args
+                .get("--check-ref")
+                .map(|path| {
+                    if format != Format::Vcf {
+                        return Err(invalid("--check-ref requires VCF input"));
+                    }
+                    sequence::VariantReference::open(args, path)
+                })
+                .transpose()?;
             let to = args.get("--to").unwrap_or("bed");
             if command == "convert" && to != "bed" {
                 return Err(invalid("convert supports only --to bed"));
@@ -1000,6 +1034,25 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 let EntryView::Record(record) = entry else {
                     return Ok(());
                 };
+                if command == "validate" {
+                    if known
+                        .as_ref()
+                        .is_some_and(|names| !names.contains(record.contig))
+                    {
+                        return Err(invalid(format!(
+                            "unknown genome contig {:?}",
+                            record.contig
+                        )));
+                    }
+                    args.references.check_bounds(
+                        record.contig,
+                        record.interval,
+                        known.is_some(),
+                    )?;
+                    if let Some(reference) = &mut reference {
+                        reference.check(record)?;
+                    }
+                }
                 if command == "convert" {
                     if args.has("-split") {
                         for part in kira_intervals::formats::split_geometry(
