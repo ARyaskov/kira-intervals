@@ -391,12 +391,17 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     }
     let mut region_blocks = Vec::new();
     if split {
-        take_memory(&mut remaining, regions.len(), size_of::<Vec<Interval>>())?;
+        take_memory(
+            &mut remaining,
+            regions.len(),
+            size_of::<(Vec<Interval>, u64)>(),
+        )?;
         region_blocks.reserve_exact(regions.len());
         for region in &regions {
             let blocks = split_blocks(region, format)?;
             take_memory(&mut remaining, blocks.capacity(), size_of::<Interval>())?;
-            region_blocks.push(blocks);
+            let length = blocks.iter().map(|block| block.len()).sum::<u64>();
+            region_blocks.push((blocks, length));
         }
     }
 
@@ -414,10 +419,11 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 {
                     return false;
                 }
-                let region_intervals = if split {
-                    region_blocks[row].as_slice()
+                let (region_intervals, region_length) = if split {
+                    let (blocks, length) = &region_blocks[row];
+                    (blocks.as_slice(), *length)
                 } else {
-                    slice::from_ref(&region.interval)
+                    (slice::from_ref(&region.interval), region.interval.len())
                 };
                 let overlap =
                     kira_intervals::blocks::block_intersections(region_intervals, read.blocks)
@@ -426,7 +432,6 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 if overlap == 0 {
                     return false;
                 }
-                let region_length = region_intervals.iter().map(|b| b.len()).sum::<u64>();
                 // BEDTools 2.31.1 uses the alignment footprint and a strict
                 // threshold only on its split path. Native thresholds are inclusive.
                 if bedtools {
@@ -459,25 +464,30 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                     }
                 }
                 Assignment::Fractional => {
-                    let mut count = 0u64;
-                    let mut recipient = 0;
+                    let mut count = 0usize;
+                    let mut recipients = [0; 16];
                     region_index.visit(read.contig, read.span, |row, region| {
                         if passes(row, region) {
+                            if let Some(slot) = recipients.get_mut(count) {
+                                *slot = row;
+                            }
                             count += 1;
-                            recipient = row;
                         }
                     });
-                    if count == 1 {
-                        fractional[recipient * columns + column].add(1.0);
-                    } else if count > 1 {
+                    if count != 0 {
                         let weight = 1.0 / count as f64;
-                        // Revisit candidates without retaining a list proportional
-                        // to the number of overlapping regions for this unit.
-                        region_index.visit(read.contig, read.span, |row, region| {
-                            if passes(row, region) {
+                        if let Some(rows) = recipients.get(..count) {
+                            for &row in rows {
                                 fractional[row * columns + column].add(weight);
                             }
-                        });
+                        } else {
+                            // Bound scratch space when many regions match a unit.
+                            region_index.visit(read.contig, read.span, |row, region| {
+                                if passes(row, region) {
+                                    fractional[row * columns + column].add(weight);
+                                }
+                            });
+                        }
                     }
                 }
             }

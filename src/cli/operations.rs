@@ -464,6 +464,13 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         let (a, a_format) = args.reader(a_path, "--a-format")?;
         (a, a_format, rows, blocks)
     };
+    budget = budget
+        .checked_sub(blocks.len().saturating_mul(size_of::<u64>()))
+        .ok_or_else(|| invalid("block lengths exceed --memory-limit"))?;
+    let lengths: Vec<u64> = blocks
+        .iter()
+        .map(|parts| parts.iter().map(|span| span.len()).sum())
+        .collect();
     let _index = args.retained(budget)?;
     let index = Feature::index(&b, args.threads);
     let filter = Filter::new(args)?;
@@ -476,6 +483,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let reject = command == "subtract" && args.has("-A");
     let need_spans = !reject && !args.has("-counts") && !mean && !ordered_breadth;
     let mut summary = Histogram::new(args.memory());
+    let collect_direct = need_spans && !args.has("-f") && !args.has("-F");
     let mut grand_length = 0u128;
     let max_parts = blocks.iter().map(Vec::len).max().unwrap_or(1);
     parallel::ordered_with_state(
@@ -550,26 +558,28 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 } else {
                     std::slice::from_ref(&other.interval)
                 };
-                let metrics = query.overlap(kira_intervals::blocks::BlockedInterval::from_parts(
-                    other_blocks,
-                ));
-                if metrics.shared_bases == 0
-                    || !filter.fractions(
-                        metrics.shared_bases,
-                        metrics.left_bases,
-                        metrics.right_bases,
-                    )
-                {
-                    return false;
+                let mut shared = 0;
+                if !collect_direct {
+                    shared = block_intersections(query_blocks, other_blocks)
+                        .map(Interval::len)
+                        .sum();
+                    let other_length = lengths
+                        .get(id)
+                        .copied()
+                        .unwrap_or_else(|| other.interval.len());
+                    if shared == 0 || !filter.fractions(shared, query.length, other_length) {
+                        return false;
+                    }
+                    count += 1;
                 }
-                count += 1;
                 if mean {
-                    area += u128::from(metrics.shared_bases);
+                    area += u128::from(shared);
                 } else if ordered_breadth {
                     // IntervalIndex visits by start. Clipping to a fixed domain preserves that order.
                     let span = row.interval.intersection(other.interval).unwrap();
                     breadth += extend_breadth(span, &mut covered_end);
                 } else if need_spans {
+                    let before = spans.len();
                     for span in block_intersections(query_blocks, other_blocks) {
                         // Includes vector slack, sorted events, segments and optional zero runs.
                         status = scratch.reserve(event_cost, "overlap events");
@@ -587,6 +597,9 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                             }
                         }
                         spans.push(span);
+                    }
+                    if collect_direct && spans.len() > before {
+                        count += 1;
                     }
                 }
                 reject

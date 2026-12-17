@@ -92,6 +92,17 @@ pub fn block_intersections<'a>(
     left: &'a [Interval],
     right: &'a [Interval],
 ) -> impl Iterator<Item = Interval> + 'a {
+    // Skip long disjoint prefixes without searching tiny block lists.
+    let skip = |blocks: &[Interval], other: &[Interval]| {
+        if blocks.len() > 16
+            && let Some(first) = other.first()
+        {
+            blocks.partition_point(|part| part.end() <= first.start())
+        } else {
+            0
+        }
+    };
+    let (left, right) = (&left[skip(left, right)..], &right[skip(right, left)..]);
     let mut left = left.iter().peekable();
     let mut right = right.iter().peekable();
     std::iter::from_fn(move || {
