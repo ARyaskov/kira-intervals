@@ -116,7 +116,7 @@ fn schema(command: &str) -> Option<Schema> {
         ),
         "groupby" => ("-i -g -c -o", "-inheader -outheader", ""),
         "expand" => ("-i -c", "", ""),
-        "batch" => ("--index --manifest", "", ""),
+        "batch" => ("--index --manifest", "--framed", ""),
         "getfasta" => (
             "-fi -bed -fo --verify-reference",
             "-s -name -name+ -nameOnly -split -tab -bedOut -fullHeader -rna",
@@ -192,6 +192,7 @@ impl MemoryBudget {
 #[derive(Clone)]
 struct Args {
     spill_bytes: Arc<std::sync::atomic::AtomicU64>,
+    resolved_seed: Arc<std::sync::OnceLock<u64>>,
     batch_times: Arc<std::sync::OnceLock<(f64, f64)>>,
     threads: usize,
     budget: MemoryBudget,
@@ -221,9 +222,10 @@ impl Args {
     }
 
     fn parse(schema: &Schema, raw: Vec<String>) -> Result<Self, Error> {
-        let shared = "--format --variant-overlap --memory-limit --buffer-size --threads --columns --aliases --assembly";
+        let shared = "--format --variant-overlap --memory-limit --buffer-size --threads --columns --aliases --assembly --stats-file";
         let mut args = Self {
             spill_bytes: Arc::default(),
+            resolved_seed: Arc::default(),
             batch_times: Arc::default(),
             threads: 1,
             budget: MemoryBudget::default(),
@@ -628,6 +630,21 @@ fn parse_region(value: &str) -> Result<(&str, Interval), Error> {
     ))
 }
 
+fn json_string(value: &str) -> String {
+    use std::fmt::Write;
+    let mut text = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            '\0'..='\x1f' => write!(text, "\\u{:04x}", c as u32).unwrap(),
+            _ => text.push(c),
+        }
+    }
+    text.push('"');
+    text
+}
+
 pub fn run(
     mut raw: impl Iterator<Item = String>,
     backend: Backend,
@@ -656,23 +673,12 @@ pub fn run(
     if raw.as_slice() == ["--help"] || raw.as_slice() == ["-h"] {
         writeln!(
             out,
-            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --variant-overlap --columns --aliases --assembly --memory-limit --buffer-size --threads --stats --stats-json --quiet --verbose --gzip --bgzf",
+            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --variant-overlap --columns --aliases --assembly --memory-limit --buffer-size --threads --stats --stats-json --stats-file --quiet --verbose --gzip --bgzf",
             schema.values, schema.lists, schema.switches
         )?;
         return Ok(());
     }
     let args = Args::parse(&schema, raw)?;
-    if matches!(command.as_str(), "coverage" | "genomecov" | "multicov")
-        && args.has("--tmp-dir")
-        && !matches!(
-            args.get("--fragment-order"),
-            Some("external" | "coordinate")
-        )
-    {
-        return Err(invalid(
-            "--tmp-dir requires external or coordinate fragment grouping",
-        ));
-    }
     let start = std::time::Instant::now();
     args.one_of(&["--stats-json", "--stats"])?;
     let diagnostics = !args.has("--quiet")
@@ -680,39 +686,65 @@ pub fn run(
             || args.has("--stats-json")
             || args.has("--verbose")
             || std::env::var("KIRA_STATS").is_ok_and(|value| value == "1"));
-    args.one_of(&["--gzip", "--bgzf"])?;
-    let result = if args.has("--bgzf") {
-        #[cfg(feature = "compression")]
+    let stats_path = args.get("--stats-file").map(Path::new);
+    if let Some(path) = stats_path
+        && (path.try_exists()?
+            || ["--output", "-fo"]
+                .iter()
+                .filter_map(|key| args.get(key))
+                .any(|p| Path::new(p) == path))
+    {
+        return Err(invalid(
+            "--stats-file requires a new path separate from command output",
+        ));
+    }
+    let result = (|| -> Result<(), Error> {
+        if matches!(command.as_str(), "coverage" | "genomecov" | "multicov")
+            && args.has("--tmp-dir")
+            && !matches!(
+                args.get("--fragment-order"),
+                Some("external" | "coordinate")
+            )
         {
-            if args.has("-fo") || matches!(command.as_str(), "index" | "bedtobam") {
-                return Err(invalid("--bgzf is for text stdout only"));
-            }
-            let mut encoder = tracks_io::Bgzf::new(out);
-            execute(&command, &args, backend, &mut encoder)?;
-            encoder.finish()?;
-            Ok(())
+            return Err(invalid(
+                "--tmp-dir requires external or coordinate fragment grouping",
+            ));
         }
-        #[cfg(not(feature = "compression"))]
-        return Err(invalid("--bgzf requires compression support"));
-    } else if args.has("--gzip") {
-        #[cfg(feature = "compression")]
-        {
-            if args.has("-fo") || command == "index" || command == "bedtobam" {
-                return Err(invalid(
-                    "--gzip applies only to text output written to stdout",
-                ));
+        args.one_of(&["--gzip", "--bgzf"])?;
+        if args.has("--bgzf") {
+            #[cfg(feature = "compression")]
+            {
+                if args.has("-fo") || matches!(command.as_str(), "index" | "bedtobam") {
+                    return Err(invalid("--bgzf is for text stdout only"));
+                }
+                let mut encoder = tracks_io::Bgzf::new(&mut *out);
+                execute(&command, &args, backend, &mut encoder)?;
+                encoder.finish()?;
             }
-            let mut encoder = flate2::write::GzEncoder::new(out, flate2::Compression::default());
-            execute(&command, &args, backend, &mut encoder)?;
-            encoder.finish()?;
-            Ok(())
-        }
-        #[cfg(not(feature = "compression"))]
-        return Err(invalid("--gzip requires the compression feature"));
-    } else {
-        execute(&command, &args, backend, out)
-    };
-    if diagnostics {
+            #[cfg(not(feature = "compression"))]
+            return Err(invalid("--bgzf requires compression support"));
+        } else if args.has("--gzip") {
+            #[cfg(feature = "compression")]
+            {
+                if args.has("-fo") || command == "index" || command == "bedtobam" {
+                    return Err(invalid(
+                        "--gzip applies only to text output written to stdout",
+                    ));
+                }
+                let mut encoder =
+                    flate2::write::GzEncoder::new(&mut *out, flate2::Compression::default());
+                execute(&command, &args, backend, &mut encoder)?;
+                encoder.finish()?;
+            }
+            #[cfg(not(feature = "compression"))]
+            return Err(invalid("--gzip requires the compression feature"));
+        } else {
+            execute(&command, &args, backend, out)?
+        };
+        out.flush()?;
+        Ok(())
+    })();
+    if diagnostics || stats_path.is_some() {
         let usage = args.memory().usage();
         let [index, active, scratch] = usage.peaks;
         let elapsed = start.elapsed().as_secs_f64() * 1000.;
@@ -720,21 +752,59 @@ pub fn run(
         let workers = parallel::workers_created();
         let limit = usage.limit;
         let peak = usage.peak;
-        if args.has("--stats-json") {
-            // All string fields are known command names, enum values or SemVer.
+        if args.has("--stats-json") || stats_path.is_some() {
+            let seed = args
+                .resolved_seed
+                .get()
+                .map_or("null".to_string(), u64::to_string);
+            let error = result
+                .as_ref()
+                .err()
+                .map_or("null".to_string(), |e| json_string(&e.to_string()));
+            let policies = [
+                "--assignment",
+                "--unit",
+                "--multimapping",
+                "--variant-overlap",
+                "--fragment-scope",
+                "--algorithm",
+                "--alignment-backend",
+                "--annotation-profile",
+            ]
+            .iter()
+            .filter_map(|key| {
+                args.get(key)
+                    .map(|v| format!(r#""{}":{}"#, &key[2..], json_string(v)))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+
             let times = args
                 .batch_times
                 .get()
                 .map_or_else(String::new, |(open, query)| {
                     format!(r#","index_open_ms":{open:.6},"batch_query_ms":{query:.6}"#)
                 });
-            eprintln!(
-                r#"{{"schema_version":1,"version":"{}","command":"{command}","success":{},"simd":"{backend}","threads":{},"workers_created":{workers},"elapsed_ms":{elapsed:.6},"memory_limit_bytes":{limit},"memory_peak_reserved_bytes":{peak},"memory_index_bytes":{index},"memory_active_bytes":{active},"memory_scratch_bytes":{scratch},"spill_bytes":{spill}{times}}}"#,
+            let json = format!(
+                r#"{{"schema_version":1,"version":"{}","command":"{command}","success":{},"simd":"{backend}","threads":{},"workers_created":{workers},"elapsed_ms":{elapsed:.6},"memory_limit_bytes":{limit},"memory_peak_reserved_bytes":{peak},"memory_index_bytes":{index},"memory_active_bytes":{active},"memory_scratch_bytes":{scratch},"spill_bytes":{spill},"seed":{seed},"error":{error},"requested_policies":{{{policies}}}{times}}}"#,
                 env!("CARGO_PKG_VERSION"),
                 result.is_ok(),
                 args.threads
             );
-        } else {
+            if diagnostics && args.has("--stats-json") {
+                eprintln!("{json}");
+            }
+            if let Some(path) = stats_path {
+                let parent = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let mut file = tempfile::NamedTempFile::new_in(parent)?;
+                writeln!(file, "{json}")?;
+                file.persist_noclobber(path).map_err(|e| e.error)?;
+            }
+        }
+        if diagnostics && !args.has("--stats-json") {
             let times = args
                 .batch_times
                 .get()

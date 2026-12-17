@@ -382,7 +382,11 @@ impl Random {
             let index = args.number("--replicate", 0u64)?;
             seed = Self::mix(seed.wrapping_add(Self::STEP.wrapping_mul(index.wrapping_add(1))));
         }
-        if (value == "auto" || replicate.is_some()) && !args.has("--quiet") {
+        let _ = args.resolved_seed.set(seed);
+        if (value == "auto" || replicate.is_some())
+            && !args.has("--quiet")
+            && !args.has("--stats-json")
+        {
             writeln!(std::io::stderr().lock(), "seed\t{seed}")?;
         }
         Ok(Self(seed))

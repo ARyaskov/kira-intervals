@@ -175,6 +175,78 @@ fn expand(args: &Args, out: Output<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+use kira_intervals::persistent::{BatchEvent, BatchOperation, BatchRequest};
+
+pub(super) fn batch_rows(
+    args: &Args,
+) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {
+    let mut input = rows(args, args.require("--manifest")?)?;
+    if input.next().transpose()?.as_deref() != Some("kira-intervals-batch\t1") {
+        return Err(invalid(
+            "expected manifest header kira-intervals-batch<TAB>1",
+        ));
+    }
+    Ok(input)
+}
+
+pub(super) fn batch_request(row: &str) -> Result<Option<BatchRequest<'_>>, Error> {
+    if row.is_empty() || row.starts_with('#') {
+        return Ok(None);
+    }
+    let mut fields = row.split('\t');
+    let (Some(id), Some(operation), Some(region), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(invalid(
+            "batch rows must have three fields: ID, operation, region",
+        ));
+    };
+    if id.is_empty() {
+        return Err(invalid("batch operation ID is empty"));
+    }
+    let (contig, interval) = parse_region(region)?;
+    let operation = match operation {
+        "count" => BatchOperation::Count,
+        "exists" => BatchOperation::Exists,
+        "query" => BatchOperation::Query,
+        _ => {
+            return Err(invalid(format!(
+                "unsupported batch operation {operation:?}"
+            )));
+        }
+    };
+    Ok(Some(BatchRequest {
+        id,
+        operation,
+        contig,
+        interval,
+    }))
+}
+
+pub(super) fn batch_event(
+    out: Output<'_>,
+    id: &str,
+    event: BatchEvent<'_>,
+    framed: bool,
+) -> Result<(), Error> {
+    if framed {
+        match event {
+            BatchEvent::Count(n) => writeln!(out, "{id}\tcount\t{n}")?,
+            BatchEvent::Exists(found) => writeln!(out, "{id}\texists\t{}", u8::from(found))?,
+            BatchEvent::Hit(hit) => writeln!(out, "{id}\thit\t{}", hit.payload)?,
+            BatchEvent::Complete => writeln!(out, "{id}\tcomplete")?,
+        }
+    } else {
+        match event {
+            BatchEvent::Count(n) => writeln!(out, "{id}\t{n}")?,
+            BatchEvent::Exists(found) => writeln!(out, "{id}\t{}", u8::from(found))?,
+            BatchEvent::Hit(hit) => writeln!(out, "{id}\t{}", hit.payload)?,
+            BatchEvent::Complete => {}
+        }
+    }
+    Ok(())
+}
+
 fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let start = std::time::Instant::now();
     let index = PersistentIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
@@ -193,13 +265,7 @@ fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
         },
     )?;
     let keys = IndexKeys::new(args, &index)?;
-    let path = args.require("--manifest")?;
-    let mut rows = rows(&manifest_args, path)?;
-    if rows.next().transpose()?.as_deref() != Some("kira-intervals-batch\t1") {
-        return Err(invalid(
-            "expected manifest header kira-intervals-batch<TAB>1",
-        ));
-    }
+    let rows = batch_rows(&manifest_args)?;
     let query = std::time::Instant::now();
     parallel::ordered(
         args,
@@ -208,45 +274,13 @@ fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
         rows,
         |row| (row.capacity(), 0),
         |row, out, _| {
-            if row.is_empty() || row.starts_with('#') {
+            let Some(mut request) = batch_request(&row)? else {
                 return Ok(());
-            }
-            let fields: Vec<_> = row.split('\t').collect();
-            let [id, operation, region] = fields.as_slice() else {
-                return Err(invalid(
-                    "batch rows must have three fields: ID, operation, region",
-                ));
             };
-            use kira_intervals::persistent::{BatchEvent, BatchOperation, BatchRequest};
-            let (contig, interval) = parse_region(region)?;
-            let contig = keys.lookup(args.references.canonical(contig));
-            let operation = match *operation {
-                "count" => BatchOperation::Count,
-                "exists" => BatchOperation::Exists,
-                "query" => BatchOperation::Query,
-                _ => {
-                    return Err(invalid(format!(
-                        "unsupported batch operation {operation:?}"
-                    )));
-                }
-            };
-            index.batch(
-                [BatchRequest {
-                    id,
-                    operation,
-                    contig,
-                    interval,
-                }],
-                |id, event| {
-                    match event {
-                        BatchEvent::Count(n) => writeln!(out, "{id}\t{n}")?,
-                        BatchEvent::Exists(found) => writeln!(out, "{id}\t{}", u8::from(found))?,
-                        BatchEvent::Hit(hit) => writeln!(out, "{id}\t{}", hit.payload)?,
-                        BatchEvent::Complete => {}
-                    }
-                    Ok(())
-                },
-            )
+            request.contig = keys.lookup(args.references.canonical(request.contig));
+            index.batch([request], |id, event| {
+                batch_event(out, id, event, args.has("--framed"))
+            })
         },
         out,
     )?;
