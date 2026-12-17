@@ -81,6 +81,34 @@ impl ReferenceDictionary {
         Ok(())
     }
 
+    /// Fingerprint sorted, length-prefixed alias pairs independently of input order.
+    pub fn alias_fingerprint(&self) -> (usize, u32) {
+        let mut pairs: Vec<_> = self.aliases.iter().collect();
+        pairs.sort_unstable();
+        let mut hash = crc32fast::Hasher::new();
+        for (key, value) in pairs {
+            for field in [key, value] {
+                hash.update(&(field.len() as u64).to_le_bytes());
+                hash.update(field.as_bytes());
+            }
+        }
+        (self.aliases.len(), hash.finalize())
+    }
+
+    pub(crate) fn lengths(&self) -> Result<Vec<(String, u64)>, Error> {
+        let state = self
+            .metadata
+            .lock()
+            .map_err(|_| Error::Invalid("reference dictionary unavailable".into()))?;
+        let mut sorted: Vec<_> = state
+            .lengths
+            .iter()
+            .map(|(name, length)| (name.clone(), *length))
+            .collect();
+        sorted.sort_unstable();
+        Ok(sorted)
+    }
+
     pub fn assembly(&self) -> Result<Option<String>, Error> {
         self.metadata
             .lock()

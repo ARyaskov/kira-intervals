@@ -1,4 +1,4 @@
-# KINT versions 1, 2 and 3
+# KINT versions 1 through 4
 
 A KINT file stores immutable, exact-contig interval queries over zero-based,
 half-open ranges. Coordinates use unsigned 64-bit integers. The writer retains
@@ -23,7 +23,7 @@ The first 96 bytes of the header have the following fields.
 | Offset | Width | Field |
 | ---: | ---: | --- |
 | 0 | 8 | Magic bytes `4b 49 4e 54 0d 0a 1a 0a` |
-| 8 | 2 | Version, 1 without schema, 2 with schema, 3 with endpoints |
+| 8 | 2 | Version, 1 without schema, 2 with schema, 3 with endpoints, 4 with projection metadata |
 | 10 | 1 | Encoding marker, currently 1 for little-endian |
 | 11 | 1 | Coordinate width in bytes, currently 8 |
 | 12 | 1 | Index layout, currently 1 for the median tree |
@@ -31,9 +31,9 @@ The first 96 bytes of the header have the following fields.
 | 14 | 2 | Reserved, zero |
 | 16 | 8 | Contig count |
 | 24 | 8 | Record count |
-| 32 | 8 | Directory offset, 96 in version 1 or 104 in versions 2 and 3 |
+| 32 | 8 | Directory offset, 96 in version 1, 104 in versions 2 and 3, variable in version 4 |
 | 40 | 8 | Record offset, equal to directory offset plus 32 times contig count |
-| 48 | 8 | Text offset, equal to record offset plus 40 times record count (56 times in version 3) |
+| 48 | 8 | Text offset, equal to record offset plus 40 times record count (56 times in versions 3 and 4) |
 | 56 | 8 | Text length in bytes |
 | 64 | 8 | Assembly identity length in bytes |
 | 72 | 8 | Source provenance label length in bytes |
@@ -53,9 +53,11 @@ Version 2 adds these checksummed fields before the contig directory.
 | 100 | 4 | Shared number of tab-separated fields in source payloads. Zero denotes mixed widths or an index with no records. |
 
 The reader checks the declared field count against the stored payloads.
-The library reader supports all three versions. The library builder writes version 1
+The library reader supports all four versions. The library builder writes version 1
 by default for consumers using older readers, and version 2 when configured
-with `with_format`. The CLI writes version 3 by default. Use `index --compact` to produce version 2 for older readers. To use an indexed
+with `with_format`. The CLI writes version 4 by default. Use `index --compact` to
+produce version 2 for older readers, omitting projection metadata and endpoint
+arrays. To use an indexed
 database for `intersect -wao` or `-loj`, build an index with a fixed-width
 schema from the original source. All versions support query and count
 operations. Older readers reject newer versions.
@@ -160,3 +162,45 @@ Opening verifies these arrays against the actual records using a scratch
 vector up to eight bytes per record of the largest contig and a sort of
 its ends. An unfiltered count then uses two binary searches. For one-off
 or space-sensitive workloads the compact layout avoids this extra work.
+
+## Version 4 projection metadata
+
+The CLI and the library builder with `with_format` and `with_projection`
+write version 4. This layout retains both endpoint arrays and adds the
+following checksummed fields between the schema and directory.
+
+| Offset | Width | Field |
+| ---: | ---: | --- |
+| 104 | 2 | Projection policy version, currently 1 |
+| 106 | 1 | Coordinate convention, 1 for zero-based half-open u64 |
+| 107 | 1 | VCF overlap mode, 1 for pos, 2 for record, 3 for affected, zero for other formats |
+| 108 | 4 | IEEE CRC-32 of the alias dictionary |
+| 112 | 8 | Alias pair count |
+| 120 | 32 | Four one-based u64 TSV columns for contig, start, end and optional strand. Zero denotes an absent strand. All four are zero for other formats. |
+| 152 | 8 | Number of known reference lengths |
+| 160 | Variable | Reference lengths followed by zero padding to the next eight-byte boundary |
+
+Each length entry contains the byte count of the canonical name and
+reference length as two u64 integers followed by the UTF-8 name. Names
+are strictly sorted by bytes and include declarations for references
+without records. Unknown lengths have no entry. Readers reject unknown
+policies, malformed tables and inconsistent format-specific fields.
+
+The alias checksum covers pairs sorted by alias. Each alias and its
+target are encoded as an eight-byte little-endian byte count followed by
+UTF-8 bytes. An empty dictionary has count and checksum zero. This check
+helps detect accidental configuration changes. It does not authenticate
+the dictionary or establish biological assembly identity.
+
+Use `inspect --index FILE` to review the stored interpretation without
+supplying the original dictionary. For an index built with aliases, pass
+the same mapping to query, batch and intersect. Row order is irrelevant.
+An index built without aliases still permits unambiguous read-time aliases.
+Indexed joins compare known lengths and assembly declarations and inherit
+the stored VCF or TSV projection for a matching A format. Explicit
+conflicting options fail. Options for a different A format still apply to A.
+
+Versions 1 through 3 report an unknown projection. Their stored intervals
+remain queryable. Rebuild from the original source when verification of a
+VCF mode or TSV mapping is needed. Byte-level source verification alone
+cannot distinguish different projections of the same file.

@@ -67,7 +67,7 @@ impl Format {
 }
 
 /// Zero-based source columns for a headerless TSV interval.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TsvColumns {
     pub contig: usize,
     pub start: usize,

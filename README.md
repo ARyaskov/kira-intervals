@@ -39,6 +39,9 @@ Use `kira-intervals --help` for the command list and
 [compatibility guide](docs/COMPATIBILITY.md) describes output order, formats,
 verified combinations and migration differences. Coordinates are unsigned
 64-bit, zero-based and half-open inside the library and in KINT query regions.
+See [KINT projection and compatibility](docs/INDEX_FORMAT.md) for index
+versions and [indexed FASTA validation](docs/FASTA.md) for checking
+reference files and sidecars.
 
 ```rust
 use kira_intervals::{Error, Interval, algorithms::EndpointIndex};

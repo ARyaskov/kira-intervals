@@ -159,6 +159,9 @@ impl MemoryBudget {
 
     fn after_index(mut self, index: &PersistentIndex, aliases: bool) -> Result<Self, Error> {
         self.reserve(index.storage_bytes(), "index bytes")?;
+        for (name, _) in index.reference_lengths() {
+            self.reserve(128 + name.len(), "index reference lengths")?;
+        }
         if aliases {
             self.reserve(index.contig_count().saturating_mul(80), "index aliases")?;
         }
@@ -693,7 +696,11 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 .with_format(format)
                 .with_fingerprint(fingerprint);
             if !args.has("--compact") {
-                builder = builder.with_endpoints();
+                builder = builder.with_projection(
+                    args.get("--variant-overlap").unwrap_or("record").parse()?,
+                    args.tsv_columns,
+                    &args.references,
+                );
             }
             let assembly = args.references.assembly()?;
             if let Some(assembly) = &assembly {
@@ -706,11 +713,12 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 PersistentIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
             args.budget
                 .after_index(&index, args.references.has_aliases())?;
-            let keys = IndexKeys::new(args, &index)?;
             if command == "inspect" {
+                reference::check_index(args, &index, true)?;
                 if let Some(source) = args.get("--verify-source") {
                     index.verify_source(std::fs::File::open(source)?)?;
                 }
+                reference::describe(&index, out)?;
                 if let Some((format, width)) = index.schema() {
                     writeln!(out, "format\t{format:?}\nfields\t{width}")?;
                 }
@@ -729,6 +737,7 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                     index.source()
                 )?;
             } else {
+                let keys = IndexKeys::new(args, &index)?;
                 let (contig, region) = parse_region(args.require("--region")?)?;
                 for hit in index.query(keys.lookup(args.references.canonical(contig)), region) {
                     if args.has("--bed") {

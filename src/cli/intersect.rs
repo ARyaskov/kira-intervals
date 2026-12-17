@@ -352,7 +352,6 @@ pub(super) fn run(
     } else {
         None
     };
-    let (a_reader, a_format) = args.reader(a_path, "--a-format")?;
     budget.reserve(
         paths.len().max(1).saturating_mul(size_of::<usize>()),
         "count arrays",
@@ -450,7 +449,20 @@ pub(super) fn run(
         .as_ref()
         .map(|index| IndexKeys::new(args, index))
         .transpose()?;
+    let (mut a_reader, a_format) = args.reader(a_path, "--a-format")?;
     if let Some(index) = &persistent {
+        if let Some(policy) = index.projection() {
+            if a_format == Format::Vcf
+                && let Some(mode) = policy.variant_overlap
+            {
+                a_reader = a_reader.with_variant_overlap(mode);
+            }
+            if a_format == Format::Tsv
+                && let Some(columns) = policy.columns
+            {
+                a_reader = a_reader.with_tsv_columns(columns);
+            }
+        }
         let (format, width) = match index.schema() {
             None | Some((_, 0)) if mode.misses => {
                 return Err(invalid(

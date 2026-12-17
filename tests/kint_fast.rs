@@ -68,7 +68,7 @@ fn endpoints_match_scan_and_filtered_cli_joins() {
             );
         }
         let mut bytes = fs::read(&path).unwrap();
-        assert_eq!(bytes[8], if compact { 2 } else { 3 });
+        assert_eq!(bytes[8], if compact { 2 } else { 4 });
         if !compact {
             let offset = u64::from_le_bytes(bytes[48..56].try_into().unwrap()) as usize;
             bytes[offset - 8] ^= 1;

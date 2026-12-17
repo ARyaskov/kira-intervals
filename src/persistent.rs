@@ -11,6 +11,14 @@ use tempfile::NamedTempFile;
 
 use crate::{Error, Interval, Record, Strand, formats::Format};
 
+mod projection;
+use crate::{
+    formats::{TsvColumns, VariantOverlap},
+    reference::ReferenceDictionary,
+};
+pub use projection::Projection;
+
+const VERSION_WITH_PROJECTION: u16 = 4;
 const MAGIC: &[u8; 8] = b"KINT\r\n\x1a\n";
 const VERSION_WITHOUT_SCHEMA: u16 = 1;
 const VERSION_WITH_SCHEMA: u16 = 2;
@@ -64,6 +72,7 @@ pub struct IndexBuilder<'a> {
     fingerprint: Option<SourceFingerprint>,
     format: Option<Format>,
     endpoints: bool,
+    projection: Option<(VariantOverlap, TsvColumns, &'a ReferenceDictionary)>,
 }
 
 impl<'a> IndexBuilder<'a> {
@@ -97,6 +106,18 @@ impl<'a> IndexBuilder<'a> {
     pub fn with_endpoints(mut self) -> Self {
         self.endpoints = true;
         self
+    }
+
+    /// Include the projection policy and known reference lengths in version 4.
+    /// Requires with_format. Version 4 always includes endpoints.
+    pub fn with_projection(
+        mut self,
+        mode: VariantOverlap,
+        columns: TsvColumns,
+        references: &'a ReferenceDictionary,
+    ) -> Self {
+        self.projection = Some((mode, columns, references));
+        self.with_endpoints()
     }
 
     /// Writes a temporary file alongside the destination and atomically replaces
@@ -145,7 +166,14 @@ impl<'a> IndexBuilder<'a> {
                 observe_width(&mut width, &record.payload);
             }
         }
-        let (version, header_size) = if self.endpoints {
+        let mut header = vec![0; SCHEMA_HEADER_SIZE];
+        let (version, header_size) = if let Some((mode, columns, references)) = self.projection {
+            let format = self
+                .format
+                .ok_or_else(|| invalid("projection requires a format"))?;
+            projection::encode(&mut header, format, mode, columns, references)?;
+            (VERSION_WITH_PROJECTION, header.len())
+        } else if self.endpoints {
             (VERSION_WITH_ENDPOINTS, SCHEMA_HEADER_SIZE)
         } else if self.format.is_some() {
             (VERSION_WITH_SCHEMA, SCHEMA_HEADER_SIZE)
@@ -169,7 +197,6 @@ impl<'a> IndexBuilder<'a> {
             write_maxima(&sorted, &mut maxima, range.clone());
         }
 
-        let mut header = [0; SCHEMA_HEADER_SIZE];
         header[..8].copy_from_slice(MAGIC);
         header[8..10].copy_from_slice(&version.to_le_bytes());
         // Endianness marker, coordinate width, index layout identifier.
@@ -450,6 +477,7 @@ pub struct PersistentIndex {
     source_len: usize,
     fingerprint: Option<SourceFingerprint>,
     schema: Option<(Format, usize)>,
+    projection: Option<Projection>,
 }
 
 /// A record whose strings borrow from a persistent index.
@@ -568,6 +596,25 @@ impl PersistentIndex {
         self.schema
     }
 
+    pub fn version(&self) -> u16 {
+        u16::from_le_bytes(self.storage.as_ref()[8..10].try_into().unwrap())
+    }
+
+    /// Versions 1 through 3 did not record how input rows were projected.
+    pub fn projection(&self) -> Option<Projection> {
+        self.projection
+    }
+
+    /// Iterate all declared lengths, including references without records.
+    pub fn reference_lengths(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.projection.into_iter().flat_map(|policy| {
+            projection::lengths(
+                &self.storage.as_ref()[..self.layout.directory],
+                policy.length_count,
+            )
+        })
+    }
+
     /// Verifies a supplied source against the optional stored byte fingerprint.
     pub fn verify_source(&self, source: impl Read) -> Result<(), Error> {
         let expected = self
@@ -658,7 +705,7 @@ impl PersistentIndex {
         let version = u16::from_le_bytes(bytes[8..10].try_into().expect("two bytes"));
         let (header_size, schema) = match version {
             VERSION_WITHOUT_SCHEMA => (HEADER_SIZE, None),
-            VERSION_WITH_SCHEMA | VERSION_WITH_ENDPOINTS => {
+            VERSION_WITH_SCHEMA | VERSION_WITH_ENDPOINTS | VERSION_WITH_PROJECTION => {
                 if bytes.len() < SCHEMA_HEADER_SIZE || bytes[97..100] != [0; 3] {
                     return Err(invalid("truncated or invalid schema header"));
                 }
@@ -667,7 +714,11 @@ impl PersistentIndex {
                 } else {
                     let format = decode_format(bytes[96])?;
                     (
-                        SCHEMA_HEADER_SIZE,
+                        if version == VERSION_WITH_PROJECTION {
+                            read_size(bytes, 32)?
+                        } else {
+                            SCHEMA_HEADER_SIZE
+                        },
                         Some((format, read_u32(bytes, 100) as usize)),
                     )
                 }
@@ -687,7 +738,7 @@ impl PersistentIndex {
             contigs,
             records,
             read_size(bytes, 56)?,
-            version == VERSION_WITH_ENDPOINTS,
+            version >= VERSION_WITH_ENDPOINTS,
         )?;
         if read_size(bytes, 32)? != layout.directory
             || read_size(bytes, 40)? != layout.records
@@ -718,7 +769,16 @@ impl PersistentIndex {
             return Err(invalid("checksum mismatch"));
         }
 
+        let projection = if version == VERSION_WITH_PROJECTION {
+            Some(projection::decode(
+                &bytes[..header_size],
+                schema.unwrap().0,
+            )?)
+        } else {
+            None
+        };
         let index = Self {
+            projection,
             storage,
             layout,
             contigs,
