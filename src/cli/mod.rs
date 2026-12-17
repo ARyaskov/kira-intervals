@@ -12,6 +12,8 @@ mod numeric;
 mod operations;
 mod parallel;
 mod reference;
+#[cfg(feature = "bigwig")]
+mod signal;
 mod tracks_io;
 use kira_intervals::reference::ReferenceDictionary;
 use reference::IndexKeys;
@@ -45,7 +47,7 @@ Commands: intersect, merge, subtract, complement, closest, window, coverage,\n\
           genomecov, sort, cluster, multiinter, unionbedg, map, jaccard, slop,\n\
           flank, shift, makewindows, random, shuffle, sample, groupby, expand,\n\
           getfasta, maskfasta, nuc, bamtobed, bedtobam, multicov, index, query, validate, convert, stats,\n\
-          inspect, batch, explain, fetch, pairtopair, transcripts\n\
+          inspect, batch, explain, fetch, pairtopair, transcripts, signal\n\
 Use kira-intervals COMMAND --help for accepted options.\n";
 
 struct Schema {
@@ -61,6 +63,7 @@ fn schema(command: &str) -> Option<Schema> {
             "-header --project",
             "",
         ),
+        "signal" => ("-a -b --a-format", "", ""),
         "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
         "transcripts" => ("-i --annotation-format --model --missing-parent", "", ""),
         "intersect" | "explain" => (
@@ -714,6 +717,10 @@ pub fn run(
 fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Result<(), Error> {
     match command {
         "fetch" => tracks_io::fetch(args, out),
+        #[cfg(feature = "bigwig")]
+        "signal" => signal::run(args, out),
+        #[cfg(not(feature = "bigwig"))]
+        "signal" => Err(invalid("signal requires the bigwig feature")),
         "pairtopair" => features::pairs(args, out),
         "transcripts" => features::transcripts(args, out),
         "intersect" | "explain" => intersect::run(
