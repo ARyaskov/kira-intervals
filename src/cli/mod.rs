@@ -65,7 +65,7 @@ fn schema(command: &str) -> Option<Schema> {
             "",
         ),
         "table" => ("-i --from --to --coordinates", "", ""),
-        "signal" => ("-a -b --a-format", "", ""),
+        "signal" => ("-a -b --a-format", "-split --sorted --moments", ""),
         "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
         "transcripts" => (
             "-i --annotation-format --model --missing-parent --annotation-profile",
