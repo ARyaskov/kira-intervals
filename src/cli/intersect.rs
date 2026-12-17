@@ -262,7 +262,8 @@ impl Mode {
 pub(super) fn write_null(out: Output<'_>, format: Format, width: usize) -> Result<(), Error> {
     let (negative, minimum): (&[usize], usize) = match format {
         Format::Bed if width >= 5 => (&[1, 2, 4], 3),
-        Format::Bed | Format::BedGraph | Format::Sam | Format::Tsv => (&[1, 2], 3),
+        Format::Bed | Format::BedGraph | Format::Sam => (&[1, 2], 3),
+        Format::Tsv => (&[1, 2], 0),
         Format::Gff | Format::Gtf => (&[3, 4], 9),
         Format::Vcf => (&[1], 8),
     };
@@ -443,11 +444,20 @@ pub(super) fn run(
         .get("--index")
         .map(|path| PersistentIndex::open_with_limit(path, memory))
         .transpose()?;
-    if persistent.is_some() {
+    if let Some(index) = &persistent {
+        let (format, width) = match index.schema() {
+            None | Some((_, 0)) if mode.misses => {
+                return Err(invalid(
+                    "indexed outer joins require a fixed-width schema; rebuild from a uniform source or use -b",
+                ));
+            }
+            Some(schema) => schema,
+            None => (Format::Bed, 3),
+        };
         metadata.push(DatabaseMeta {
             label: "1".into(),
-            format: Format::Bed,
-            width: 3,
+            format,
+            width,
         });
     }
     let indices: Vec<_> = stored.iter().map(|rows| IntervalIndex::new(rows)).collect();

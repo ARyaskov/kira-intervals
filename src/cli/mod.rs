@@ -100,7 +100,7 @@ fn schema(command: &str) -> Option<Schema> {
         ),
         "index" => ("-i --input --output --assembly", "", ""),
         "query" => ("--index --region", "--bed", ""),
-        "inspect" => ("--index", "", ""),
+        "inspect" => ("--index --verify-source", "", ""),
         "validate" | "stats" => ("-i --input", "", ""),
         "convert" => ("-i --input --to --ends", "-split", ""),
         _ => return None,
@@ -265,7 +265,18 @@ impl Args {
             .get(format_option)
             .or_else(|| self.get("--format"))
             .map_or_else(|| Format::infer(path), str::parse)?;
-        let mut reader = IntervalReader::new(open_text(path, self.buffer()?)?, format)?
+        Ok((
+            self.configured_reader(open_text(path, self.buffer()?)?, format)?,
+            format,
+        ))
+    }
+
+    fn configured_reader<R: BufRead>(
+        &self,
+        source: R,
+        format: Format,
+    ) -> Result<IntervalReader<R>, Error> {
+        let mut reader = IntervalReader::new(source, format)?
             .with_variant_overlap(self.get("--variant-overlap").unwrap_or("record").parse()?)
             .with_tsv_columns(self.tsv_columns)
             .with_max_line(
@@ -275,7 +286,7 @@ impl Args {
         if let Some(aliases) = &self.aliases {
             reader = reader.with_contig_aliases(Arc::clone(aliases));
         }
-        Ok((reader, format))
+        Ok(reader)
     }
 
     fn load(
@@ -597,9 +608,11 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             {
                 return Err(invalid("index output must differ from input"));
             }
-            let mut memory = args.memory()?;
-            let (records, _) = args.load(input, "--format", &mut memory)?;
-            let mut builder = IndexBuilder::new().with_source(input);
+            let (records, format, fingerprint) = native::index_input(args, input)?;
+            let mut builder = IndexBuilder::new()
+                .with_source(input)
+                .with_format(format)
+                .with_fingerprint(fingerprint);
             if let Some(assembly) = args.get("--assembly") {
                 builder = builder.with_assembly(assembly);
             }
@@ -608,6 +621,19 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
         "query" | "inspect" => {
             let index = PersistentIndex::open_with_limit(args.require("--index")?, args.memory()?)?;
             if command == "inspect" {
+                if let Some(source) = args.get("--verify-source") {
+                    index.verify_source(std::fs::File::open(source)?)?;
+                }
+                if let Some((format, width)) = index.schema() {
+                    writeln!(out, "format\t{format:?}\nfields\t{width}")?;
+                }
+                if let Some(fp) = index.source_fingerprint() {
+                    writeln!(
+                        out,
+                        "source_bytes\t{}\nsource_crc32\t{:08x}",
+                        fp.bytes, fp.crc32
+                    )?;
+                }
                 writeln!(
                     out,
                     "records\t{}\nassembly\t{}\nsource\t{}",

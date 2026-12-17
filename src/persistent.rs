@@ -9,11 +9,13 @@ use crc32fast::Hasher;
 use memmap2::Mmap;
 use tempfile::NamedTempFile;
 
-use crate::{Error, Interval, Record, Strand};
+use crate::{Error, Interval, Record, Strand, formats::Format};
 
 const MAGIC: &[u8; 8] = b"KINT\r\n\x1a\n";
-const VERSION: u16 = 1;
+const VERSION_WITHOUT_SCHEMA: u16 = 1;
+const VERSION_WITH_SCHEMA: u16 = 2;
 const HEADER_SIZE: usize = 96;
+const SCHEMA_HEADER_SIZE: usize = 104;
 const DIRECTORY_ROW_SIZE: usize = 32;
 const RECORD_ROW_SIZE: usize = 40;
 const CHECKSUM_OFFSET: usize = 92;
@@ -52,12 +54,13 @@ impl SourceFingerprint {
     }
 }
 
-/// Builds a version 1 index from records and optional provenance.
+/// Builds an index from records and optional provenance.
 #[derive(Default)]
 pub struct IndexBuilder<'a> {
     assembly: &'a str,
     source: &'a str,
     fingerprint: Option<SourceFingerprint>,
+    format: Option<Format>,
 }
 
 impl<'a> IndexBuilder<'a> {
@@ -77,6 +80,13 @@ impl<'a> IndexBuilder<'a> {
 
     pub fn with_fingerprint(mut self, fingerprint: SourceFingerprint) -> Self {
         self.fingerprint = Some(fingerprint);
+        self
+    }
+
+    /// Store the source text format and the common tab-separated payload width.
+    /// Without this option, the writer emits a version 1 index.
+    pub fn with_format(mut self, format: Format) -> Self {
+        self.format = Some(format);
         self
     }
 
@@ -117,12 +127,21 @@ impl<'a> IndexBuilder<'a> {
         for (name, _) in &groups {
             text_len = add(text_len, name.len())?;
         }
+        let mut width = None;
         for (_, record) in &sorted {
             u32::try_from(record.payload.len())
                 .map_err(|_| invalid("record payload exceeds 4 GiB"))?;
             text_len = add(text_len, record.payload.len())?;
+            if self.format.is_some() {
+                observe_width(&mut width, &record.payload);
+            }
         }
-        let layout = Layout::new(groups.len(), sorted.len(), text_len)?;
+        let (version, header_size) = if self.format.is_some() {
+            (VERSION_WITH_SCHEMA, SCHEMA_HEADER_SIZE)
+        } else {
+            (VERSION_WITHOUT_SCHEMA, HEADER_SIZE)
+        };
+        let layout = Layout::new(header_size, groups.len(), sorted.len(), text_len)?;
 
         let mut maxima = Vec::new();
         maxima
@@ -133,14 +152,14 @@ impl<'a> IndexBuilder<'a> {
             write_maxima(&sorted, &mut maxima, range.clone());
         }
 
-        let mut header = [0; HEADER_SIZE];
+        let mut header = [0; SCHEMA_HEADER_SIZE];
         header[..8].copy_from_slice(MAGIC);
-        header[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        header[8..10].copy_from_slice(&version.to_le_bytes());
         // Endianness marker, coordinate width, index layout identifier.
         header[10..13].copy_from_slice(&[1, 8, 1]);
         put(&mut header, 16, groups.len());
         put(&mut header, 24, sorted.len());
-        put(&mut header, 32, HEADER_SIZE);
+        put(&mut header, 32, layout.directory);
         put(&mut header, 40, layout.records);
         put(&mut header, 48, layout.text);
         put(&mut header, 56, layout.text_len);
@@ -151,6 +170,12 @@ impl<'a> IndexBuilder<'a> {
             header[80..88].copy_from_slice(&fingerprint.bytes.to_le_bytes());
             header[88..92].copy_from_slice(&fingerprint.crc32.to_le_bytes());
         }
+        if let Some(format) = self.format {
+            header[96] = encode_format(format);
+            let width = u32::try_from(width.unwrap_or(0))
+                .map_err(|_| invalid("record field count exceeds u32"))?;
+            header[100..104].copy_from_slice(&width.to_le_bytes());
+        }
 
         let path = path.as_ref();
         let parent = path
@@ -160,12 +185,13 @@ impl<'a> IndexBuilder<'a> {
         let mut temporary = NamedTempFile::new_in(parent)?;
         {
             let mut writer = BufWriter::new(temporary.as_file_mut());
-            writer.write_all(&header)?;
+            writer.write_all(&header[..header_size])?;
             let mut checked = ChecksummedWriter {
                 writer: &mut writer,
                 hasher: Hasher::new(),
             };
             checked.hasher.update(&header[..CHECKSUM_OFFSET]);
+            checked.hasher.update(&header[HEADER_SIZE..header_size]);
             let mut text_offset = self.assembly.len() + self.source.len();
             for (name, range) in &groups {
                 let mut row = [0; DIRECTORY_ROW_SIZE];
@@ -239,6 +265,7 @@ fn write_maxima(records: &[(usize, &Record)], maxima: &mut [u64], range: Range<u
 
 #[derive(Clone, Copy)]
 struct Layout {
+    directory: usize,
     records: usize,
     text: usize,
     text_len: usize,
@@ -246,10 +273,16 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(contigs: usize, records: usize, text_len: usize) -> Result<Self, Error> {
-        let records_offset = add(HEADER_SIZE, multiply(contigs, DIRECTORY_ROW_SIZE)?)?;
+    fn new(
+        directory: usize,
+        contigs: usize,
+        records: usize,
+        text_len: usize,
+    ) -> Result<Self, Error> {
+        let records_offset = add(directory, multiply(contigs, DIRECTORY_ROW_SIZE)?)?;
         let text = add(records_offset, multiply(records, RECORD_ROW_SIZE)?)?;
         Ok(Self {
+            directory,
             records: records_offset,
             text,
             text_len,
@@ -311,6 +344,38 @@ fn decode_strand(byte: u8) -> Result<Strand, Error> {
     }
 }
 
+const fn encode_format(format: Format) -> u8 {
+    match format {
+        Format::Bed => 1,
+        Format::BedGraph => 2,
+        Format::Gff => 3,
+        Format::Gtf => 4,
+        Format::Vcf => 5,
+        Format::Sam => 6,
+        Format::Tsv => 7,
+    }
+}
+
+fn decode_format(byte: u8) -> Result<Format, Error> {
+    match byte {
+        1 => Ok(Format::Bed),
+        2 => Ok(Format::BedGraph),
+        3 => Ok(Format::Gff),
+        4 => Ok(Format::Gtf),
+        5 => Ok(Format::Vcf),
+        6 => Ok(Format::Sam),
+        7 => Ok(Format::Tsv),
+        _ => Err(invalid("unknown source format")),
+    }
+}
+
+fn observe_width(width: &mut Option<usize>, payload: &str) {
+    if *width != Some(0) {
+        let count = payload.split('\t').count();
+        *width = Some(width.map_or(count, |previous| if previous == count { count } else { 0 }));
+    }
+}
+
 enum Storage {
     Buffered(Vec<u8>),
     Mapped(Mmap),
@@ -334,6 +399,7 @@ pub struct PersistentIndex {
     assembly_len: usize,
     source_len: usize,
     fingerprint: Option<SourceFingerprint>,
+    schema: Option<(Format, usize)>,
 }
 
 /// A record whose strings borrow from a persistent index.
@@ -412,6 +478,14 @@ impl PersistentIndex {
         self.fingerprint
     }
 
+    /// Return the source format and fixed number of tab-separated fields.
+    ///
+    /// Version 1 indexes return `None`. Version 2 indexes with mixed payload
+    /// widths or no records report zero fields.
+    pub fn schema(&self) -> Option<(Format, usize)> {
+        self.schema
+    }
+
     /// Verifies a supplied source against the optional stored byte fingerprint.
     pub fn verify_source(&self, source: impl Read) -> Result<(), Error> {
         let expected = self
@@ -452,9 +526,21 @@ impl PersistentIndex {
         if bytes.len() < HEADER_SIZE || &bytes[..8] != MAGIC {
             return Err(invalid("bad magic or truncated header"));
         }
-        if u16::from_le_bytes(bytes[8..10].try_into().expect("two bytes")) != VERSION {
-            return Err(invalid("unsupported format version"));
-        }
+        let version = u16::from_le_bytes(bytes[8..10].try_into().expect("two bytes"));
+        let (header_size, schema) = match version {
+            VERSION_WITHOUT_SCHEMA => (HEADER_SIZE, None),
+            VERSION_WITH_SCHEMA => {
+                if bytes.len() < SCHEMA_HEADER_SIZE || bytes[97..100] != [0; 3] {
+                    return Err(invalid("truncated or invalid schema header"));
+                }
+                let format = decode_format(bytes[96])?;
+                (
+                    SCHEMA_HEADER_SIZE,
+                    Some((format, read_u32(bytes, 100) as usize)),
+                )
+            }
+            _ => return Err(invalid("unsupported format version")),
+        };
         if bytes[10..13] != [1, 8, 1]
             || bytes[13] & !FINGERPRINT_FLAG != 0
             || bytes[14..16] != [0, 0]
@@ -463,8 +549,8 @@ impl PersistentIndex {
         }
         let contigs = read_size(bytes, 16)?;
         let records = read_size(bytes, 24)?;
-        let layout = Layout::new(contigs, records, read_size(bytes, 56)?)?;
-        if read_size(bytes, 32)? != HEADER_SIZE
+        let layout = Layout::new(header_size, contigs, records, read_size(bytes, 56)?)?;
+        if read_size(bytes, 32)? != layout.directory
             || read_size(bytes, 40)? != layout.records
             || read_size(bytes, 48)? != layout.text
             || bytes.len() != layout.size
@@ -501,6 +587,7 @@ impl PersistentIndex {
             assembly_len,
             source_len,
             fingerprint,
+            schema,
         };
         index.validate_content()?;
         Ok(index)
@@ -508,6 +595,7 @@ impl PersistentIndex {
 
     fn validate_content(&self) -> Result<(), Error> {
         let mut text_offset = 0;
+        let mut width = None;
         self.validate_text(&mut text_offset, self.assembly_len)?;
         self.validate_text(&mut text_offset, self.source_len)?;
         let mut previous_name = "";
@@ -551,7 +639,11 @@ impl PersistentIndex {
                 if read_size(record, 24)? != text_offset {
                     return Err(invalid("record payload offset is out of sequence"));
                 }
-                self.validate_text(&mut text_offset, read_u32(record, 32) as usize)?;
+                let payload =
+                    self.validate_text(&mut text_offset, read_u32(record, 32) as usize)?;
+                if self.schema.is_some() {
+                    observe_width(&mut width, payload);
+                }
                 decode_strand(record[36])?;
                 if record[37..40] != [0; 3] {
                     return Err(invalid("nonzero reserved record bytes"));
@@ -561,6 +653,11 @@ impl PersistentIndex {
         }
         if text_offset != self.layout.text_len {
             return Err(invalid("unreferenced data in the text section"));
+        }
+        if let Some((_, expected)) = self.schema
+            && width.unwrap_or(0) != expected
+        {
+            return Err(invalid("source field count does not match record payloads"));
         }
         Ok(())
     }
@@ -595,7 +692,7 @@ impl PersistentIndex {
     }
 
     fn directory_row(&self, index: usize) -> &[u8] {
-        let offset = HEADER_SIZE + index * DIRECTORY_ROW_SIZE;
+        let offset = self.layout.directory + index * DIRECTORY_ROW_SIZE;
         &self.storage.as_ref()[offset..offset + DIRECTORY_ROW_SIZE]
     }
 
@@ -739,6 +836,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), GOLDEN);
         assert!(PersistentIndex::open_with_limit(&path, GOLDEN.len() - 1).is_err());
         let index = PersistentIndex::open_with_limit(&path, GOLDEN.len()).unwrap();
+        assert_eq!(index.schema(), None);
         let hits = index.query("chr1", span(3, 8)).collect::<Vec<_>>();
         assert_eq!(index.record_count(), 1);
         assert_eq!(index.contig_count(), 1);
@@ -748,6 +846,50 @@ mod tests {
         assert_eq!(hits[0].interval, span(2, 7));
         assert_eq!(hits[0].strand, Strand::Plus);
         assert_eq!(index.query("chr1", span(7, 8)).count(), 0);
+    }
+
+    #[test]
+    fn validates_schema_and_payload_width_in_version_two() {
+        fn refresh_checksum(bytes: &mut [u8]) {
+            let mut hasher = Hasher::new();
+            hasher.update(&bytes[..92]);
+            hasher.update(&bytes[96..]);
+            bytes[92..96].copy_from_slice(&hasher.finalize().to_le_bytes());
+        }
+
+        // Derive the version 2 fixture from the independent version 1 bytes.
+        let mut golden = GOLDEN.to_vec();
+        golden[8] = 2;
+        golden[32] = 104;
+        golden[40] = 136;
+        golden[48] = 176;
+        golden.splice(96..96, [1, 0, 0, 0, 4, 0, 0, 0]);
+        refresh_checksum(&mut golden);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("version2.kint");
+        IndexBuilder::new()
+            .with_format(Format::Bed)
+            .build(
+                &path,
+                &[record("chr1", 2, 7, Strand::Plus, "chr1\t2\t7\tA")],
+            )
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), golden);
+        let index = PersistentIndex::from_bytes(golden.clone()).unwrap();
+        assert_eq!(index.schema(), Some((Format::Bed, 4)));
+        assert_eq!(
+            index.query("chr1", span(3, 4)).next().unwrap().payload,
+            "chr1\t2\t7\tA"
+        );
+        for (offset, byte) in [(96, 8), (97, 1), (100, 0), (100, 5)] {
+            let mut corrupt = golden.clone();
+            corrupt[offset] = byte;
+            refresh_checksum(&mut corrupt);
+            assert!(
+                PersistentIndex::from_bytes(corrupt).is_err(),
+                "offset {offset}"
+            );
+        }
     }
 
     #[test]

@@ -86,9 +86,6 @@ impl Default for TsvColumns {
 }
 
 pub fn open_text(path: &str, buffer_size: usize) -> Result<Box<dyn BufRead>, Error> {
-    if buffer_size < 2 {
-        return Err(invalid("input buffer must be at least two bytes"));
-    }
     let source: Box<dyn io::Read> = if matches!(path, "-" | "stdin") {
         Box::new(io::stdin().lock())
     } else {
@@ -97,6 +94,17 @@ pub fn open_text(path: &str, buffer_size: usize) -> Result<Box<dyn BufRead>, Err
                 .map_err(|error| io::Error::new(error.kind(), format!("{path}: {error}")))?,
         )
     };
+    decode_text(source, buffer_size)
+}
+
+/// Decode a raw byte stream, including concatenated gzip members.
+pub fn decode_text<'a>(
+    source: impl io::Read + 'a,
+    buffer_size: usize,
+) -> Result<Box<dyn BufRead + 'a>, Error> {
+    if buffer_size < 2 {
+        return Err(invalid("input buffer must be at least two bytes"));
+    }
     let mut buffered = BufReader::with_capacity(buffer_size, source);
     // Read up to two bytes explicitly: a pipe can return a one-byte short read.
     let mut prefix = Vec::with_capacity(2);

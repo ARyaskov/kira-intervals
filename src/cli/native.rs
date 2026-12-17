@@ -262,3 +262,66 @@ pub(super) fn bedpe(command: &str, args: &Args, out: Output<'_>) -> Result<(), E
     }
     Ok(())
 }
+
+// Hash the original bytes before decompression, from the same open stream used
+// to build the index. A separate pass could fingerprint a replacement file.
+struct TrackedSource {
+    input: Box<dyn Read>,
+    bytes: u64,
+    checksum: crc32fast::Hasher,
+}
+
+impl Read for TrackedSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.input.read(buf)?;
+        self.bytes = self
+            .bytes
+            .checked_add(n as u64)
+            .ok_or_else(|| std::io::Error::other("source length overflow"))?;
+        self.checksum.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+pub(super) fn index_input(
+    args: &Args,
+    path: &str,
+) -> Result<
+    (
+        Vec<Record>,
+        Format,
+        kira_intervals::persistent::SourceFingerprint,
+    ),
+    Error,
+> {
+    let input: Box<dyn Read> = if matches!(path, "-" | "stdin") {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(path)?)
+    };
+    let mut tracked = TrackedSource {
+        input,
+        bytes: 0,
+        checksum: crc32fast::Hasher::new(),
+    };
+    let format = args
+        .get("--format")
+        .map_or_else(|| Format::infer(path), str::parse)?;
+    let mut decoded = kira_intervals::formats::decode_text(&mut tracked, args.buffer()?)?;
+    let mut memory = args.memory()?;
+    let mut rows = Vec::new();
+    for entry in args.configured_reader(&mut decoded, format)? {
+        if let Entry::Record(row) = entry? {
+            charge(&mut memory, &row)?;
+            rows.push(row);
+        }
+    }
+    // GFF3 interval iteration stops at ##FASTA. Include the remaining source.
+    std::io::copy(&mut decoded, &mut std::io::sink())?;
+    drop(decoded);
+    let fingerprint = kira_intervals::persistent::SourceFingerprint {
+        bytes: tracked.bytes,
+        crc32: tracked.checksum.finalize(),
+    };
+    Ok((rows, format, fingerprint))
+}

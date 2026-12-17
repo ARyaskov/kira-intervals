@@ -1,4 +1,4 @@
-# KINT version 1
+# KINT versions 1 and 2
 
 A KINT file stores immutable, exact-contig interval queries over zero-based,
 half-open ranges. Coordinates use unsigned 64-bit integers. The writer retains
@@ -18,12 +18,12 @@ at EOF with no padding.
 
 ### Header
 
-The 96-byte header has the following fields.
+The first 96 bytes of the header have the following fields.
 
 | Offset | Width | Field |
 | ---: | ---: | --- |
 | 0 | 8 | Magic bytes `4b 49 4e 54 0d 0a 1a 0a` |
-| 8 | 2 | Version, currently 1 |
+| 8 | 2 | Version, 1 without source schema or 2 with source schema |
 | 10 | 1 | Encoding marker, currently 1 for little-endian |
 | 11 | 1 | Coordinate width in bytes, currently 8 |
 | 12 | 1 | Index layout, currently 1 for the median tree |
@@ -31,7 +31,7 @@ The 96-byte header has the following fields.
 | 14 | 2 | Reserved, zero |
 | 16 | 8 | Contig count |
 | 24 | 8 | Record count |
-| 32 | 8 | Directory offset, currently 96 |
+| 32 | 8 | Directory offset, 96 in version 1 or 104 in version 2 |
 | 40 | 8 | Record offset, equal to directory offset plus 32 times contig count |
 | 48 | 8 | Text offset, equal to record offset plus 40 times record count |
 | 56 | 8 | Text length in bytes |
@@ -43,6 +43,22 @@ The 96-byte header has the following fields.
 
 The file checksum covers bytes 0 through 91 followed by bytes 96 through EOF.
 Both source fingerprint fields are zero when bit 0 is clear.
+
+Version 2 adds these checksummed fields before the contig directory.
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 96 | 1 | Source format code. BED is 1, bedGraph is 2, GFF3 is 3, GTF is 4, VCF is 5, SAM is 6, and TSV is 7. |
+| 97 | 3 | Reserved, zero |
+| 100 | 4 | Shared number of tab-separated fields in source payloads. Zero denotes mixed widths or an index with no records. |
+
+The reader checks the declared field count against the stored payloads.
+The library reader supports both versions. The library builder writes version 1
+by default for consumers using older readers, and version 2 when configured
+with `with_format`. The CLI `index` writes version 2. To use an indexed
+database for `intersect -wao` or `-loj`, build an index with a fixed-width
+schema from the original source. Both versions support query and count
+operations. Version 1 readers reject version 2 indexes.
 
 ### Contig directory
 
@@ -124,3 +140,9 @@ is not synced, so survival of the replacement after abrupt power loss depends
 on the filesystem. Existing buffered snapshots remain valid. Existing file
 mappings remain valid where the platform permits replacement and the original
 file object stays immutable.
+
+The CLI fingerprints the raw input, including gzip headers, compressed data
+and any embedded GFF3 FASTA section. Use
+`inspect --index FILE --verify-source ORIGINAL` to check a local file.
+A matching fingerprint covers the bytes only. Aliases, coordinate policies
+and other parser options are separate inputs to reproducibility.
