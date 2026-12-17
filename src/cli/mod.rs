@@ -1,10 +1,12 @@
 #[cfg(feature = "alignment")]
 mod alignment;
 mod counting;
+mod features;
 mod intersect;
 mod native;
 mod operations;
 mod reference;
+mod tracks_io;
 use kira_intervals::reference::ReferenceDictionary;
 use reference::IndexKeys;
 mod sequence;
@@ -32,7 +34,7 @@ Commands: intersect, merge, subtract, complement, closest, window, coverage,\n\
           genomecov, sort, cluster, multiinter, unionbedg, map, jaccard, slop,\n\
           flank, shift, makewindows, random, shuffle, sample, groupby, expand,\n\
           getfasta, maskfasta, nuc, bamtobed, bedtobam, multicov, index, query, validate, convert, stats,\n\
-          inspect, batch, explain\n\
+          inspect, batch, explain, fetch, pairtopair, transcripts\n\
 Use kira-intervals COMMAND --help for accepted options.\n";
 
 struct Schema {
@@ -43,8 +45,11 @@ struct Schema {
 
 fn schema(command: &str) -> Option<Schema> {
     let (values, switches, lists) = match command {
+        "fetch" => ("-i --region --coordinates --reference", "-header", ""),
+        "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
+        "transcripts" => ("-i", "", ""),
         "intersect" | "explain" => (
-            "-a -f -F -g --index --algorithm --tmp-dir --a-format --b-format",
+            "-a -f -F -g --index --algorithm --tmp-dir --a-format --b-format --reference",
             "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --explain",
             "-b -names",
         ),
@@ -145,7 +150,7 @@ impl Args {
             if schema
                 .switches
                 .split_whitespace()
-                .chain(["--quiet", "--verbose", "--stats", "--gzip"])
+                .chain(["--quiet", "--verbose", "--stats", "--gzip", "--bgzf"])
                 .any(|item| item == flag)
             {
                 args.switches.insert(flag);
@@ -274,10 +279,11 @@ impl Args {
     }
 
     fn reader(&self, path: &str, format_option: &str) -> Result<(Reader, Format), Error> {
-        let format = self
-            .get(format_option)
-            .or_else(|| self.get("--format"))
-            .map_or_else(|| Format::infer(path), str::parse)?;
+        let explicit = self.get(format_option).or_else(|| self.get("--format"));
+        if let Some((source, format)) = tracks_io::converted(path, explicit, self)? {
+            return Ok((self.configured_reader(source, format)?, format));
+        }
+        let format = explicit.map_or_else(|| Format::infer(path), str::parse)?;
         Ok((
             self.configured_reader(open_text(path, self.buffer()?)?, format)?,
             format,
@@ -545,7 +551,7 @@ pub fn run(
     if raw.as_slice() == ["--help"] || raw.as_slice() == ["-h"] {
         writeln!(
             out,
-            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --variant-overlap --columns --aliases --assembly --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip",
+            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --variant-overlap --columns --aliases --assembly --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip --bgzf",
             schema.values, schema.lists, schema.switches
         )?;
         return Ok(());
@@ -556,7 +562,21 @@ pub fn run(
         && (args.has("--stats")
             || args.has("--verbose")
             || std::env::var("KIRA_STATS").is_ok_and(|value| value == "1"));
-    let result = if args.has("--gzip") {
+    args.one_of(&["--gzip", "--bgzf"])?;
+    let result = if args.has("--bgzf") {
+        #[cfg(feature = "compression")]
+        {
+            if args.has("-fo") || matches!(command.as_str(), "index" | "bedtobam") {
+                return Err(invalid("--bgzf is for text stdout only"));
+            }
+            let mut encoder = tracks_io::Bgzf::new(out);
+            execute(&command, &args, backend, &mut encoder)?;
+            encoder.finish()?;
+            Ok(())
+        }
+        #[cfg(not(feature = "compression"))]
+        return Err(invalid("--bgzf requires compression support"));
+    } else if args.has("--gzip") {
         #[cfg(feature = "compression")]
         {
             if args.has("-fo") || command == "index" || command == "bedtobam" {
@@ -585,6 +605,9 @@ pub fn run(
 
 fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Result<(), Error> {
     match command {
+        "fetch" => tracks_io::fetch(args, out),
+        "pairtopair" => features::pairs(args, out),
+        "transcripts" => features::transcripts(args, out),
         "intersect" | "explain" => intersect::run(
             args,
             backend,

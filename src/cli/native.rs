@@ -14,7 +14,10 @@ fn fields(args: &Args, key: &str, default: &str) -> Result<Vec<usize>, Error> {
         .collect()
 }
 
-fn rows(args: &Args, path: &str) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {
+pub(super) fn rows(
+    args: &Args,
+    path: &str,
+) -> Result<impl Iterator<Item = Result<String, Error>>, Error> {
     let memory = args
         .memory()?
         .min(kira_intervals::formats::DEFAULT_MAX_LINE);

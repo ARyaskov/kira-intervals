@@ -585,10 +585,13 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
     }
 
     let spool = |side, path, number, header| -> Result<String, Error> {
-        let format: Format = args
-            .get(side)
-            .or_else(|| args.get("--format"))
-            .map_or_else(|| Format::infer(path), str::parse)?;
+        let explicit = args.get(side).or_else(|| args.get("--format"));
+        let kind = tracks_io::kind(path, explicit);
+        let converted = tracks_io::decoded_format(&kind);
+        let format = match converted {
+            Some(format) => format,
+            None => explicit.map_or_else(|| Format::infer(path), str::parse)?,
+        };
         let extension = match format {
             Format::Bed => "bed",
             Format::BedGraph => "bedgraph",
@@ -604,7 +607,14 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
             switches: BTreeSet::new(),
             values: BTreeMap::from([
                 ("-i".into(), vec![path.to_owned()]),
-                ("--format".into(), vec![extension.into()]),
+                (
+                    "--format".into(),
+                    vec![if converted.is_some() {
+                        kind
+                    } else {
+                        extension.into()
+                    }],
+                ),
                 ("--algorithm".into(), vec!["external".into()]),
             ]),
             references: args.references.clone(),
@@ -616,6 +626,7 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
             "--memory-limit",
             "--buffer-size",
             "--variant-overlap",
+            "--reference",
         ] {
             if let Some(value) = args.get(key) {
                 options.values.insert(key.into(), vec![value.to_owned()]);
