@@ -107,10 +107,18 @@ pub fn block_intersections<'a>(
         }
     };
     let (left, right) = (&left[skip(left, right)..], &right[skip(right, left)..]);
-    let mut left = left.iter().peekable();
-    let mut right = right.iter().peekable();
+    intersect_ordered_blocks(left.iter().copied(), right.iter().copied())
+}
+
+/// Intersect ordered, nonoverlapping block streams.
+pub fn intersect_ordered_blocks(
+    left: impl Iterator<Item = Interval>,
+    right: impl Iterator<Item = Interval>,
+) -> impl Iterator<Item = Interval> {
+    let mut left = left.peekable();
+    let mut right = right.peekable();
     std::iter::from_fn(move || {
-        while let (Some(&a), Some(&b)) = (left.peek().copied(), right.peek().copied()) {
+        while let (Some(a), Some(b)) = (left.peek().copied(), right.peek().copied()) {
             if a.end() <= b.end() {
                 left.next();
             } else {

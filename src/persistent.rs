@@ -21,6 +21,7 @@ use crate::{
 pub use bounded::StagedIndex;
 pub use projection::Projection;
 mod sections;
+pub use geometry::StoredBlocks;
 pub use sections::{PageCursor, SectionedIndex};
 
 const VERSION_WITH_PROJECTION: u16 = 4;
@@ -565,10 +566,19 @@ impl<'a> IndexHit<'a> {
 
     /// Returns the cached split geometry when the index stores blocks.
     pub fn blocks(self) -> Option<crate::blocks::Blocks> {
+        let blocks = self.block_view()?;
+        Some(crate::blocks::Blocks::stored(
+            blocks.iter().collect(),
+            blocks.length(),
+        ))
+    }
+
+    /// Borrow the cached split geometry when the index stores blocks.
+    pub fn block_view(self) -> Option<StoredBlocks<'a>> {
         self.index
             .geometry
             .as_ref()?
-            .blocks(self.index.storage.as_ref(), self.id)
+            .view(self.index.storage.as_ref(), self.id)
     }
 
     /// Returns the number of reference bases in the stored blocks, if enabled.

@@ -6,7 +6,7 @@ use super::{numeric::Threshold, *};
 use kira_intervals::{
     Strand,
     algorithms::{EndpointBuilder, SweepJoin},
-    blocks::{BlockedInterval, Blocks, Projected},
+    blocks::{BlockedInterval, Blocks, Projected, block_intersections, intersect_ordered_blocks},
     formats::RecordView,
 };
 
@@ -172,12 +172,12 @@ impl Mode {
         })
     }
 
-    fn hit(
+    fn hit<I: Iterator<Item = Interval>>(
         self,
         out: Output<'_>,
         a: RecordView<'_>,
         a_format: Format,
-        b: (Interval, &str, BlockedInterval<'_>, BlockedInterval<'_>),
+        b: (Interval, &str, impl Fn() -> I),
         length: u64,
         database: Option<&DatabaseMeta>,
     ) -> Result<(), Error> {
@@ -185,7 +185,7 @@ impl Mode {
             return Ok(());
         }
         if !matches!(self.shape, Shape::Envelope) {
-            let spans = || kira_intervals::blocks::block_intersections(b.2.parts, b.3.parts);
+            let spans = b.2;
             if matches!(self.shape, Shape::Blocks) {
                 for span in spans() {
                     bed(out, a.contig, span)?;
@@ -583,102 +583,128 @@ pub(super) fn run(
             && !filter.opposite
             && filter.min_a.is_zero()
             && filter.min_b.is_zero();
-        let render =
-            |entry: EntryView<'_>, out: Output<'_>, counts: &mut [usize]| -> Result<(), Error> {
-                match entry {
-                    EntryView::Header(line) => {
-                        if args.has("-header") {
-                            writeln!(out, "{line}")?;
-                        }
-                    }
-                    EntryView::Record(a) => {
-                        if let Some(index) = &persistent {
-                            let key = keys.as_ref().unwrap().lookup(a.contig);
-                            if unfiltered && (mode.total || mode.per_file) {
-                                counts[0] = index.count(key, a.interval);
-                            } else if unfiltered && (mode.presence || mode.absence) {
-                                counts[0] = usize::from(index.exists(key, a.interval));
-                            } else {
-                                counts[0] = 0;
-                                let a_parts = if filter.split {
-                                    Some(kira_intervals::formats::split_geometry(
-                                        a.interval, a.payload, a_format,
-                                    )?)
-                                } else {
-                                    None
-                                };
-                                let _a_charge = args.memory().reserve(
-                                    Class::Scratch,
-                                    a_parts
-                                        .as_ref()
-                                        .map_or(0, |v| v.capacity() * size_of::<Interval>()),
-                                )?;
-                                let left = a_parts.as_deref().map_or_else(
-                                    || BlockedInterval::new(&a.interval, None),
-                                    BlockedInterval::from_parts,
-                                );
-                                for hit in index.overlapping(key, a.interval) {
-                                    if !filter.strand_matches(a.strand, hit.strand()) {
-                                        continue;
-                                    }
-                                    let decoded;
-                                    let cached;
-                                    let right = if let Some(format) = split_format {
-                                        cached = hit.blocks();
-                                        if let Some(parts) = &cached {
-                                            BlockedInterval::new(&hit.interval, Some(parts))
-                                        } else {
-                                            decoded = kira_intervals::formats::split_geometry(
-                                                hit.interval,
-                                                hit.payload(),
-                                                format,
-                                            )?;
-                                            BlockedInterval::from_parts(&decoded)
-                                        }
-                                    } else {
-                                        BlockedInterval::new(&hit.interval, None)
-                                    };
-                                    let _b_charge = args.memory().reserve(
-                                        Class::Scratch,
-                                        if filter.split {
-                                            size_of_val(right.parts)
-                                        } else {
-                                            0
-                                        },
-                                    )?;
-                                    let length = left.overlap(right).shared_bases;
-                                    if length == 0
-                                        || !filter.fractions(length, left.length, right.length)
-                                    {
-                                        continue;
-                                    }
-                                    counts[0] += 1;
-                                    if mode.presence || mode.absence {
-                                        break;
-                                    }
-                                    if !mode.total && !mode.per_file {
-                                        let payload = if mode.wb { hit.payload() } else { "" };
-                                        mode.hit(
-                                            out,
-                                            a,
-                                            a_format,
-                                            (hit.interval, payload, left, right),
-                                            length,
-                                            None,
-                                        )?;
-                                    }
-                                }
-                            }
-                        } else {
-                            for (n, index) in counts.iter_mut().zip(&endpoint) {
-                                *n = index.count(a.contig, a.interval);
-                            }
-                        }
-                        mode.finish(out, a.payload, counts, &metadata)?;
+        let render = |entry: EntryView<'_>,
+                      out: Output<'_>,
+                      counts: &mut [usize]|
+         -> Result<(), Error> {
+            match entry {
+                EntryView::Header(line) => {
+                    if args.has("-header") {
+                        writeln!(out, "{line}")?;
                     }
                 }
-                Ok(())
-            };
+                EntryView::Record(a) => {
+                    if let Some(index) = &persistent {
+                        let key = keys.as_ref().unwrap().lookup(a.contig);
+                        if unfiltered && (mode.total || mode.per_file) {
+                            counts[0] = index.count(key, a.interval);
+                        } else if unfiltered && (mode.presence || mode.absence) {
+                            counts[0] = usize::from(index.exists(key, a.interval));
+                        } else {
+                            counts[0] = 0;
+                            let a_parts = if filter.split {
+                                Some(kira_intervals::formats::split_geometry(
+                                    a.interval, a.payload, a_format,
+                                )?)
+                            } else {
+                                None
+                            };
+                            let _a_charge = args.memory().reserve(
+                                Class::Scratch,
+                                a_parts
+                                    .as_ref()
+                                    .map_or(0, |v| v.capacity() * size_of::<Interval>()),
+                            )?;
+                            let left = a_parts.as_deref().map_or_else(
+                                || BlockedInterval::new(&a.interval, None),
+                                BlockedInterval::from_parts,
+                            );
+                            for hit in index.overlapping(key, a.interval) {
+                                if !filter.strand_matches(a.strand, hit.strand()) {
+                                    continue;
+                                }
+                                let stored = split_format.and_then(|_| hit.block_view());
+                                let mut decoded = Vec::new();
+                                let mut scratch = args.memory().empty(Class::Scratch);
+                                if let Some(format) = split_format
+                                    && stored.is_none()
+                                {
+                                    kira_intervals::formats::visit_split_geometry(
+                                        hit.interval,
+                                        hit.payload(),
+                                        format,
+                                        |part| {
+                                            if decoded.len() == decoded.capacity() {
+                                                let capacity =
+                                                    decoded.capacity().saturating_mul(2).max(4);
+                                                scratch.resize(
+                                                    capacity.saturating_mul(size_of::<Interval>()),
+                                                )?;
+                                                decoded
+                                                    .try_reserve_exact(capacity - decoded.len())
+                                                    .map_err(|_| {
+                                                        invalid("could not allocate split geometry")
+                                                    })?;
+                                            }
+                                            decoded.push(part);
+                                            Ok(())
+                                        },
+                                    )?;
+                                }
+                                let fallback = if split_format.is_some() {
+                                    BlockedInterval::from_parts(&decoded)
+                                } else {
+                                    BlockedInterval::new(&hit.interval, None)
+                                };
+                                let right_length =
+                                    stored.map_or(fallback.length, |view| view.length());
+                                let overlaps = || {
+                                    let min_end = left.parts.first().map_or(0, |part| part.start());
+                                    let fallback_start = fallback
+                                        .parts
+                                        .partition_point(|part| part.end() <= min_end);
+                                    let right = (fallback_start..).map_while({
+                                        let mut stored = stored.map(|view| view.iter_from(min_end));
+                                        move |i| match &mut stored {
+                                            Some(iter) => iter.next(),
+                                            None => fallback.parts.get(i).copied(),
+                                        }
+                                    });
+                                    intersect_ordered_blocks(left.parts.iter().copied(), right)
+                                };
+                                let length: u64 = overlaps().map(Interval::len).sum();
+                                if length == 0
+                                    || !filter.fractions(length, left.length, right_length)
+                                {
+                                    continue;
+                                }
+                                counts[0] += 1;
+                                if mode.presence || mode.absence {
+                                    break;
+                                }
+                                if !mode.total && !mode.per_file {
+                                    let payload = if mode.wb { hit.payload() } else { "" };
+                                    mode.hit(
+                                        out,
+                                        a,
+                                        a_format,
+                                        (hit.interval, payload, overlaps),
+                                        length,
+                                        None,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else {
+                        for (n, index) in counts.iter_mut().zip(&endpoint) {
+                            *n = index.count(a.contig, a.interval);
+                        }
+                    }
+                    mode.finish(out, a.payload, counts, &metadata)?;
+                }
+            }
+            Ok(())
+        };
         if args.threads == 1 {
             return a_reader.visit_views(|entry| render(entry, out, &mut counts));
         }
@@ -774,12 +800,10 @@ pub(super) fn run(
                         out,
                         (&a).into(),
                         a_format,
-                        (
-                            row.interval,
-                            &row.payload,
-                            a_blocks,
-                            BlockedInterval::new(&row.interval, cached(id, pos)),
-                        ),
+                        (row.interval, &row.payload, || {
+                            let right = BlockedInterval::new(&row.interval, cached(id, pos));
+                            block_intersections(a_blocks.parts, right.parts)
+                        }),
                         length,
                         (metadata.len() > 1).then_some(database),
                     )?;
@@ -807,12 +831,10 @@ pub(super) fn run(
                         out,
                         (&a).into(),
                         a_format,
-                        (
-                            b.interval,
-                            b.payload,
-                            a_blocks,
-                            BlockedInterval::new(&b.interval, blocks),
-                        ),
+                        (b.interval, b.payload, || {
+                            let right = BlockedInterval::new(&b.interval, blocks);
+                            block_intersections(a_blocks.parts, right.parts)
+                        }),
                         length,
                         (metadata.len() > 1).then_some(database),
                     )?;

@@ -39,6 +39,18 @@ fn caches_block_geometry_and_finite_numeric_fields() {
     let first = hits.next().unwrap();
     assert_eq!(first.numeric(), Some(25.5));
     assert_eq!(first.block_length(), Some(9));
+    let cached = first.block_view().unwrap();
+    assert_eq!(cached.length(), 9);
+    assert_eq!(cached.iter().len(), 2);
+    assert_eq!(
+        cached.iter_from(15).collect::<Vec<_>>(),
+        [Interval::new(26, 30).unwrap()]
+    );
+    assert_eq!(cached.iter_from(30).len(), 0);
+    assert_eq!(
+        cached.iter().collect::<Vec<_>>(),
+        first.blocks().unwrap().parts()
+    );
     assert_eq!(
         first.blocks().unwrap().parts(),
         [
@@ -104,6 +116,7 @@ fn old_indexes_open_and_numeric_only_geometry_does_not_allocate_blocks() {
     let hit = index.overlapping("r", query).next().unwrap();
     assert!(hit.numeric().is_none());
     assert!(hit.blocks().is_none());
+    assert!(hit.block_view().is_none());
 }
 
 #[test]

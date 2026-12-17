@@ -752,7 +752,14 @@ fn parse_with_columns<'a>(
                 finite_number(columns[3])?;
             }
             if format == Format::Bed && count >= 12 {
-                let parts = bed_blocks(span, columns[9], columns[10], columns[11])?;
+                let mut parts = Vec::new();
+                let capture = geometry.is_some();
+                visit_bed_blocks(span, columns[9], columns[10], columns[11], |block| {
+                    if capture {
+                        parts.push(block);
+                    }
+                    Ok(())
+                })?;
                 if let Some(target) = geometry {
                     *target = Some(Blocks::decoded(parts));
                 }
@@ -839,17 +846,18 @@ fn make_record<'a>(
     })
 }
 
-fn bed_blocks(
+fn visit_bed_blocks(
     span: Interval,
     declared: &str,
     sizes: &str,
     starts: &str,
-) -> Result<Vec<Interval>, Error> {
+    mut visit: impl FnMut(Interval) -> Result<(), Error>,
+) -> Result<(), Error> {
     let declared = number(declared)?;
     if declared == 0 {
         return Err(invalid("BED12 block count must be positive"));
     }
-    let mut blocks = Vec::new();
+    let mut count = 0;
     let mut previous_end = span.start();
     let mut sizes = sizes.strip_suffix(',').unwrap_or(sizes).split(',');
     let mut starts = starts.strip_suffix(',').unwrap_or(starts).split(',');
@@ -870,16 +878,17 @@ fn bed_blocks(
                         "BED12 blocks must be nonempty, ordered, disjoint, and within the span",
                     ));
                 }
-                blocks.push(Interval::new(start, end)?);
+                visit(Interval::new(start, end)?)?;
+                count += 1;
                 previous_end = end;
             }
             _ => return Err(invalid("BED12 lists have different lengths")),
         }
     }
-    if blocks.len() as u64 != declared {
+    if count != declared {
         return Err(invalid("BED12 lists do not match block count"));
     }
-    Ok(blocks)
+    Ok(())
 }
 
 // Each decoder resolves the bounds in its own input dictionary before
@@ -980,10 +989,23 @@ fn cigar(
     start: u64,
     policy: Option<BlockPolicy>,
 ) -> Result<(u64, Vec<Interval>), Error> {
+    let mut blocks = Vec::new();
+    let end = visit_cigar(text, start, policy, |part| {
+        blocks.push(part);
+        Ok(())
+    })?;
+    Ok((end, blocks))
+}
+
+fn visit_cigar(
+    text: &str,
+    start: u64,
+    policy: Option<BlockPolicy>,
+    mut visit: impl FnMut(Interval) -> Result<(), Error>,
+) -> Result<u64, Error> {
     let mut position = start;
     let mut block_start = start;
     let mut length = 0u64;
-    let mut blocks = Vec::new();
     for byte in text.bytes() {
         if byte.is_ascii_digit() {
             length = length
@@ -1002,7 +1024,7 @@ fn cigar(
         }
         let split = policy.is_some_and(|p| p.separates(byte));
         if split && block_start < position {
-            blocks.push(Interval::new(block_start, position)?);
+            visit(Interval::new(block_start, position)?)?;
         }
         if matches!(byte, b'M' | b'D' | b'N' | b'=' | b'X') {
             position = position
@@ -1018,9 +1040,9 @@ fn cigar(
         return Err(invalid(format!("invalid CIGAR {text:?}")));
     }
     if policy.is_some() && block_start < position {
-        blocks.push(Interval::new(block_start, position)?);
+        visit(Interval::new(block_start, position)?)?;
     }
-    Ok((position, blocks))
+    Ok(position)
 }
 
 /// Project a text CIGAR using the same policy as decoded alignments.
@@ -1039,18 +1061,34 @@ pub fn split_geometry(
     payload: &str,
     format: Format,
 ) -> Result<Vec<Interval>, Error> {
+    let mut parts = Vec::new();
+    visit_split_geometry(interval, payload, format, |part| {
+        parts.push(part);
+        Ok(())
+    })?;
+    Ok(parts)
+}
+
+/// Visit ordered projected blocks without accumulating a temporary vector.
+pub fn visit_split_geometry(
+    interval: Interval,
+    payload: &str,
+    format: Format,
+    mut visit: impl FnMut(Interval) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut fields = payload.split('\t');
     if format == Format::Bed
         && let Some(count) = fields.nth(9)
         && let (Some(sizes), Some(starts)) = (fields.next(), fields.next())
     {
-        return bed_blocks(interval, count, sizes, starts);
+        return visit_bed_blocks(interval, count, sizes, starts, visit);
     }
     if format == Format::Sam {
         let text = fields.nth(5).ok_or_else(|| invalid("missing SAM CIGAR"))?;
-        return sam_blocks(text, interval.start(), BlockPolicy::SPLICED);
+        visit_cigar(text, interval.start(), Some(BlockPolicy::SPLICED), visit)?;
+        return Ok(());
     }
-    Ok(vec![interval])
+    visit(interval)
 }
 
 /// One mapped end of a BEDPE record.

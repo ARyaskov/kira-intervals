@@ -167,17 +167,17 @@ impl Geometry {
             ));
         }
         if self.options.split {
-            let expected = if span.is_empty() {
-                Vec::new()
-            } else {
-                crate::formats::split_geometry(span, payload, format)?
-            };
-            if expected.len() != count
-                || expected
-                    .iter()
-                    .zip(first..end)
-                    .any(|(part, i)| self.block(bytes, i).ok() != Some(*part))
-            {
+            let mut actual = first;
+            if !span.is_empty() {
+                crate::formats::visit_split_geometry(span, payload, format, |part| {
+                    if actual == end || self.block(bytes, actual)? != part {
+                        return Err(invalid("stored block projection differs from record"));
+                    }
+                    actual += 1;
+                    Ok(())
+                })?;
+            }
+            if actual != end {
                 return Err(invalid("stored block projection differs from record"));
             }
         }
@@ -209,17 +209,55 @@ impl Geometry {
         self.has_blocks().then(|| read_u64(self.row(bytes, id), 16))
     }
 
-    pub(super) fn blocks(&self, bytes: &[u8], id: usize) -> Option<crate::blocks::Blocks> {
+    pub(super) fn view<'a>(&self, bytes: &'a [u8], id: usize) -> Option<StoredBlocks<'a>> {
         let length = self.block_length(bytes, id)?;
         let row = self.row(bytes, id);
         let first = read_u64(row, 0) as usize;
         let count = read_u64(row, 8) as usize;
-        let parts = (first..first + count)
-            .map(|part| {
-                self.block(bytes, part)
-                    .expect("blocks validated when opening KINT")
-            })
-            .collect();
-        Some(crate::blocks::Blocks::stored(parts, length))
+        let offset = self.blocks + first * BLOCK;
+        Some(StoredBlocks {
+            bytes: &bytes[offset..offset + count * BLOCK],
+            length,
+        })
+    }
+}
+
+/// A borrowed, checked sequence of blocks in a persistent index.
+#[derive(Clone, Copy)]
+pub struct StoredBlocks<'a> {
+    bytes: &'a [u8],
+    length: u64,
+}
+
+impl StoredBlocks<'_> {
+    /// Number of reference bases in this projection.
+    pub fn length(self) -> u64 {
+        self.length
+    }
+
+    /// Visit cached blocks without allocating or copying a block vector.
+    pub fn iter(self) -> impl ExactSizeIterator<Item = Interval> {
+        self.iter_from(0)
+    }
+
+    /// Skip the disjoint prefix ending at or before the given coordinate.
+    pub fn iter_from(self, coordinate: u64) -> impl ExactSizeIterator<Item = Interval> {
+        let mut lo = 0;
+        let mut hi = self.bytes.len() / BLOCK;
+        while coordinate != 0 && lo < hi {
+            let mid = midpoint(&(lo..hi));
+            if read_u64(self.bytes, mid * BLOCK + 8) <= coordinate {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let (blocks, []) = self.bytes[lo * BLOCK..].as_chunks::<BLOCK>() else {
+            unreachable!("validated block width")
+        };
+        blocks.iter().map(|bytes| {
+            Interval::new(read_u64(bytes, 0), read_u64(bytes, 8))
+                .expect("blocks validated when opening KINT")
+        })
     }
 }
