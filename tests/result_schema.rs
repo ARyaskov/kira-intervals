@@ -130,6 +130,21 @@ fn inconsistent_widths_and_formats_fail_even_in_unvisited_sorted_tail() {
     let d = t.path();
     fs::write(d.join("a.bed"), "c\t0\t2\n").unwrap();
     fs::write(d.join("mixed.bed"), "c\t1\t2\nz\t0\t2\ttail\t0\t+\n").unwrap();
+    ok(d, &["index", "-i", "mixed.bed", "--output", "mixed.kint"]);
+    rejects(
+        d,
+        &[
+            "intersect",
+            "-a",
+            "a.bed",
+            "--index",
+            "mixed.kint",
+            "-loj",
+            "--b-fields",
+            "3",
+        ],
+        "fixed-width B schema",
+    );
     for mode in [vec![], vec!["-sorted"], vec!["--algorithm", "external"]] {
         rejects(
             d,

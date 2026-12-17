@@ -43,7 +43,7 @@ impl RecordSchema {
             .ok_or_else(|| invalid("indexed outer joins require a schema; rebuild the index"))?;
         if fields == 0 && index.record_count() > 0 {
             return Err(invalid(
-                "indexed outer joins require a uniform B field count",
+                "indexed outer joins require a fixed-width B schema; mixed field counts cannot be overridden",
             ));
         }
         let width = if fields == 0 { declared } else { Some(fields) };
