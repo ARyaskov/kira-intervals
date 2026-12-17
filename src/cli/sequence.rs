@@ -13,13 +13,19 @@ pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Err
     let execute = |out: Output<'_>| {
         let mut memory = args.budget.remaining;
         let (intervals, format) = args.reader(intervals_path, "--format")?;
+        let manifest = args.get("--verify-reference");
         let reference = if command != "maskfasta"
             && !args.has("-fullHeader")
             && !matches!(fasta_path, "-" | "stdin")
             && Path::new(&format!("{fasta_path}.fai")).try_exists()?
         {
-            faidx::open(fasta_path, &args.references, &mut memory)?
+            faidx::open(fasta_path, &args.references, &mut memory, manifest)?
         } else {
+            if manifest.is_some() {
+                return Err(invalid(
+                    "--verify-reference requires indexed FASTA without -fullHeader",
+                ));
+            }
             Reference::read(
                 open_text(fasta_path, args.buffer()?)?,
                 args.has("-fullHeader"),
@@ -191,7 +197,7 @@ impl Reference {
         })
     }
 
-    fn locate(&self, record: &Record) -> Result<usize, Error> {
+    fn locate(&mut self, record: &Record) -> Result<usize, Error> {
         let &id = self
             .ids
             .get(&record.contig)
@@ -205,6 +211,9 @@ impl Reference {
                 record.interval.end(),
                 contig.len
             )));
+        }
+        if let Some(indexed) = &mut self.indexed {
+            indexed.validate_contig(contig, id)?;
         }
         Ok(id)
     }

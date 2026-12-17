@@ -103,12 +103,16 @@ fn schema(command: &str) -> Option<Schema> {
         "expand" => ("-i -c", "", ""),
         "batch" => ("--index --manifest", "", ""),
         "getfasta" => (
-            "-fi -bed -fo",
+            "-fi -bed -fo --verify-reference",
             "-s -name -name+ -nameOnly -split -tab -bedOut -fullHeader -rna",
             "",
         ),
         "maskfasta" => ("-fi -bed -fo -mc", "-soft -fullHeader", ""),
-        "nuc" => ("-fi -bed -pattern", "-s -seq -C -fullHeader", ""),
+        "nuc" => (
+            "-fi -bed -pattern --verify-reference",
+            "-s -seq -C -fullHeader",
+            "",
+        ),
         "bamtobed" => ("-i --reference", "-split -splitD -bed12 -cigar", ""),
         "bedtobam" => ("-i -g -mapq", "-bed12 -ubam", ""),
         "multicov" => (
