@@ -414,6 +414,39 @@ fn gtf_ids(mut attributes: &str) -> Result<GtfIds, Error> {
     Ok(ids)
 }
 
+pub(in crate::cli) fn transform_keys(
+    format: Format,
+    attributes: &str,
+) -> Result<(Option<String>, Vec<String>), Error> {
+    if format == Format::Gff {
+        let (id, parents) = gff_keys(attributes, 0)?;
+        let id = match id {
+            Key::Gff(id) => Some(id),
+            _ => None,
+        };
+        Ok((
+            id,
+            parents
+                .into_iter()
+                .map(|key| key.name().to_owned())
+                .collect(),
+        ))
+    } else {
+        let ids = gtf_ids(attributes)?;
+        let keys = ids
+            .gene
+            .into_iter()
+            .chain(ids.transcript)
+            .map(|key| match key {
+                Key::Gene(name) => format!("gene:{name}"),
+                Key::Transcript(name) => format!("transcript:{name}"),
+                _ => unreachable!(),
+            })
+            .collect();
+        Ok((None, keys))
+    }
+}
+
 fn resolve(
     nodes: &mut BTreeMap<Key, Node>,
     links: &BTreeMap<Key, Key>,

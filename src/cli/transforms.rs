@@ -7,6 +7,9 @@ use std::{
     ops::Range,
 };
 
+mod annotation;
+use annotation::{AnnotationOutput, Models};
+
 pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     match command {
         "slop" | "flank" | "shift" => resize(command, args, out),
@@ -164,10 +167,44 @@ fn resize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             "{command} supports BED3-BED6, bedGraph, GFF, and GTF"
         )));
     }
+    let output = AnnotationOutput::new(args, format)?;
+    if output == AnnotationOutput::Model {
+        if command != "shift" {
+            return Err(invalid(
+                "model annotation output supports rigid shift and shuffle",
+            ));
+        }
+        let models = Models::read(args, reader, format)?;
+        return models.translate(out, format, |contig, span, strand| {
+            let &limit = lengths
+                .get(contig)
+                .ok_or_else(|| invalid("model contig absent from genome"))?;
+            let delta = if args.has("-s") {
+                left.distance(span.len())
+            } else {
+                match strand {
+                    None => {
+                        return Err(invalid(
+                            "strand-specific model shift requires a consistent strand",
+                        ));
+                    }
+                    Some(Strand::Minus) => right.distance(span.len()),
+                    Some(Strand::Unknown) => 0,
+                    Some(Strand::Plus) => left.distance(span.len()),
+                }
+            };
+            let start = i128::from(span.start()) + delta;
+            let end = i128::from(span.end()) + delta;
+            if span.end() > limit || start < 0 || end > i128::from(limit) {
+                return Err(invalid("model shift would clip annotation"));
+            }
+            Ok((contig.to_owned(), start as u64))
+        });
+    }
     for entry in reader {
         let record = match entry? {
             Entry::Header(line) => {
-                if args.has("-header") {
+                if args.has("-header") && !output.projected() {
                     writeln!(out, "{line}")?;
                 }
                 continue;
@@ -202,7 +239,7 @@ fn resize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     _ => before,
                 };
                 let shifted = Interval::new(clip(start, delta), clip(end, delta))?;
-                write_transformed(out, &record, format, &record.contig, shifted)?;
+                write_transformed(out, &record, format, &record.contig, shifted, output)?;
             }
             "slop" => {
                 let start = clip(start, -before);
@@ -216,13 +253,14 @@ fn resize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     format,
                     &record.contig,
                     Interval::new(start, end)?,
+                    output,
                 )?;
             }
             _ => {
                 let left = Interval::new(clip(start, -before), start)?;
                 let right = Interval::new(end, clip(end, after))?;
                 for flank in [left, right].into_iter().filter(|span| !span.is_empty()) {
-                    write_transformed(out, &record, format, &record.contig, flank)?;
+                    write_transformed(out, &record, format, &record.contig, flank, output)?;
                 }
             }
         }
@@ -236,7 +274,24 @@ fn write_transformed(
     format: Format,
     contig: &str,
     span: Interval,
+    output: AnnotationOutput,
 ) -> Result<(), Error> {
+    if output.projected() {
+        if output == AnnotationOutput::Bed3 {
+            return bed(out, contig, span);
+        }
+        let strand = match record.strand {
+            Strand::Plus => "+",
+            Strand::Minus => "-",
+            Strand::Unknown => ".",
+        };
+        return Ok(writeln!(
+            out,
+            "{contig}\t{}\t{}\t.\t0\t{strand}",
+            span.start(),
+            span.end()
+        )?);
+    }
     match format {
         Format::Bed | Format::BedGraph => {
             if format == Format::Bed && record.payload.split('\t').count() > 6 {
@@ -534,24 +589,13 @@ fn randomize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 "shuffle supports BED3-BED6, bedGraph, GFF, and GTF",
             ));
         }
-        for entry in reader {
-            let record = match entry? {
-                Entry::Header(line) => {
-                    if args.has("-header") {
-                        writeln!(out, "{line}")?;
-                    }
-                    continue;
-                }
-                Entry::Record(record) => record,
-            };
-            let &source = names.get(record.contig.as_str()).ok_or_else(|| {
-                invalid(format!(
-                    "source contig {:?} absent from genome",
-                    record.contig
-                ))
-            })?;
-            let length = record.interval.len();
-            if length == 0 || record.interval.end() > genome[source].1 {
+        let output = AnnotationOutput::new(args, format)?;
+        let mut place = |name: &str, span: Interval| {
+            let &source = names
+                .get(name)
+                .ok_or_else(|| invalid(format!("source contig {name:?} absent from genome")))?;
+            let length = span.len();
+            if length == 0 || span.end() > genome[source].1 {
                 return Err(invalid(
                     "shuffle requires nonempty input intervals within the genome",
                 ));
@@ -573,8 +617,26 @@ fn randomize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             } else {
                 None
             };
-            let (id, span) = distributions.choose(&gaps, contig, length, &mut rng)?;
-            write_transformed(out, &record, format, &genome[id].0, span)?;
+            distributions.choose(&gaps, contig, length, &mut rng)
+        };
+        if output == AnnotationOutput::Model {
+            return Models::read(args, reader, format)?.translate(out, format, |name, span, _| {
+                let (id, moved) = place(name, span)?;
+                Ok((genome[id].0.clone(), moved.start()))
+            });
+        }
+        for entry in reader {
+            let record = match entry? {
+                Entry::Header(line) => {
+                    if args.has("-header") && !output.projected() {
+                        writeln!(out, "{line}")?;
+                    }
+                    continue;
+                }
+                Entry::Record(record) => record,
+            };
+            let (id, span) = place(&record.contig, record.interval)?;
+            write_transformed(out, &record, format, &genome[id].0, span, output)?;
         }
     } else {
         let count = args.number("-n", 1_000_000u64)?;

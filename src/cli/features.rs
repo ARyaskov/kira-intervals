@@ -6,6 +6,7 @@ use kira_intervals::{
 };
 
 mod hierarchy;
+pub(super) use hierarchy::transform_keys;
 
 fn pair_rows<'a>(
     args: &'a Args,
