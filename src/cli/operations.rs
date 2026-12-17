@@ -103,6 +103,14 @@ fn merge_cluster(command: &str, args: &Args, out: Output<'_>) -> Result<(), Erro
             active = [None; 3];
             contig.clone_from(&record.contig);
         }
+        // Preserve source rows in cluster mode without changing the active run.
+        if record.interval.is_empty() {
+            if command == "cluster" {
+                cluster += 1;
+                writeln!(out, "{}\t{cluster}", record.payload)?;
+            }
+            continue;
+        }
         let bucket = if stranded {
             match record.strand {
                 Strand::Plus => 0,
@@ -116,7 +124,7 @@ fn merge_cluster(command: &str, args: &Args, out: Output<'_>) -> Result<(), Erro
         let span = record.interval;
         let id;
         match active[bucket] {
-            Some((prior, cluster_id)) if span.start() <= prior.end().saturating_add(distance) => {
+            Some((prior, cluster_id)) if prior.can_merge(span, distance) => {
                 active[bucket] = Some((
                     Interval::new(prior.start(), prior.end().max(span.end()))?,
                     cluster_id,

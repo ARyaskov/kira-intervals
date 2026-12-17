@@ -14,7 +14,7 @@ complete record multiset for sorting.
 | --- | --- |
 | `intersect` | `-wa -wb -wo -wao -loj -u -v -c -C -f -F -r -e -s -S -split -sorted -g -header -names -filenames -sortout`. A order is retained. Within B, indexed hits are ordered by start, end and source position, and swept hits by start and source position. `-sortout` combines indexed B join output in coordinate order. With `-sorted`, use `-g` for a contig order other than lexicographic. `--index` supports stored records and count predicates, with a reduced flag set. `--algorithm external` sorts both inputs using scratch space and emits sorted A order. |
 | `sort` | `-i -g -header --algorithm --tmp-dir`. Stable contig/start order. `-g` follows the dictionary. |
-| `merge`, `cluster` | `-i -d -s -g`. Require contig/start order, lexical by default or specified by `-g`. Merge emits BED3 in coordinate order; cluster appends a cluster ID in input order. |
+| `merge`, `cluster` | `-i -d -s -g`. Require contig/start order, lexical by default or specified by `-g`. Merge skips empty intervals and emits BED3 in coordinate order. Cluster retains each empty row with its own ID, leaving the current nonempty cluster unchanged. |
 | `subtract` | `-a -b -A -f -F -r -e -s -S -split`. A order, then increasing fragment coordinates. |
 | `complement` | `-i -g -L`. Genome dictionary order. |
 | `closest` | `-a -b -d -D -k -t -io -iu -id -fu -fd -mdb -s -S -names -filenames -header`, plus `--min-distance` and `--max-distance`. A order, followed by database order for `-mdb each`, then selection rank. Signed ties are emitted upstream before downstream when all ties are requested. |

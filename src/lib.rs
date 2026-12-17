@@ -101,6 +101,18 @@ impl Interval {
         !self.is_empty() && !other.is_empty() && self.start < other.end && other.start < self.end
     }
 
+    /// Whether two nonempty spans overlap or are separated by at most this gap.
+    /// Empty spans never join distinct features, even at a positive distance.
+    pub fn can_merge(self, other: Self, distance: u64) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self
+                .start
+                .max(other.start)
+                .saturating_sub(self.end.min(other.end))
+                <= distance
+    }
+
     pub fn intersection(self, other: Self) -> Option<Self> {
         self.overlaps(other).then(|| Self {
             start: self.start.max(other.start),

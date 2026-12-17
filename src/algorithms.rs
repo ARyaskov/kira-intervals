@@ -684,7 +684,7 @@ pub fn merge(intervals: impl IntoIterator<Item = Interval>, distance: u64) -> Ve
         let next = runs[read];
         if written > 0 {
             let previous = &mut runs[written - 1];
-            if next.start().saturating_sub(previous.end()) <= distance {
+            if previous.can_merge(next, distance) {
                 *previous = span(previous.start(), previous.end().max(next.end()));
                 continue;
             }
