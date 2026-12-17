@@ -56,7 +56,11 @@ struct Schema {
 
 fn schema(command: &str) -> Option<Schema> {
     let (values, switches, lists) = match command {
-        "fetch" => ("-i --region --coordinates --reference", "-header", ""),
+        "fetch" => (
+            "-i --region --regions --coordinates --reference --fetch-backend",
+            "-header --project",
+            "",
+        ),
         "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
         "transcripts" => ("-i --annotation-format --model --missing-parent", "", ""),
         "intersect" | "explain" => (

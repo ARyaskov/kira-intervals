@@ -1,10 +1,13 @@
-//! Local formats exposed by the installed HTS and UCSC command-line readers.
+//! Indexed track queries and adapters for HTS and UCSC command-line readers.
 //! No shell interpretation. A failed reader must never look like an empty track.
 use super::*;
 use std::{
     io::{self, BufReader},
     process::{Child, ChildStdout, Command, Stdio},
 };
+
+#[cfg(feature = "alignment")]
+mod indexed;
 
 struct Pipe {
     process: Child,
@@ -163,39 +166,222 @@ fn reader(
     Ok((spawn(tool, &opts, args.buffer()?)?, format))
 }
 
-pub(super) fn fetch(args: &Args, out: Output<'_>) -> Result<(), Error> {
-    let path = args.require("-i")?;
-    let (name, span) = parse_region(args.require("--region")?)?;
-    if name.starts_with('-')
+type Regions = BTreeMap<String, Vec<Interval>>;
+
+fn validate_region(name: &str, start: u64, end: u64) -> Result<Interval, Error> {
+    if name.is_empty()
+        || name.starts_with('-')
         || name.contains([',', '{', '}', ':'])
         || name.chars().any(char::is_whitespace)
     {
         return Err(invalid("ambiguous indexed region name"));
     }
-    let start = match args.require("--coordinates")? {
-        "bed" => span.start(),
-        "hts" => span
-            .start()
-            .checked_sub(1)
-            .ok_or_else(|| invalid("HTS positions start at one"))?,
-        _ => return Err(invalid("--coordinates must be bed or hts")),
-    };
-    if start >= span.end() || span.end() > i64::MAX as u64 {
+    if start >= end || end > i64::MAX as u64 {
         return Err(invalid("expected a nonempty bounded region"));
     }
-    let kind = kind(path, args.get("--format"));
-    if args.has("--reference") && !matches!(kind.as_str(), "bam" | "cram") {
+    Interval::new(start, end)
+}
+
+fn read_regions(args: &Args) -> Result<Regions, Error> {
+    args.one_of(&["--region", "--regions"])?;
+    let coordinates = args.require("--coordinates")?;
+    let mut grouped = Regions::new();
+    if let Some(path) = args.get("--regions") {
+        if coordinates != "bed" {
+            return Err(invalid("--regions requires --coordinates bed"));
+        }
+        check_stdin([args.require("-i")?, path])?;
+        let mut capacity = args.budget.remaining;
+        let input = IntervalReader::new(open_text(path, args.buffer()?)?, Format::Bed)?
+            .with_max_line(
+                args.budget
+                    .remaining
+                    .min(kira_intervals::formats::DEFAULT_MAX_LINE),
+            );
+        for row in records(input) {
+            let row = row?;
+            let span = validate_region(&row.contig, row.interval.start(), row.interval.end())?;
+            capacity = capacity
+                .checked_sub(size_of::<Interval>() * 2 + row.contig.len() + 96)
+                .ok_or_else(|| invalid("region list exceeds --memory-limit"))?;
+            grouped.entry(row.contig).or_default().push(span);
+        }
+        for spans in grouped.values_mut() {
+            let mut count = 0;
+            spans.sort_unstable();
+            for index in 0..spans.len() {
+                let current = spans[index];
+                if count != 0 && current.start() <= spans[count - 1].end() {
+                    let last = spans[count - 1];
+                    spans[count - 1] = Interval::new(last.start(), last.end().max(current.end()))?;
+                } else {
+                    spans[count] = current;
+                    count += 1;
+                }
+            }
+            spans.truncate(count);
+        }
+    } else {
+        let (name, span) = parse_region(args.require("--region")?)?;
+        let start = match coordinates {
+            "bed" => span.start(),
+            "hts" => span
+                .start()
+                .checked_sub(1)
+                .ok_or_else(|| invalid("HTS positions start at one"))?,
+            _ => return Err(invalid("--coordinates must be bed or hts")),
+        };
+        grouped.insert(
+            name.to_owned(),
+            vec![validate_region(name, start, span.end())?],
+        );
+    }
+    if grouped.is_empty() {
+        return Err(invalid("region list contains no nonempty intervals"));
+    }
+    Ok(grouped)
+}
+
+pub(super) fn fetch(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let path = args.require("-i")?;
+    if matches!(path, "-" | "stdin") {
+        return Err(invalid("indexed access requires a local file"));
+    }
+    let backend = args.get("--fetch-backend").unwrap_or("auto");
+    if !matches!(backend, "auto" | "native" | "external") {
+        return Err(invalid(
+            "expected --fetch-backend auto, native, or external",
+        ));
+    }
+    let inferred_vcf = Format::infer(path).is_ok_and(|format| format == Format::Vcf);
+    let mut kind = kind(path, args.get("--format"));
+    if args.get("--format").is_none() && inferred_vcf {
+        kind = "vcf".into();
+    }
+    let variant = matches!(kind.as_str(), "vcf" | "bcf");
+    let alignment = matches!(kind.as_str(), "bam" | "cram");
+    if args.has("--reference") && !alignment {
         return Err(invalid("--reference requires alignment input"));
     }
+    if args.has("--project") && !variant {
+        return Err(invalid("--project requires indexed VCF or BCF input"));
+    }
+    if args.has("--project") && args.has("-header") {
+        return Err(invalid("--project and -header cannot be combined"));
+    }
+    let regions = read_regions(args)?;
+    let batch = args.has("--regions");
+    let explicit_native = backend == "native";
+    if explicit_native || (backend == "auto" && (batch || args.has("--project"))) {
+        #[cfg(feature = "alignment")]
+        if alignment || variant {
+            return indexed::fetch(args, path, &kind, &regions, out);
+        }
+        if explicit_native {
+            return Err(invalid(
+                "native indexed fetch requires BAM, CRAM, VCF, or BCF and the alignment feature",
+            ));
+        }
+    }
+    if batch || args.has("--project") {
+        return external_regions(args, path, &kind, &regions, out);
+    }
+    let (name, spans) = regions
+        .first_key_value()
+        .expect("validated nonempty regions");
+    let span = spans[0];
     let (mut source, _) = reader(
         path,
         &kind,
         args,
-        Some((name, start, span.end())),
+        Some((name, span.start(), span.end())),
         args.has("-header"),
     )?;
     io::copy(&mut source, out)?;
     Ok(())
+}
+
+fn external_regions(
+    args: &Args,
+    path: &str,
+    kind: &str,
+    regions: &Regions,
+    out: Output<'_>,
+) -> Result<(), Error> {
+    let path = Path::new(path).canonicalize()?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| invalid("invalid track path"))?
+        .to_owned();
+    let mut list = tempfile::Builder::new().suffix(".bed").tempfile()?;
+    for (name, spans) in regions {
+        for span in spans {
+            bed(list.as_file_mut(), name, *span)?;
+        }
+    }
+    list.as_file_mut().flush()?;
+    let list_path = list
+        .path()
+        .to_str()
+        .ok_or_else(|| invalid("invalid temporary region path"))?
+        .to_owned();
+    let header = args.has("-header");
+    let project = args.has("--project");
+    let mut options = Vec::<String>::new();
+    let tool = match kind {
+        "bam" | "cram" => {
+            options.extend([
+                "view".into(),
+                "--no-PG".into(),
+                "-M".into(),
+                "-L".into(),
+                list_path,
+            ]);
+            if let Some(reference) = args.get("--reference") {
+                options.extend(["-T".into(), reference.into()]);
+            }
+            if header {
+                options.push("-h".into());
+            }
+            options.push(path);
+            "samtools"
+        }
+        "vcf" | "bcf" => {
+            options.extend([
+                "view".into(),
+                "--no-version".into(),
+                "-Ov".into(),
+                "-R".into(),
+                list_path,
+                path,
+            ]);
+            if !header && !project {
+                options.push("-H".into());
+            }
+            "bcftools"
+        }
+        "bb" | "bigbed" | "bw" | "bigwig" => {
+            return Err(invalid("batch fetch requires an indexed HTS track"));
+        }
+        _ => {
+            options.extend(["-R".into(), list_path, path]);
+            if header {
+                options.push("-h".into());
+            }
+            "tabix"
+        }
+    };
+    let mut source = spawn(tool, &options, args.buffer()?)?;
+    if project {
+        args.configured_reader(source, Format::Vcf)?
+            .visit_views(|entry| match entry {
+                EntryView::Record(row) => bed(out, row.contig, row.interval),
+                EntryView::Header(_) => Ok(()),
+            })
+    } else {
+        io::copy(&mut source, out)?;
+        Ok(())
+    }
 }
 
 #[cfg(feature = "compression")]

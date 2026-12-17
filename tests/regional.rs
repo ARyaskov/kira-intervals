@@ -156,3 +156,229 @@ fn native_intersect_checks_alignment_headers_and_bounds_and_resolves_aliases() {
         }
     }
 }
+
+#[test]
+fn native_bai_and_crai_fetch_emit_each_alignment_once_across_disjoint_regions() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    input(dir);
+    let noodles_bam::Index::Bai(bai) = noodles_bam::fs::index(dir.join("data.bam")).unwrap() else {
+        panic!("expected BAI for a short reference");
+    };
+    noodles_bam::bai::fs::write(dir.join("data.bam.bai"), &bai).unwrap();
+    let crai = noodles_cram::fs::index(dir.join("data.cram")).unwrap();
+    noodles_cram::crai::fs::write(dir.join("data.cram.crai"), &crai).unwrap();
+
+    for file in ["data.bam", "data.cram"] {
+        let args = [
+            "fetch",
+            "-i",
+            file,
+            "--regions",
+            "regions.bed",
+            "--coordinates",
+            "bed",
+            "--fetch-backend",
+            "native",
+            "--reference",
+            "ref.fa",
+        ];
+        let output = success(cli(dir, &args));
+        let output = std::str::from_utf8(&output).unwrap();
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert_eq!(output.split('\t').next(), Some("spliced"));
+
+        for (coordinate, region) in [("bed", "c:0-2"), ("hts", "c:1-2")] {
+            let single = [
+                "fetch",
+                "-i",
+                file,
+                "--region",
+                region,
+                "--coordinates",
+                coordinate,
+                "--fetch-backend",
+                "native",
+                "--reference",
+                "ref.fa",
+            ];
+            assert_eq!(success(cli(dir, &single)), output.as_bytes());
+        }
+    }
+
+    fs::write(dir.join("data.bam.bai"), b"bad index").unwrap();
+    let status = cli(
+        dir,
+        &[
+            "fetch",
+            "-i",
+            "data.bam",
+            "--regions",
+            "regions.bed",
+            "--coordinates",
+            "bed",
+        ],
+    );
+    assert!(!status.status.success());
+    assert!(status.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&status.stderr).contains("indexed BAM"));
+}
+
+fn command_available(name: &str) -> bool {
+    Command::new(name)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn external(dir: &Path, tool: &str, args: &[&str]) {
+    success(
+        Command::new(tool)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
+fn native_tbi_bcf_csi_and_external_variant_projection_agree() {
+    let tools = ["bcftools", "bgzip", "tabix"];
+    if tools.iter().any(|tool| !command_available(tool)) {
+        assert!(
+            std::env::var_os("KIRA_REQUIRE_HTS_TEST_TOOLS").is_none(),
+            "required HTS runtime tools: {tools:?}"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    fs::write(dir.join("variants.vcf"),
+        "##fileformat=VCFv4.3\n##contig=<ID=c,length=100>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nc\t10\tdel\tATG\tA\t.\tPASS\t.\nc\t50\tsnv\tA\tC\t.\tPASS\t.\n",
+    ).unwrap();
+    fs::write(dir.join("regions.bed"), "c\t9\t10\nc\t11\t12\n").unwrap();
+    external(dir, "bgzip", &["-k", "variants.vcf"]);
+    external(dir, "tabix", &["-p", "vcf", "variants.vcf.gz"]);
+    external(
+        dir,
+        "bcftools",
+        &["view", "-Ob", "-o", "variants.bcf", "variants.vcf"],
+    );
+    external(dir, "bcftools", &["index", "variants.bcf"]);
+    for file in ["variants.vcf.gz", "variants.bcf"] {
+        for backend in ["native", "external"] {
+            for (mode, expected) in [
+                ("pos", &b"c\t9\t10\n"[..]),
+                ("record", &b"c\t9\t12\n"[..]),
+                ("affected", &b"c\t10\t12\n"[..]),
+            ] {
+                let args = [
+                    "fetch",
+                    "-i",
+                    file,
+                    "--regions",
+                    "regions.bed",
+                    "--coordinates",
+                    "bed",
+                    "--fetch-backend",
+                    backend,
+                    "--project",
+                    "--variant-overlap",
+                    mode,
+                ];
+                assert_eq!(
+                    success(cli(dir, &args)),
+                    expected,
+                    "{file} {backend} {mode}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_bam_csi_agrees_with_samtools_multi_region() {
+    if !command_available("samtools") {
+        assert!(std::env::var_os("KIRA_REQUIRE_HTS_TEST_TOOLS").is_none());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    input(dir);
+    external(dir, "samtools", &["index", "-c", "data.bam"]);
+    let native = success(cli(
+        dir,
+        &[
+            "fetch",
+            "-i",
+            "data.bam",
+            "--regions",
+            "regions.bed",
+            "--coordinates",
+            "bed",
+            "--fetch-backend",
+            "native",
+        ],
+    ));
+    let oracle = success(
+        Command::new("samtools")
+            .current_dir(dir)
+            .args(["view", "-M", "-L", "regions.bed", "data.bam"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(native, oracle);
+}
+
+#[test]
+fn native_and_external_variant_batches_retain_distinct_identical_rows() {
+    let tools = ["bcftools", "bgzip", "tabix"];
+    if tools.iter().any(|tool| !command_available(tool)) {
+        assert!(
+            std::env::var_os("KIRA_REQUIRE_HTS_TEST_TOOLS").is_none(),
+            "required HTS runtime tools: {tools:?}"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let repeated = "c\t10\tdup\tA\t<DEL>\t.\tPASS\tEND=70000\n".repeat(2);
+    let vcf = format!(
+        "##fileformat=VCFv4.3\n\
+        ##contig=<ID=c,length=100000>\n\
+        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End coordinate\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+        {repeated}c\t500\tgap\tA\tC\t.\tPASS\t.\n"
+    );
+    fs::write(dir.join("variants.vcf"), vcf).unwrap();
+    fs::write(dir.join("regions.bed"), "c\t0\t15\nc\t40000\t43000\n").unwrap();
+    external(dir, "bgzip", &["-k", "variants.vcf"]);
+    external(dir, "tabix", &["-p", "vcf", "variants.vcf.gz"]);
+    external(
+        dir,
+        "bcftools",
+        &["view", "-Ob", "-o", "variants.bcf", "variants.vcf"],
+    );
+    external(dir, "bcftools", &["index", "variants.bcf"]);
+
+    for file in ["variants.vcf.gz", "variants.bcf"] {
+        for backend in ["native", "external"] {
+            let args = [
+                "fetch",
+                "-i",
+                file,
+                "--regions",
+                "regions.bed",
+                "--coordinates",
+                "bed",
+                "--fetch-backend",
+                backend,
+            ];
+            assert_eq!(
+                success(cli(dir, &args)),
+                repeated.as_bytes(),
+                "{file} {backend}"
+            );
+        }
+    }
+}

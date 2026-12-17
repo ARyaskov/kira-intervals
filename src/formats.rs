@@ -483,6 +483,30 @@ pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error>
     .map(|r| r.map(Into::into))
 }
 
+/// Project a VCF data row with the same geometry rules as the streaming reader.
+///
+/// The version is the value of the VCF fileformat declaration (for example,
+/// `VCFv4.5`), or None if it was absent.
+pub fn project_vcf<'a>(
+    line: &'a str,
+    mode: VariantOverlap,
+    version: Option<&str>,
+) -> Result<RecordView<'a>, Error> {
+    parse_with_columns(
+        line,
+        Format::Vcf,
+        TsvColumns::default(),
+        variant::Options {
+            mode,
+            version,
+            strict: false,
+        },
+        None,
+        None,
+    )?
+    .ok_or_else(|| invalid("missing VCF data row"))
+}
+
 fn parse_with_columns<'a>(
     line: &'a str,
     format: Format,
