@@ -71,3 +71,16 @@ fn map_defers_field_errors_and_preserves_text_and_strands() {
     fs::write(d.join("a"), "d\t1\t2\n").unwrap();
     assert!(String::from_utf8_lossy(&output(d, &args).stderr).contains("lacks column"));
 }
+
+#[test]
+fn simultaneous_contig_maps_reserve_their_initial_nodes_and_vectors() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    fs::write(d.join("one"), "a\t1\t2\n").unwrap();
+    fs::write(d.join("zero"), "").unwrap();
+    let args = |other| ["jaccard", "-a", "one", "-b", other, "--memory-limit", "920"];
+    assert!(run(d, &args("zero")).ends_with("0\t1\t0\t0\n"));
+    let result = output(d, &args("one"));
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("memory-limit"));
+}

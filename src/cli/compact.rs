@@ -75,16 +75,37 @@ pub(super) fn intervals(
     let mut groups = BTreeMap::<String, Vec<Interval>>::new();
     reader.visit_views(|entry| {
         if let EntryView::Record(row) = entry {
-            let fresh = !groups.contains_key(row.contig);
-            *remaining = remaining
-                .checked_sub(
-                    2 * size_of::<Interval>() + if fresh { 160 + row.contig.len() } else { 0 },
-                )
-                .ok_or_else(|| invalid("intervals exceed --memory-limit"))?;
-            if fresh {
+            // A nonempty BTreeMap allocates a leaf even for one contig.
+            // Budget its initial eleven key/value slots once, then allow
+            // for additional nodes and partly occupied leaves as it grows.
+            let name_cost = if groups.is_empty() {
+                11 * (size_of::<String>() + size_of::<Vec<Interval>>())
+                    + 2 * size_of::<usize>()
+                    + row.contig.len()
+            } else if !groups.contains_key(row.contig) {
+                160 + row.contig.len()
+            } else {
+                0
+            };
+            let mut charge = |bytes: usize| -> Result<(), Error> {
+                *remaining = remaining
+                    .checked_sub(bytes)
+                    .ok_or_else(|| invalid("intervals exceed --memory-limit"))?;
+                Ok(())
+            };
+            if name_cost > 0 {
+                charge(name_cost)?;
                 groups.insert(row.contig.to_owned(), Vec::new());
             }
-            groups.get_mut(row.contig).unwrap().push(row.interval);
+            let spans = groups.get_mut(row.contig).unwrap();
+            if spans.len() == spans.capacity() {
+                let extra = spans.capacity().max(4);
+                charge(extra.saturating_mul(size_of::<Interval>()))?;
+                spans
+                    .try_reserve_exact(extra)
+                    .map_err(|_| invalid("cannot reserve interval storage"))?;
+            }
+            spans.push(row.interval);
         }
         Ok(())
     })?;
