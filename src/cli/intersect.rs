@@ -1,7 +1,7 @@
 use super::*;
 use kira_intervals::{
     Strand,
-    algorithms::{EndpointIndex, IntervalIndex, SweepJoin},
+    algorithms::{EndpointBuilder, IntervalIndex, SweepJoin},
     blocks::{BlockedInterval, Blocks, Projected},
 };
 
@@ -194,21 +194,21 @@ impl Mode {
     fn finish(
         self,
         out: Output<'_>,
-        a: &Record,
+        payload: &str,
         counts: &[usize],
         metadata: &[DatabaseMeta],
     ) -> Result<(), Error> {
         let total: usize = counts.iter().sum();
         if self.total || (self.per_file && counts.len() == 1) {
-            writeln!(out, "{}\t{total}", a.payload)?;
+            writeln!(out, "{}\t{total}", payload)?;
         } else if self.per_file {
             for (count, database) in counts.iter().zip(metadata) {
-                writeln!(out, "{}\t{}\t{count}", a.payload, database.label)?;
+                writeln!(out, "{}\t{}\t{count}", payload, database.label)?;
             }
         } else if (self.presence && total != 0) || (self.absence && total == 0) {
-            writeln!(out, "{}", a.payload)?;
+            writeln!(out, "{}", payload)?;
         } else if self.misses && total == 0 {
-            write!(out, "{}", a.payload)?;
+            write!(out, "{}", payload)?;
             if metadata.len() > 1 {
                 write!(out, "\t.")?;
             }
@@ -356,11 +356,6 @@ pub(super) fn run(
     let mut sweeps: Vec<Sweep> = Vec::new();
     for (id, path) in paths.iter().enumerate() {
         let (reader, format) = args.reader(path, "--b-format")?;
-        let mut rows = reader.projected(filter.split).peekable();
-        let width = rows
-            .peek()
-            .and_then(|result| result.as_ref().ok())
-            .map_or(3, |(record, _)| record.payload.split('\t').count());
         let label = args.list("-names").get(id).cloned().unwrap_or_else(|| {
             if args.has("-filenames") {
                 path.to_owned()
@@ -368,26 +363,39 @@ pub(super) fn run(
                 (id + 1).to_string()
             }
         });
+        if plan == Plan::Endpoint {
+            let mut builder = EndpointBuilder::default();
+            reader.visit_views(|entry| {
+                if let EntryView::Record(row) = entry
+                    && !row.interval.is_empty()
+                {
+                    memory = memory
+                        .checked_sub(40 + row.contig.len())
+                        .ok_or_else(|| invalid("endpoint arrays exceed --memory-limit"))?;
+                    builder.insert(row.contig, row.interval);
+                }
+                Ok(())
+            })?;
+            endpoint.push(builder.finish());
+            metadata.push(DatabaseMeta {
+                label,
+                format,
+                width: 3,
+            });
+            continue;
+        }
+        let mut rows = reader.projected(filter.split).peekable();
+        let width = rows
+            .peek()
+            .and_then(|result| result.as_ref().ok())
+            .map_or(3, |(record, _)| record.payload.split('\t').count());
         metadata.push(DatabaseMeta {
             label,
             format,
             width,
         });
         match plan {
-            Plan::Endpoint => {
-                endpoint.push(EndpointIndex::from_records(rows.map(|result| {
-                    let (record, _) = result?;
-                    if !record.interval.is_empty() {
-                        let estimate = 40usize
-                            .checked_add(record.contig.len())
-                            .ok_or_else(|| invalid("endpoint memory estimate overflow"))?;
-                        memory = memory
-                            .checked_sub(estimate)
-                            .ok_or_else(|| invalid("endpoint arrays exceed --memory-limit"))?;
-                    }
-                    Ok(record)
-                }))?);
-            }
+            Plan::Endpoint => unreachable!(),
             Plan::Indexed => {
                 let mut data = Vec::new();
                 let mut parts = Vec::new();
@@ -446,6 +454,40 @@ pub(super) fn run(
     }
     let indices: Vec<_> = stored.iter().map(|rows| IntervalIndex::new(rows)).collect();
     let mut counts = vec![0; metadata.len()];
+    if plan == Plan::Endpoint
+        || (plan == Plan::Persistent
+            && (mode.total || mode.per_file || mode.presence || mode.absence)
+            && !filter.same
+            && !filter.opposite
+            && filter.min_a == 0.
+            && filter.min_b == 0.)
+    {
+        return a_reader.visit_views(|entry| {
+            match entry {
+                EntryView::Header(line) => {
+                    if args.has("-header") {
+                        writeln!(out, "{line}")?;
+                    }
+                }
+                EntryView::Record(a) => {
+                    if let Some(index) = &persistent {
+                        let key = keys.as_ref().unwrap().lookup(a.contig);
+                        counts[0] = if mode.total || mode.per_file {
+                            index.count(key, a.interval)
+                        } else {
+                            usize::from(index.exists(key, a.interval))
+                        };
+                    } else {
+                        for (n, index) in counts.iter_mut().zip(&endpoint) {
+                            *n = index.count(a.contig, a.interval);
+                        }
+                    }
+                    mode.finish(out, a.payload, &counts, &metadata)?;
+                }
+            }
+            Ok(())
+        });
+    }
     for entry in a_reader.with_blocks(filter.split) {
         let (entry, parts) = entry?;
         let a = match entry {
@@ -484,7 +526,7 @@ pub(super) fn run(
                     )?;
                 }
             }
-            mode.finish(out, &a, &counts, &metadata)?;
+            mode.finish(out, &a.payload, &counts, &metadata)?;
             continue;
         }
         for (id, database) in metadata.iter().enumerate() {
@@ -503,7 +545,7 @@ pub(super) fn run(
                 Ok(())
             };
             match plan {
-                Plan::Endpoint => counts[id] = endpoint[id].count(&a.contig, a.interval),
+                Plan::Endpoint => unreachable!(),
                 Plan::Sweep => sweeps[id].visit_projected(&a, &mut visit)?,
                 Plan::Indexed => {
                     let mut result = Ok(());
@@ -518,36 +560,26 @@ pub(super) fn run(
                 Plan::Persistent => {
                     let index = persistent.as_ref().unwrap();
                     let key = keys.as_ref().unwrap().lookup(&a.contig);
-                    let unfiltered = !filter.same
-                        && !filter.opposite
-                        && filter.min_a == 0.0
-                        && filter.min_b == 0.0;
-                    if unfiltered && (mode.total || mode.per_file) {
-                        counts[id] = index.count(key, a.interval);
-                    } else if unfiltered && (mode.presence || mode.absence) {
-                        counts[id] = usize::from(index.exists(key, a.interval));
-                    } else {
-                        for hit in index.overlapping(key, a.interval) {
-                            let length = a.interval.intersection(hit.interval).unwrap().len();
-                            if !filter.strand_matches(a.strand, hit.strand())
-                                || !filter.fractions(length, a.interval.len(), hit.interval.len())
-                            {
-                                continue;
-                            }
-                            counts[id] += 1;
-                            if mode.presence || mode.absence {
-                                break;
-                            }
-                            if !mode.total && !mode.per_file {
-                                let payload = if mode.wb { hit.payload() } else { "" };
-                                mode.hit(out, &a, a_format, (hit.interval, payload), length, None)?;
-                            }
+                    for hit in index.overlapping(key, a.interval) {
+                        let length = a.interval.intersection(hit.interval).unwrap().len();
+                        if !filter.strand_matches(a.strand, hit.strand())
+                            || !filter.fractions(length, a.interval.len(), hit.interval.len())
+                        {
+                            continue;
+                        }
+                        counts[id] += 1;
+                        if mode.presence || mode.absence {
+                            break;
+                        }
+                        if !mode.total && !mode.per_file {
+                            let payload = if mode.wb { hit.payload() } else { "" };
+                            mode.hit(out, &a, a_format, (hit.interval, payload), length, None)?;
                         }
                     }
                 }
             }
         }
-        mode.finish(out, &a, &counts, &metadata)?;
+        mode.finish(out, &a.payload, &counts, &metadata)?;
     }
     for sweep in sweeps {
         sweep.finish()?;

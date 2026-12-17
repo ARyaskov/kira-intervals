@@ -133,6 +133,33 @@ pub enum Entry {
     Record(Record),
 }
 
+/// Geometry and original payload borrowed from the current input line.
+/// Canonical names can also borrow from the reference dictionary.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordView<'a> {
+    pub contig: &'a str,
+    pub interval: Interval,
+    pub strand: Strand,
+    pub payload: &'a str,
+}
+
+impl From<RecordView<'_>> for Record {
+    fn from(row: RecordView<'_>) -> Self {
+        Self {
+            contig: row.contig.to_owned(),
+            interval: row.interval,
+            strand: row.strand,
+            payload: row.payload.to_owned(),
+        }
+    }
+}
+
+/// A validated line valid for the duration of a reader callback.
+pub enum EntryView<'a> {
+    Header(&'a str),
+    Record(RecordView<'a>),
+}
+
 /// Iterates over validated records and original header lines in source order.
 pub struct IntervalReader<R> {
     source: R,
@@ -226,7 +253,10 @@ impl<R: BufRead> IntervalReader<R> {
         self
     }
 
-    fn next_entry(&mut self) -> Result<Option<Entry>, Error> {
+    fn next_entry<T>(
+        &mut self,
+        project: impl FnOnce(EntryView<'_>) -> T,
+    ) -> Result<Option<T>, Error> {
         loop {
             self.buffer.clear();
             loop {
@@ -286,7 +316,7 @@ impl<R: BufRead> IntervalReader<R> {
                         "duplicate canonical contig {name:?} in header"
                     )));
                 }
-                return Ok(Some(Entry::Header(line.to_owned())));
+                return Ok(Some(project(EntryView::Header(line))));
             }
             if let Some(mut record) = parse_with_columns(
                 line,
@@ -297,31 +327,28 @@ impl<R: BufRead> IntervalReader<R> {
                 self.capture.then_some(&mut self.blocks),
             )? {
                 if let Some(references) = &self.references {
-                    let name = references.canonical(&record.contig);
-                    if name != record.contig {
-                        record.contig = name.to_owned();
-                    }
+                    record.contig = references.canonical(record.contig);
                 } else if let Some(name) = self
                     .aliases
                     .as_ref()
-                    .and_then(|aliases| aliases.get(&record.contig))
+                    .and_then(|aliases| aliases.get(record.contig))
                 {
-                    record.contig.clone_from(name);
+                    record.contig = name;
                 }
-                return Ok(Some(Entry::Record(record)));
+                return Ok(Some(project(EntryView::Record(record))));
             }
         }
     }
-}
-
-impl<R: BufRead> Iterator for IntervalReader<R> {
-    type Item = Result<Entry, Error>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// Project one line without copying its name or payload. A projection
+    /// cannot retain references into the reusable line buffer.
+    pub fn next_view<T>(
+        &mut self,
+        project: impl FnOnce(EntryView<'_>) -> T,
+    ) -> Option<Result<T, Error>> {
         if self.finished {
             return None;
         }
-        match self.next_entry() {
+        match self.next_entry(project) {
             Ok(Some(entry)) => Some(Ok(entry)),
             Ok(None) => {
                 self.finished = true;
@@ -340,6 +367,26 @@ impl<R: BufRead> Iterator for IntervalReader<R> {
                 }))
             }
         }
+    }
+    /// Consume the remaining input in order, stopping on the first error.
+    pub fn visit_views(
+        mut self,
+        mut visit: impl FnMut(EntryView<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        while let Some(result) = self.next_view(&mut visit) {
+            result??;
+        }
+        Ok(())
+    }
+}
+
+impl<R: BufRead> Iterator for IntervalReader<R> {
+    type Item = Result<Entry, Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_view(|entry| match entry {
+            EntryView::Record(row) => Entry::Record(row.into()),
+            EntryView::Header(line) => Entry::Header(line.to_owned()),
+        })
     }
 }
 
@@ -382,16 +429,17 @@ pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error>
         None,
         None,
     )
+    .map(|r| r.map(Into::into))
 }
 
-fn parse_with_columns(
-    line: &str,
+fn parse_with_columns<'a>(
+    line: &'a str,
     format: Format,
     tsv_columns: TsvColumns,
     mode: VariantOverlap,
     version: Option<&str>,
     geometry: Option<&mut Option<Blocks>>,
-) -> Result<Option<Record>, Error> {
+) -> Result<Option<RecordView<'a>>, Error> {
     if line.bytes().any(|byte| matches!(byte, 0 | b'\n' | b'\r')) {
         return Err(invalid("record contains a forbidden control character"));
     }
@@ -510,22 +558,22 @@ fn parse_with_columns(
     make_record(line, contig, interval, strand).map(Some)
 }
 
-fn make_record(
-    line: &str,
-    contig: &str,
+fn make_record<'a>(
+    line: &'a str,
+    contig: &'a str,
     interval: Interval,
     strand: Strand,
-) -> Result<Record, Error> {
+) -> Result<RecordView<'a>, Error> {
     if contig.is_empty() || contig.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return Err(invalid(
             "contig must be nonempty and contain no ASCII whitespace",
         ));
     }
-    Ok(Record {
-        contig: contig.to_owned(),
+    Ok(RecordView {
+        contig,
         interval,
         strand,
-        payload: line.to_owned(),
+        payload: line,
     })
 }
 
@@ -645,18 +693,27 @@ pub fn sam_blocks(text: &str, start: u64, policy: BlockPolicy) -> Result<Vec<Int
 
 /// Return BED12 blocks or SAM reference blocks separated by CIGAR N operations.
 pub fn split_blocks(record: &Record, format: Format) -> Result<Vec<Interval>, Error> {
-    let mut fields = record.payload.split('\t');
+    split_geometry(record.interval, &record.payload, format)
+}
+
+/// Project blocks from borrowed fields.
+pub fn split_geometry(
+    interval: Interval,
+    payload: &str,
+    format: Format,
+) -> Result<Vec<Interval>, Error> {
+    let mut fields = payload.split('\t');
     if format == Format::Bed
         && let Some(count) = fields.nth(9)
         && let (Some(sizes), Some(starts)) = (fields.next(), fields.next())
     {
-        return bed_blocks(record.interval, count, sizes, starts);
+        return bed_blocks(interval, count, sizes, starts);
     }
     if format == Format::Sam {
         let text = fields.nth(5).ok_or_else(|| invalid("missing SAM CIGAR"))?;
-        return sam_blocks(text, record.interval.start(), BlockPolicy::SPLICED);
+        return sam_blocks(text, interval.start(), BlockPolicy::SPLICED);
     }
-    Ok(vec![record.interval])
+    Ok(vec![interval])
 }
 
 /// One mapped end of a BEDPE record.
@@ -724,6 +781,39 @@ pub fn parse_bedpe(line: &str) -> Result<PairedRecord<'_>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_and_owned_readers_share_validation_and_canonical_names() {
+        let input = b"#meta\n1\t2\t4\ta\t0\t+\nbad\n";
+        let make = || {
+            IntervalReader::new(&input[..], Format::Bed)
+                .unwrap()
+                .with_contig_aliases(Arc::new(HashMap::from([(
+                    "1".to_owned(),
+                    "chr1".to_owned(),
+                )])))
+        };
+        let mut owned = make();
+        let visitor = make();
+        let err = visitor
+            .visit_views(|line| {
+                match (line, owned.next().unwrap()?) {
+                    (EntryView::Header(a), Entry::Header(b)) => assert_eq!(a, b),
+                    (EntryView::Record(a), Entry::Record(b)) => {
+                        assert_eq!(a.contig, "chr1");
+                        assert_eq!(a.payload, b.payload);
+                        assert_eq!((a.interval, a.strand), (b.interval, b.strand));
+                    }
+                    _ => panic!("entry kind changed"),
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            owned.next().unwrap().unwrap_err().to_string()
+        );
+    }
 
     #[test]
     fn coordinate_conversion_and_block_validation() {

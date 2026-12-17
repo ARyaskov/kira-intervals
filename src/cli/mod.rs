@@ -17,7 +17,9 @@ mod transforms;
 
 use kira_intervals::{
     Backend, Error, Interval, Record,
-    formats::{DEFAULT_BUFFER_SIZE, Entry, Format, IntervalReader, TsvColumns, open_text},
+    formats::{
+        DEFAULT_BUFFER_SIZE, Entry, EntryView, Format, IntervalReader, TsvColumns, open_text,
+    },
     persistent::{IndexBuilder, PersistentIndex},
 };
 use std::{
@@ -717,20 +719,27 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             }
             let mut count = 0u128;
             let mut bases = 0u128;
-            for record in records(reader) {
-                let record = record?;
+            reader.visit_views(|entry| {
+                let EntryView::Record(record) = entry else {
+                    return Ok(());
+                };
                 if command == "convert" {
                     if args.has("-split") {
-                        for part in kira_intervals::formats::split_blocks(&record, format)? {
-                            bed(out, &record.contig, part)?;
+                        for part in kira_intervals::formats::split_geometry(
+                            record.interval,
+                            record.payload,
+                            format,
+                        )? {
+                            bed(out, record.contig, part)?;
                         }
                     } else {
-                        bed(out, &record.contig, record.interval)?;
+                        bed(out, record.contig, record.interval)?;
                     }
                 }
                 count += 1;
                 bases += u128::from(record.interval.len());
-            }
+                Ok(())
+            })?;
             if command == "stats" {
                 writeln!(out, "records\t{count}\nspan_bases\t{bases}")?;
             }

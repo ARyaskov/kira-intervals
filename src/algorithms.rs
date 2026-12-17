@@ -25,7 +25,7 @@ struct ContigIndex {
     // Each entry is the midpoint of one subtree. The corresponding value
     // stores the largest end coordinate anywhere in that subtree.
     max_ends: Vec<u64>,
-    ends: Vec<(u64, usize)>,
+    ends: std::sync::OnceLock<Vec<(u64, usize)>>,
 }
 
 impl ContigIndex {
@@ -35,13 +35,19 @@ impl ContigIndex {
         });
         self.max_ends.resize(self.entries.len(), 0);
         build_max_ends(&self.entries, &mut self.max_ends);
-        self.ends = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(position, entry)| (entry.interval.end(), position))
-            .collect();
-        self.ends.sort_unstable();
+    }
+
+    fn ends(&self) -> &[(u64, usize)] {
+        self.ends.get_or_init(|| {
+            let mut ends: Vec<_> = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(position, entry)| (entry.interval.end(), position))
+                .collect();
+            ends.sort_unstable();
+            ends
+        })
     }
 }
 
@@ -112,7 +118,8 @@ impl<'a> IntervalIndex<'a> {
         }
     }
 
-    /// Count overlapping records in O(log n) time without enumerating hits.
+    /// Count overlapping records without enumerating hits. The first endpoint query per contig
+    /// builds the sorted ends in O(n log n). Subsequent counts take O(log n).
     ///
     /// For a nonempty query, every indexed record ending by the query start is
     /// among the records starting before the query end.
@@ -124,7 +131,9 @@ impl<'a> IntervalIndex<'a> {
             let starts_before_end = index
                 .entries
                 .partition_point(|entry| entry.interval.start() < query.end());
-            let ends_by_start = index.ends.partition_point(|&(end, _)| end <= query.start());
+            let ends_by_start = index
+                .ends()
+                .partition_point(|&(end, _)| end <= query.start());
             starts_before_end - ends_by_start
         })
     }
@@ -152,7 +161,7 @@ impl<'a> IntervalIndex<'a> {
             .checked_sub(offset)
             .filter(|_| search.left_priority.is_some() && search.max_distance > 0)
             .map_or(0, |bound| {
-                index.ends.partition_point(|&(end, _)| end <= bound)
+                index.ends().partition_point(|&(end, _)| end <= bound)
             });
         let mut right = query
             .end()
@@ -174,7 +183,7 @@ impl<'a> IntervalIndex<'a> {
             let left_rank = left.checked_sub(1).map(|i| {
                 (
                     search.left_priority.unwrap(),
-                    query.start() - index.ends[i].0 + 1,
+                    query.start() - index.ends()[i].0 + 1,
                 )
             });
             let right_rank = index.entries.get(right).map(|entry| {
@@ -208,7 +217,7 @@ impl<'a> IntervalIndex<'a> {
             } else {
                 let entry = if left_rank == Some(rank) {
                     left -= 1;
-                    &index.entries[index.ends[left].1]
+                    &index.entries[index.ends()[left].1]
                 } else {
                     let entry = &index.entries[right];
                     right += 1;
@@ -250,10 +259,12 @@ impl<'a> IntervalIndex<'a> {
             return hits;
         }
 
-        let left_end = index.ends.partition_point(|&(end, _)| end <= query.start());
-        let left = index.ends[..left_end].last().map(|&(end, _)| {
-            let first = index.ends[..left_end].partition_point(|&(value, _)| value < end);
-            (query.start() - end + 1, &index.ends[first..left_end])
+        let left_end = index
+            .ends()
+            .partition_point(|&(end, _)| end <= query.start());
+        let left = index.ends()[..left_end].last().map(|&(end, _)| {
+            let first = index.ends()[..left_end].partition_point(|&(value, _)| value < end);
+            (query.start() - end + 1, &index.ends()[first..left_end])
         });
 
         let right_start = index
@@ -309,29 +320,47 @@ struct Endpoints {
     ends: Vec<u64>,
 }
 
+/// Collect endpoints without retaining record payloads or repeated names.
+#[derive(Default)]
+pub struct EndpointBuilder {
+    contigs: HashMap<String, Endpoints>,
+}
+
+impl EndpointBuilder {
+    pub fn insert(&mut self, contig: &str, interval: Interval) {
+        if interval.is_empty() {
+            return;
+        }
+        let endpoints = match self.contigs.get_mut(contig) {
+            Some(bucket) => bucket,
+            None => self.contigs.entry(contig.to_owned()).or_default(),
+        };
+        endpoints.starts.push(interval.start());
+        endpoints.ends.push(interval.end());
+    }
+
+    pub fn finish(mut self) -> EndpointIndex {
+        for endpoints in self.contigs.values_mut() {
+            endpoints.starts.sort_unstable();
+            endpoints.ends.sort_unstable();
+        }
+        EndpointIndex {
+            contigs: self.contigs,
+        }
+    }
+}
+
 impl EndpointIndex {
     /// Consume records incrementally and discard their payloads and strands.
     pub fn from_records(
         input: impl IntoIterator<Item = Result<Record, Error>>,
     ) -> Result<Self, Error> {
-        let mut contigs = HashMap::<String, Endpoints>::new();
-        for record in input {
-            let record = record?;
-            if record.interval.is_empty() {
-                continue;
-            }
-            let endpoints = match contigs.get_mut(&record.contig) {
-                Some(endpoints) => endpoints,
-                None => contigs.entry(record.contig).or_default(),
-            };
-            endpoints.starts.push(record.interval.start());
-            endpoints.ends.push(record.interval.end());
+        let mut builder = EndpointBuilder::default();
+        for row in input {
+            let row = row?;
+            builder.insert(&row.contig, row.interval);
         }
-        for endpoints in contigs.values_mut() {
-            endpoints.starts.sort_unstable();
-            endpoints.ends.sort_unstable();
-        }
-        Ok(Self { contigs })
+        Ok(builder.finish())
     }
 
     /// Count nonempty overlaps, including duplicate records.
@@ -726,6 +755,17 @@ mod tests {
             strand: Strand::Unknown,
             payload: String::new(),
         }
+    }
+
+    #[test]
+    fn visit_only_keeps_ends_unallocated() {
+        let rows = [record("a", 1, 5), record("b", 1, 3)];
+        let index = IntervalIndex::new(&rows);
+        index.visit("a", span(0, 4), |pos, _| assert_eq!(pos, 0));
+        assert!(index.contigs["a"].ends.get().is_none());
+        assert_eq!(index.count("a", span(0, 4)), 1);
+        assert!(index.contigs["a"].ends.get().is_some());
+        assert!(index.contigs["b"].ends.get().is_none());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use kira_intervals::{
     Strand,
     algorithms::{IntervalIndex, coverage, merge, subtract},
     blocks::block_intersections,
-    formats::split_blocks,
+    formats::split_geometry,
 };
 use std::collections::BTreeMap;
 
@@ -162,7 +162,7 @@ fn complement(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let (rows, _) = args.load(args.input()?, "--format", &mut memory)?;
     let mut by_contig: BTreeMap<String, Vec<Interval>> = BTreeMap::new();
     for record in rows {
-        validate_bounds(&bounds, &record)?;
+        validate_bounds(&bounds, &record.contig, record.interval)?;
         by_contig
             .entry(record.contig)
             .or_default()
@@ -182,14 +182,18 @@ fn complement(args: &Args, out: Output<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_bounds(bounds: &BTreeMap<&str, u64>, record: &Record) -> Result<(), Error> {
+fn validate_bounds(
+    bounds: &BTreeMap<&str, u64>,
+    contig: &str,
+    interval: Interval,
+) -> Result<(), Error> {
     let len = bounds
-        .get(record.contig.as_str())
-        .ok_or_else(|| invalid(format!("contig {:?} missing from genome", record.contig)))?;
-    if record.interval.end() > *len {
+        .get(contig)
+        .ok_or_else(|| invalid(format!("contig {:?} missing from genome", contig)))?;
+    if interval.end() > *len {
         return Err(invalid(format!(
             "interval exceeds genome length for {:?}",
-            record.contig
+            contig
         )));
     }
     Ok(())
@@ -618,9 +622,11 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
     if args.has("-ignoreD") && format != Format::Sam {
         return Err(invalid("-ignoreD requires alignment input"));
     }
-    for row in records(reader) {
-        let row = row?;
-        validate_bounds(&bounds, &row)?;
+    reader.visit_views(|entry| {
+        let EntryView::Record(row) = entry else {
+            return Ok(());
+        };
+        validate_bounds(&bounds, row.contig, row.interval)?;
         if format == Format::Sam {
             let cigar = row
                 .payload
@@ -628,18 +634,19 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
                 .nth(5)
                 .ok_or_else(|| invalid("missing SAM CIGAR"))?;
             let blocks = kira_intervals::formats::sam_blocks(cigar, row.interval.start(), policy)?;
-            add_coverage(&mut contigs, &mut remaining, &row.contig, blocks)?;
+            add_coverage(&mut contigs, &mut remaining, row.contig, blocks)?;
         } else if args.has("-split") {
             add_coverage(
                 &mut contigs,
                 &mut remaining,
-                &row.contig,
-                split_blocks(&row, format)?,
+                row.contig,
+                split_geometry(row.interval, row.payload, format)?,
             )?;
         } else {
-            add_coverage(&mut contigs, &mut remaining, &row.contig, [row.interval])?;
+            add_coverage(&mut contigs, &mut remaining, row.contig, [row.interval])?;
         }
-    }
+        Ok(())
+    })?;
     Ok((genome, contigs))
 }
 
