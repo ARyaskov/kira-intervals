@@ -784,20 +784,36 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .iter()
         .map(|path| args.load(path, "--b-format", &mut memory))
         .collect::<Result<Vec<_>, _>>()?;
-    let indexed = limit == 1
-        && min == 0
-        && max == u64::MAX
-        && !["-io", "-iu", "-id", "-fu", "-fd", "-s", "-S"]
-            .iter()
-            .any(|flag| args.has(flag));
-    let indices: Vec<_> = if indexed {
-        data.iter()
-            .map(|(rows, _)| IntervalIndex::new(rows))
-            .collect()
-    } else {
-        Vec::new()
-    };
     let filter = Filter::new(args)?;
+    let strand_index = args.has("-s") || args.has("-S") || direction == "b";
+    let strands: &[Option<Strand>] = if strand_index {
+        &[
+            Some(Strand::Plus),
+            Some(Strand::Minus),
+            Some(Strand::Unknown),
+        ]
+    } else {
+        &[None]
+    };
+    let indices: Vec<_> = data
+        .iter()
+        .map(|(rows, _)| {
+            strands
+                .iter()
+                .map(|&strand| {
+                    IntervalIndex::with_filter(rows, |row| strand.is_none_or(|s| s == row.strand))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let side_priority = |upstream| match upstream {
+        true if args.has("-iu") => None,
+        false if args.has("-id") => None,
+        true if args.has("-fu") => Some(0),
+        false if args.has("-fd") => Some(1),
+        _ => Some(2),
+    };
+    let overlap_priority = (!args.has("-io")).then_some(2);
     let distance_column = args.has("-d") || args.has("-D");
     let labels: Vec<_> = paths
         .iter()
@@ -824,70 +840,62 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
             }
         };
         let mut results = Vec::new();
-        for (database, (right, _)) in data.iter().enumerate() {
-            let hit = |ordinal: usize, other, distance: u64| {
-                let other: &Record = other;
-                let left = other.interval.end() <= row.interval.start();
-                let reversed = (direction == "a" && row.strand == Strand::Minus)
-                    || (direction == "b" && other.strand == Strand::Plus);
-                let upstream = distance != 0 && left != reversed;
-                let downstream = distance != 0 && !upstream;
-                let priority = if upstream && args.has("-fu") {
-                    0
-                } else if downstream && args.has("-fd") {
-                    1
-                } else {
-                    2
-                };
-                if distance < min
-                    || distance > max
-                    || (distance == 0 && args.has("-io"))
-                    || (upstream && args.has("-iu"))
-                    || (downstream && args.has("-id"))
-                {
-                    return None;
+        for (database, indexes) in indices.iter().enumerate() {
+            let mut candidates = Vec::new();
+            for (index, &strand) in indexes.iter().zip(strands) {
+                if strand.is_some_and(|s| !filter.strand_matches(row.strand, s)) {
+                    continue;
                 }
-                Some(Nearest {
-                    row: other,
-                    database,
-                    ordinal,
-                    priority,
-                    distance: if upstream {
-                        -i128::from(distance)
-                    } else {
-                        i128::from(distance)
-                    },
-                })
-            };
-            let mut candidates: Vec<_> = if indexed {
-                indices[database]
-                    .closest(&row.contig, row.interval)
-                    .into_iter()
-                    .filter_map(|(ordinal, other, distance)| hit(ordinal, other, distance))
-                    .collect()
-            } else {
-                right
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(ordinal, other)| {
-                        if other.contig != row.contig
-                            || row.interval.is_empty()
-                            || other.interval.is_empty()
-                            || !filter.strand_matches(row.strand, other.strand)
-                        {
-                            return None;
-                        }
-                        let distance = if row.interval.overlaps(other.interval) {
-                            0
-                        } else if other.interval.end() <= row.interval.start() {
-                            row.interval.start() - other.interval.end() + 1
-                        } else {
-                            other.interval.start() - row.interval.end() + 1
+                let reversed = (direction == "a" && row.strand == Strand::Minus)
+                    || (direction == "b" && strand == Some(Strand::Plus));
+                let search = kira_intervals::algorithms::NearestSearch {
+                    min_distance: min,
+                    max_distance: max,
+                    max_ranks: limit,
+                    left_priority: side_priority(!reversed),
+                    right_priority: side_priority(reversed),
+                    overlap_priority,
+                };
+                // Keep one winner per rank inside a strand partition when
+                // the requested tie policy selects a single source record.
+                let mut winner: Option<Nearest<'_>> = None;
+                index.visit_nearest(
+                    &row.contig,
+                    row.interval,
+                    search,
+                    |ordinal, other, priority, distance| {
+                        let left = other.interval.end() <= row.interval.start();
+                        let signed = i128::from(distance);
+                        let hit = Nearest {
+                            row: other,
+                            database,
+                            ordinal,
+                            priority,
+                            distance: if left != reversed { -signed } else { signed },
                         };
-                        hit(ordinal, other, distance)
-                    })
-                    .collect()
-            };
+                        if ties == "all" {
+                            candidates.push(hit);
+                        } else {
+                            if winner
+                                .as_ref()
+                                .is_some_and(|best| best.rank() != hit.rank())
+                            {
+                                candidates.extend(winner.take());
+                            }
+                            if winner.as_ref().is_none_or(|best| {
+                                if ties == "first" {
+                                    hit.ordinal < best.ordinal
+                                } else {
+                                    hit.ordinal > best.ordinal
+                                }
+                            }) {
+                                winner = Some(hit);
+                            }
+                        }
+                    },
+                );
+                candidates.extend(winner);
+            }
             if databases == "each" {
                 select_nearest(&mut candidates, limit, ties);
             }

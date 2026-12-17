@@ -53,12 +53,30 @@ pub struct IntervalIndex<'a> {
     contigs: HashMap<&'a str, ContigIndex>,
 }
 
+/// Filters for ordered endpoint traversal. Lower priority values rank first.
+/// An absent side priority disables that side. Overlaps have a separate
+/// priority because they are neither upstream nor downstream.
+#[derive(Clone, Copy, Debug)]
+pub struct NearestSearch {
+    pub min_distance: u64,
+    pub max_distance: u64,
+    pub max_ranks: usize,
+    pub left_priority: Option<u8>,
+    pub right_priority: Option<u8>,
+    pub overlap_priority: Option<u8>,
+}
+
 impl<'a> IntervalIndex<'a> {
     /// Index the records. Empty records never produce overlap or nearest hits.
     pub fn new(records: &'a [Record]) -> Self {
+        Self::with_filter(records, |_| true)
+    }
+
+    /// Index a subset while retaining source ordinals.
+    pub fn with_filter(records: &'a [Record], mut keep: impl FnMut(&Record) -> bool) -> Self {
         let mut contigs = HashMap::<&str, ContigIndex>::new();
         for (record, value) in records.iter().enumerate() {
-            if !value.interval.is_empty() {
+            if !value.interval.is_empty() && keep(value) {
                 contigs
                     .entry(value.contig.as_str())
                     .or_default()
@@ -106,6 +124,105 @@ impl<'a> IntervalIndex<'a> {
             let ends_by_start = index.ends.partition_point(|&(end, _)| end <= query.start());
             starts_before_end - ends_by_start
         })
+    }
+
+    /// Visit the first requested number of distinct (priority, distance)
+    /// ranks, including every tie. Bounds are inclusive. Search begins at
+    /// the requested minimum on each side and stops after the last rank.
+    pub fn visit_nearest(
+        &self,
+        contig: &str,
+        query: Interval,
+        search: NearestSearch,
+        mut visit: impl FnMut(usize, &'a Record, u8, u64),
+    ) {
+        if query.is_empty() || search.max_ranks == 0 || search.min_distance > search.max_distance {
+            return;
+        }
+        let Some(index) = self.contigs.get(contig) else {
+            return;
+        };
+
+        let offset = search.min_distance.saturating_sub(1);
+        let mut left = query
+            .start()
+            .checked_sub(offset)
+            .filter(|_| search.left_priority.is_some() && search.max_distance > 0)
+            .map_or(0, |bound| {
+                index.ends.partition_point(|&(end, _)| end <= bound)
+            });
+        let mut right = query
+            .end()
+            .checked_add(offset)
+            .filter(|_| search.right_priority.is_some() && search.max_distance > 0)
+            .map_or(index.entries.len(), |bound| {
+                index
+                    .entries
+                    .partition_point(|entry| entry.interval.start() < bound)
+            });
+        let mut overlap = search
+            .overlap_priority
+            .filter(|_| search.min_distance == 0)
+            .map(|priority| (priority, 0));
+
+        let mut ranks = 0;
+        let mut previous = None;
+        loop {
+            let left_rank = left.checked_sub(1).map(|i| {
+                (
+                    search.left_priority.unwrap(),
+                    query.start() - index.ends[i].0 + 1,
+                )
+            });
+            let right_rank = index.entries.get(right).map(|entry| {
+                (
+                    search.right_priority.unwrap(),
+                    entry.interval.start() - query.end() + 1,
+                )
+            });
+            let Some(rank) = [left_rank, right_rank, overlap]
+                .into_iter()
+                .flatten()
+                .filter(|&(_, distance)| distance <= search.max_distance)
+                .min()
+            else {
+                break;
+            };
+            if previous != Some(rank) && ranks == search.max_ranks {
+                break;
+            }
+            let (priority, distance) = rank;
+            if overlap == Some(rank) {
+                overlap = None;
+                let mut found = false;
+                self.visit(contig, query, |ordinal, record| {
+                    found = true;
+                    visit(ordinal, record, priority, distance);
+                });
+                if !found {
+                    continue;
+                }
+            } else {
+                let entry = if left_rank == Some(rank) {
+                    left -= 1;
+                    &index.entries[index.ends[left].1]
+                } else {
+                    let entry = &index.entries[right];
+                    right += 1;
+                    entry
+                };
+                visit(
+                    entry.record,
+                    &self.records[entry.record],
+                    priority,
+                    distance,
+                );
+            }
+            if previous != Some(rank) {
+                previous = Some(rank);
+                ranks += 1;
+            }
+        }
     }
 
     /// Return all equally nearest records on the contig, in index order.
