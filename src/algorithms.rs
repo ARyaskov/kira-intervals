@@ -14,10 +14,19 @@ use crate::{
     blocks::{Blocks, IntoProjected, Projected},
 };
 
-// Every partition owns disjoint buckets. A single contig never needs a worker.
+static INDEX_WORKERS_CREATED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Total contig build workers started in this process.
+pub fn index_workers_created() -> usize {
+    INDEX_WORKERS_CREATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+// Independent buckets may contain very different numbers of entries.
 fn build_contigs<K, T: Send>(
     buckets: &mut HashMap<K, T>,
     threads: usize,
+    cost: impl Fn(&T) -> usize,
     build: impl Fn(&mut T) + Sync,
 ) {
     let n = threads.clamp(1, 256).min(buckets.len());
@@ -25,17 +34,27 @@ fn build_contigs<K, T: Send>(
         buckets.values_mut().for_each(build);
         return;
     }
-    let step = buckets.len().div_ceil(n);
+    let entries = buckets.values().map(&cost).sum::<usize>();
+    let n = n.min(entries / 1024);
+    if n < 2 {
+        buckets.values_mut().for_each(build);
+        return;
+    }
     let mut buckets: Vec<_> = buckets.values_mut().collect();
+    buckets.sort_unstable_by_key(|bucket| Reverse(cost(bucket)));
+    let mut loads = BinaryHeap::from_iter((0..n).map(|i| Reverse((0usize, i))));
+    let mut partitions: Vec<Vec<&mut T>> = (0..n).map(|_| Vec::new()).collect();
+    for bucket in buckets {
+        let mut load = loads.peek_mut().expect("at least one partition");
+        let Reverse((weight, partition)) = *load;
+        *load = Reverse((weight.saturating_add(cost(bucket)), partition));
+        partitions[partition].push(bucket);
+    }
     std::thread::scope(|scope| {
-        for part in buckets.chunks_mut(step) {
+        for partition in partitions {
             let build = &build;
-            let task = move || {
-                for bucket in part {
-                    build(bucket);
-                }
-            };
-            scope.spawn(task);
+            scope.spawn(move || partition.into_iter().for_each(build));
+            INDEX_WORKERS_CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
 }
@@ -145,7 +164,12 @@ impl<'a, T> IntervalIndex<'a, T> {
                     .push(Entry { interval, record });
             }
         }
-        build_contigs(&mut contigs, threads, ContigIndex::build);
+        build_contigs(
+            &mut contigs,
+            threads,
+            |bucket| bucket.entries.len(),
+            ContigIndex::build,
+        );
         Self { records, contigs }
     }
 
@@ -426,10 +450,15 @@ impl EndpointBuilder {
 
     /// Sort independent endpoint arrays concurrently.
     pub fn finish_with_threads(mut self, threads: usize) -> EndpointIndex {
-        build_contigs(&mut self.contigs, threads, |endpoints| {
-            endpoints.starts.sort_unstable();
-            endpoints.ends.sort_unstable();
-        });
+        build_contigs(
+            &mut self.contigs,
+            threads,
+            |bucket| bucket.starts.len(),
+            |endpoints| {
+                endpoints.starts.sort_unstable();
+                endpoints.ends.sort_unstable();
+            },
+        );
         EndpointIndex {
             contigs: self.contigs,
         }

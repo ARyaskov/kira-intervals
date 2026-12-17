@@ -695,11 +695,12 @@ pub fn run(
         let usage = args.memory().usage();
         let [index, active, scratch] = usage.peaks;
         eprintln!(
-            "command={command} simd={backend} elapsed_ms={:.3} memory_limit_bytes={} memory_peak_reserved_bytes={} memory_index_bytes={index} memory_active_bytes={active} memory_scratch_bytes={scratch} spill_bytes={}",
+            "command={command} simd={backend} elapsed_ms={:.3} memory_limit_bytes={} memory_peak_reserved_bytes={} memory_index_bytes={index} memory_active_bytes={active} memory_scratch_bytes={scratch} spill_bytes={} workers_created={}",
             start.elapsed().as_secs_f64() * 1000.0,
             usage.limit,
             usage.peak,
-            args.spill_bytes.load(std::sync::atomic::Ordering::Relaxed)
+            args.spill_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            parallel::workers_created()
         );
     }
     result

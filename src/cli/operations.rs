@@ -271,6 +271,13 @@ impl Histogram {
         }
         Ok(())
     }
+
+    fn merge(&mut self, other: Self) -> Result<(), Error> {
+        for (depth, bases) in other.bins {
+            self.add(depth, bases)?;
+        }
+        Ok(())
+    }
 }
 
 fn extend_breadth(span: Interval, end: &mut u64) -> u64 {
@@ -447,12 +454,12 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let event_cost: usize = if depth { 320 } else { 48 };
     let reject = command == "subtract" && args.has("-A");
     let need_spans = !reject && !args.has("-counts") && !mean && !ordered_breadth;
-    let summary = std::sync::Mutex::new((Histogram::new(args.memory()), 0u128));
+    let mut summary = Histogram::new(args.memory());
+    let mut grand_length = 0u128;
     let max_parts = blocks.iter().map(Vec::len).max().unwrap_or(1);
-    parallel::ordered(
+    parallel::ordered_with_state(
         args,
-        budget,
-        2048,
+        (budget, 2048),
         a.projected(filter.split),
         |(row, parts)| {
             let heap = parts
@@ -477,7 +484,14 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 needed,
             )
         },
-        |(row, parts), out, budget| {
+        (
+            || (Histogram::new(args.memory()), 0u128),
+            |(partial, length)| {
+                grand_length += length;
+                summary.merge(partial)
+            },
+        ),
+        |(totals, total_length), (row, parts), out, budget| {
             let query = kira_intervals::blocks::BlockedInterval::new(&row.interval, parts.as_ref());
             let query_blocks = query.parts;
             let mut count = 0usize;
@@ -629,11 +643,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     }
                 }
                 if hist {
-                    let mut guard = summary
-                        .lock()
-                        .map_err(|_| invalid("coverage summary unavailable"))?;
-                    let (totals, grand_length) = &mut *guard;
-                    *grand_length += u128::from(span_length);
+                    *total_length += u128::from(span_length);
                     for (depth, bases) in per_feature.bins {
                         totals.add(depth, bases)?;
                         writeln!(
@@ -675,10 +685,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         out,
     )?;
     if hist {
-        let (totals, grand_length) = summary
-            .into_inner()
-            .map_err(|_| invalid("coverage summary unavailable"))?;
-        for (depth, bases) in totals.bins {
+        for (depth, bases) in summary.bins {
             writeln!(
                 out,
                 "all\t{depth}\t{bases}\t{grand_length}\t{:.7}",
@@ -944,22 +951,24 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     }
     let (genome, mut contigs, remaining) = genomecov_input(args)?;
     let _data = args.retained(remaining)?;
-    let summary = std::sync::Mutex::new(Histogram::new(args.memory()));
+    let mut summary = Histogram::new(args.memory());
     let grand_total = genome.iter().map(|(_, len)| u128::from(*len)).sum::<u128>();
     let jobs = genome.into_iter().map(|(contig, len)| {
         let spans = contigs.remove(&contig).unwrap_or_default();
         Ok((contig, len, spans))
     });
     // Input intervals and event storage were charged before dispatch.
-    parallel::ordered(
+    parallel::ordered_with_state(
         args,
-        remaining,
-        1,
+        (remaining, 1),
         jobs,
         |_| (0, 0),
-        |(contig, len, intervals), out, _| {
+        (
+            || Histogram::new(args.memory()),
+            |counts| summary.merge(counts),
+        ),
+        |counts, (contig, len, intervals), out, _| {
             let spans = coverage(intervals);
-            let mut counts = Histogram::new(args.memory());
             for (span, depth) in with_zeros(Interval::new(0, len)?, &spans)? {
                 if args.has("-bg") || args.has("-bga") {
                     if depth != 0 || args.has("-bga") {
@@ -979,11 +988,7 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                     counts.add(depth, span.len().into())?;
                 }
             }
-            for (depth, count) in counts.bins {
-                let mut total_counts = summary
-                    .lock()
-                    .map_err(|_| invalid("depth summary unavailable"))?;
-                total_counts.add(depth, count)?;
+            for (&depth, &count) in &counts.bins {
                 writeln!(
                     out,
                     "{contig}\t{depth}\t{count}\t{len}\t{}",
@@ -994,10 +999,7 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
         },
         out,
     )?;
-    let total_counts = summary
-        .into_inner()
-        .map_err(|_| invalid("depth summary unavailable"))?;
-    for (depth, count) in total_counts.bins {
+    for (depth, count) in summary.bins {
         writeln!(
             out,
             "genome\t{depth}\t{count}\t{grand_total}\t{}",
