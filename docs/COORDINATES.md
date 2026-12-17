@@ -11,9 +11,8 @@ commands. KIRA uses explicit empty ranges instead.
   and half-open.
 - GFF3 and GTF convert `[start, end]` at one-based coordinates to
   `[start - 1, end)`. GFF3 interval iteration stops at an embedded FASTA section.
-- VCF uses POS minus one and REF length. An explicit non-breakend INFO/END
-  supplies the one-based inclusive upper bound. Breakends describe the local
-  REF span. Insertions described by an anchored REF include that anchor.
+- VCF defaults to the full record span. See [VCF projections](VARIANTS.md)
+  for `--variant-overlap pos|record|affected`, structural alleles and gVCF.
 - SAM uses reference consumption by M, D, N, = and X. Split blocks cut at N
   and omit gaps. The alignment feature also supports deletion splitting
   through `bamtobed -splitD`. For SAM, BAM and CRAM, `genomecov` excludes

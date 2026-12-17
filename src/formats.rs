@@ -1,5 +1,8 @@
 //! Streaming readers for text interval formats.
 
+mod variant;
+pub use variant::VariantOverlap;
+
 use crate::{Error, Hardware, Interval, Record, Strand};
 use std::{
     collections::HashMap,
@@ -131,6 +134,8 @@ pub struct IntervalReader<R> {
     max_line: usize,
     tsv_columns: TsvColumns,
     aliases: Option<Arc<HashMap<String, String>>>,
+    variant_overlap: VariantOverlap,
+    vcf_version: Option<String>,
     finished: bool,
 }
 
@@ -145,12 +150,20 @@ impl<R: BufRead> IntervalReader<R> {
             max_line: DEFAULT_MAX_LINE,
             tsv_columns: TsvColumns::default(),
             aliases: None,
+            variant_overlap: VariantOverlap::default(),
+            vcf_version: None,
             finished: false,
         })
     }
 
     pub fn with_max_line(mut self, max_line: usize) -> Self {
         self.max_line = max_line;
+        self
+    }
+
+    /// Choose the reference projection for VCF entries only.
+    pub fn with_variant_overlap(mut self, mode: VariantOverlap) -> Self {
+        self.variant_overlap = mode;
         self
     }
 
@@ -200,6 +213,14 @@ impl<R: BufRead> IntervalReader<R> {
             if self.format == Format::Gff && line == "##FASTA" {
                 return Ok(None);
             }
+            if self.format == Format::Vcf
+                && let Some(version) = line.strip_prefix("##fileformat=")
+            {
+                if self.vcf_version.is_some() || !version.starts_with("VCFv") {
+                    return Err(invalid("invalid or duplicate VCF fileformat header"));
+                }
+                self.vcf_version = Some(version.to_owned());
+            }
             if (self.format != Format::Sam && line.starts_with('#'))
                 || (matches!(self.format, Format::Bed | Format::BedGraph)
                     && (line.starts_with("track ") || line.starts_with("browser ")))
@@ -211,7 +232,13 @@ impl<R: BufRead> IntervalReader<R> {
             {
                 return Ok(Some(Entry::Header(line.to_owned())));
             }
-            if let Some(mut record) = parse_with_columns(line, self.format, self.tsv_columns)? {
+            if let Some(mut record) = parse_with_columns(
+                line,
+                self.format,
+                self.tsv_columns,
+                self.variant_overlap,
+                self.vcf_version.as_deref(),
+            )? {
                 if let Some(name) = self
                     .aliases
                     .as_ref()
@@ -285,13 +312,21 @@ fn finite_number(value: &str) -> Result<f64, Error> {
 
 /// Parse one data line. Unmapped SAM records have no genomic interval.
 pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error> {
-    parse_with_columns(line, format, TsvColumns::default())
+    parse_with_columns(
+        line,
+        format,
+        TsvColumns::default(),
+        VariantOverlap::default(),
+        None,
+    )
 }
 
 fn parse_with_columns(
     line: &str,
     format: Format,
     tsv_columns: TsvColumns,
+    mode: VariantOverlap,
+    version: Option<&str>,
 ) -> Result<Option<Record>, Error> {
     if line.bytes().any(|byte| matches!(byte, 0 | b'\n' | b'\r')) {
         return Err(invalid("record contains a forbidden control character"));
@@ -371,35 +406,11 @@ fn parse_with_columns(
             Interval::from_inclusive(number(columns[3])?, number(columns[4])?)?,
             strand(columns[6])?,
         ),
-        Format::Vcf => {
-            let position = number(columns[1])?;
-            let start = position
-                .checked_sub(1)
-                .ok_or_else(|| invalid("VCF POS must be positive"))?;
-            if columns[3].is_empty() || columns[3] == "." {
-                return Err(invalid("VCF REF must contain at least one base"));
-            }
-            let mut end = start
-                .checked_add(columns[3].len() as u64)
-                .ok_or_else(|| invalid("VCF REF span overflows u64"))?;
-            if !columns[4].contains(['[', ']']) {
-                let mut seen = false;
-                for field in columns[7]
-                    .split(';')
-                    .filter_map(|field| field.strip_prefix("END="))
-                {
-                    if seen {
-                        return Err(invalid("duplicate VCF INFO/END"));
-                    }
-                    seen = true;
-                    end = number(field)?;
-                    if end < position {
-                        return Err(invalid("VCF END is before POS"));
-                    }
-                }
-            }
-            (columns[0], Interval::new(start, end)?, Strand::Unknown)
-        }
+        Format::Vcf => (
+            columns[0],
+            variant::interval(line, mode, version)?,
+            Strand::Unknown,
+        ),
         Format::Sam => {
             let flags = u16::try_from(number(columns[1])?)
                 .map_err(|_| invalid("SAM FLAG does not fit in u16"))?;

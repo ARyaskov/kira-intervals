@@ -599,12 +599,19 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
             aliases: args.aliases.clone(),
             tsv_columns: args.tsv_columns,
         };
-        for key in ["-g", "--tmp-dir", "--memory-limit", "--buffer-size"] {
+        for key in [
+            "-g",
+            "--tmp-dir",
+            "--memory-limit",
+            "--buffer-size",
+            "--variant-overlap",
+        ] {
             if let Some(value) = args.get(key) {
                 options.values.insert(key.into(), vec![value.to_owned()]);
             }
         }
-        if header {
+        // Preserve the VCF version for the second parsing pass on either side.
+        if header || format == Format::Vcf {
             options.switches.insert("-header".into());
         }
         super::sort::run(&options, &mut sink)?;

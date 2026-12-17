@@ -77,3 +77,57 @@ fn genome_depth_excludes_deletions_and_optionally_skips() {
         }
     }
 }
+
+#[test]
+fn vcf_overlap_is_preserved_across_execution_plans() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("a.bed"), "c\t99\t100\nc\t105\t106\n").unwrap();
+    fs::write(
+        dir.join("b.vcf"),
+        "##fileformat=VCFv4.5\nc\t100\t.\tA\t<DEL>\t.\tPASS\tSVLEN=10\n",
+    )
+    .unwrap();
+    for (policy, first, last) in [("pos", 1, 0), ("record", 1, 1), ("affected", 0, 1)] {
+        let expected = format!("c\t99\t100\t{first}\nc\t105\t106\t{last}\n");
+        for plan in ["endpoint", "indexed", "external"] {
+            assert_eq!(
+                output(
+                    dir,
+                    &[
+                        "intersect",
+                        "-a",
+                        "a.bed",
+                        "-b",
+                        "b.vcf",
+                        "-c",
+                        "--algorithm",
+                        plan,
+                        "--variant-overlap",
+                        policy
+                    ]
+                ),
+                expected
+            );
+        }
+        output(
+            dir,
+            &[
+                "index",
+                "-i",
+                "b.vcf",
+                "--variant-overlap",
+                policy,
+                "--output",
+                "b.kint",
+            ],
+        );
+        assert_eq!(
+            output(
+                dir,
+                &["intersect", "-a", "a.bed", "--index", "b.kint", "-c"]
+            ),
+            expected
+        );
+    }
+}

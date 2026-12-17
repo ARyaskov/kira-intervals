@@ -122,7 +122,8 @@ struct Args {
 
 impl Args {
     fn parse(schema: &Schema, raw: Vec<String>) -> Result<Self, Error> {
-        let shared = "--format --memory-limit --buffer-size --threads --columns --aliases";
+        let shared =
+            "--format --variant-overlap --memory-limit --buffer-size --threads --columns --aliases";
         let mut args = Self {
             switches: BTreeSet::new(),
             values: BTreeMap::new(),
@@ -265,6 +266,7 @@ impl Args {
             .or_else(|| self.get("--format"))
             .map_or_else(|| Format::infer(path), str::parse)?;
         let mut reader = IntervalReader::new(open_text(path, self.buffer()?)?, format)?
+            .with_variant_overlap(self.get("--variant-overlap").unwrap_or("record").parse()?)
             .with_tsv_columns(self.tsv_columns)
             .with_max_line(
                 self.memory()?
@@ -522,7 +524,7 @@ pub fn run(
     if raw.as_slice() == ["--help"] || raw.as_slice() == ["-h"] {
         writeln!(
             out,
-            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --columns --aliases --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip",
+            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --variant-overlap --columns --aliases --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip",
             schema.values, schema.lists, schema.switches
         )?;
         return Ok(());
