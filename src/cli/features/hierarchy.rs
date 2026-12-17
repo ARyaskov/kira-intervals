@@ -145,22 +145,31 @@ struct Node {
     children: usize,
     declared: Option<Interval>,
     geometry: Geometry,
+    memory: Reservation,
 }
 
 impl Node {
-    fn new(kind: Kind, parents: Vec<Key>) -> Self {
-        Self {
+    fn new(kind: Kind, key: &Key, parents: Vec<Key>, pool: &Pool) -> Result<Self, Error> {
+        let bytes = 512 + 2 * key.name().len() + parents.iter().map(key_cost).sum::<usize>();
+        Ok(Self {
             kind,
             parents,
             children: 0,
             declared: None,
             geometry: Geometry::default(),
-        }
+            memory: pool.reserve(Class::Active, bytes)?,
+        })
     }
 
     fn add(&mut self, contig: &str, strand: Strand, interval: Interval) -> Result<(), Error> {
         if self.kind.is_model() && self.declared.replace(interval).is_some() {
             return Err(invalid("duplicate annotation model identifier"));
+        }
+        if self.geometry.span.is_none() {
+            self.memory.grow(contig.len())?;
+        }
+        if !self.kind.is_model() {
+            self.memory.grow(4 * size_of::<Interval>())?;
         }
         self.geometry.observe(contig, strand, interval)?;
         match self.kind {
@@ -171,6 +180,10 @@ impl Node {
         }
         Ok(())
     }
+}
+
+fn key_cost(key: &Key) -> usize {
+    96 + 2 * key.name().len()
 }
 
 fn valid_id(value: String) -> Result<String, Error> {
@@ -279,7 +292,9 @@ fn resolve(
     nodes: &mut BTreeMap<Key, Node>,
     links: &BTreeMap<Key, Key>,
     missing: Missing,
+    pool: &Pool,
 ) -> Result<(), Error> {
+    let mut temporary = pool.empty(Class::Scratch);
     let mut missing_keys = BTreeMap::new();
     for node in nodes.values() {
         for parent in &node.parents {
@@ -296,6 +311,9 @@ fn resolve(
                             .kind
                             .parent()
                             .ok_or_else(|| invalid("gene cannot have a parent"))?;
+                        if !missing_keys.contains_key(parent) {
+                            temporary.grow(key_cost(parent))?;
+                        }
                         if missing_keys
                             .insert(parent.clone(), kind)
                             .is_some_and(|old| old != kind)
@@ -313,19 +331,22 @@ fn resolve(
     if missing == Missing::Infer {
         for (key, kind) in missing_keys {
             let parents = links.get(&key).cloned().into_iter().collect();
-            nodes.insert(key, Node::new(kind, parents));
+            let node = Node::new(kind, &key, parents, pool)?;
+            nodes.insert(key, node);
         }
         for gene in links.values() {
-            nodes
-                .entry(gene.clone())
-                .or_insert_with(|| Node::new(Kind::Gene, vec![]));
+            if !nodes.contains_key(gene) {
+                nodes.insert(gene.clone(), Node::new(Kind::Gene, gene, vec![], pool)?);
+            }
         }
     } else if missing == Missing::Skip {
+        temporary.resize(nodes.keys().map(key_cost).sum())?;
         let declared: std::collections::BTreeSet<_> = nodes.keys().cloned().collect();
         for node in nodes.values_mut() {
             node.parents.retain(|key| declared.contains(key));
         }
     }
+    temporary.resize(nodes.values().flat_map(|n| &n.parents).map(key_cost).sum())?;
     let edges: Vec<_> = nodes
         .values()
         .flat_map(|n| n.parents.iter().cloned())
@@ -358,7 +379,8 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let reader = args.configured_reader(open_text(path, args.buffer()?)?, format)?;
     let mut nodes = BTreeMap::<Key, Node>::new();
     let mut links = BTreeMap::<Key, Key>::new();
-    let mut memory = args.memory().empty(Class::Active);
+    let pool = args.memory();
+    let mut link_memory = pool.empty(Class::Active);
     for (line, row) in records(reader).enumerate() {
         let row = row?;
         let mut fields = row.payload.split('\t');
@@ -366,17 +388,19 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
             continue;
         };
         let attrs = fields.nth(5).expect("GFF or GTF record has nine columns");
-        memory.grow(1024usize.saturating_add(row.payload.len().saturating_mul(8)))?;
         let (id, mut parents) = if format == Format::Gff {
             gff_keys(attrs, line)?
         } else {
             let (gene, transcript) = gtf_ids(attrs)?;
-            if let (Some(transcript), Some(gene)) = (&transcript, &gene)
-                && links
-                    .insert(transcript.clone(), gene.clone())
-                    .is_some_and(|old| &old != gene)
-            {
-                return Err(invalid("GTF transcript references multiple genes"));
+            if let (Some(transcript), Some(gene)) = (&transcript, &gene) {
+                if let Some(old) = links.get(transcript) {
+                    if old != gene {
+                        return Err(invalid("GTF transcript references multiple genes"));
+                    }
+                } else {
+                    link_memory.grow(key_cost(transcript) + key_cost(gene))?;
+                    links.insert(transcript.clone(), gene.clone());
+                }
             }
             match kind {
                 Kind::Gene => (gene.ok_or_else(|| invalid("missing GTF gene_id"))?, vec![]),
@@ -398,9 +422,13 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
         parents.sort_unstable();
         parents.dedup();
-        let node = nodes
-            .entry(id)
-            .or_insert_with(|| Node::new(kind, parents.clone()));
+        let node = match nodes.entry(id) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let node = Node::new(kind, entry.key(), parents.clone(), pool)?;
+                entry.insert(node)
+            }
+        };
         if node.kind != kind || node.parents != parents {
             return Err(invalid("inconsistent annotation rows with the same ID"));
         }
@@ -410,10 +438,14 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
         if let Some(node) = nodes.get_mut(transcript)
             && node.parents.is_empty()
         {
+            node.memory.grow(key_cost(gene))?;
             node.parents.push(gene.clone());
         }
     }
-    resolve(&mut nodes, &links, missing)?;
+    resolve(&mut nodes, &links, missing, pool)?;
+    drop(links);
+    drop(link_memory);
+    // Node reservations include one queued copy of their key.
     let mut ready: Vec<_> = nodes
         .iter()
         .filter(|(_, n)| n.children == 0)
@@ -427,6 +459,10 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
         if child.kind == Kind::Transcript {
             if child.geometry.exons.is_empty() {
                 // CDS and UTR can describe the exon footprint in a sparse annotation.
+                child.memory.grow(
+                    4 * size_of::<Interval>()
+                        * (child.geometry.cds.len() + child.geometry.utr.len()),
+                )?;
                 let mut pieces = child.geometry.cds.clone();
                 pieces.extend_from_slice(&child.geometry.utr);
                 child.geometry.exons = merge(pieces, 0);
@@ -440,7 +476,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
             if child.kind.parent() == Some(parent.kind) {
                 parent
                     .geometry
-                    .absorb(&child.geometry, parent.declared, &mut memory)?;
+                    .absorb(&child.geometry, parent.declared, &mut parent.memory)?;
             } else {
                 invalid_edge = true;
             }
@@ -450,7 +486,17 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
             }
         }
         if child.kind == model && !child.geometry.exons.is_empty() {
-            results.insert(key, child.geometry);
+            child.parents = Vec::new();
+            let geometry = &child.geometry;
+            child.memory.resize(
+                512 + key.name().len()
+                    + geometry.contig.capacity()
+                    + size_of::<Interval>()
+                        * (geometry.exons.capacity()
+                            + geometry.cds.capacity()
+                            + geometry.utr.capacity()),
+            )?;
+            results.insert(key, child);
         }
     }
     if !nodes.is_empty() {
@@ -459,8 +505,8 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     if invalid_edge {
         return Err(invalid("invalid gene, transcript or feature parent type"));
     }
-    for (id, geometry) in results {
-        write_model(out, id.name(), geometry)?;
+    for (id, model) in results {
+        write_model(out, id.name(), model.geometry)?;
     }
     Ok(())
 }

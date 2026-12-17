@@ -967,7 +967,8 @@ fn window(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let width = args.number("-w", 1000u64)?;
     let left = args.number("-l", width)?;
     let right = args.number("-r", width)?;
-    let (reader, b, _) = load_pair(args)?;
+    let (reader, b, memory) = load_pair(args)?;
+    let _index = args.retained(memory.remaining)?;
     let index = IntervalIndex::with_threads(&b, args.threads, |_| true);
     for row in records(reader) {
         let row = row?;
@@ -1140,6 +1141,7 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
     } else {
         &[None]
     };
+    let _index = args.retained(memory)?;
     let indices: Vec<_> = data
         .iter()
         .map(|(rows, _)| {
@@ -1186,7 +1188,10 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 continue;
             }
         };
-        let mut scratch = MemoryBudget { remaining: memory };
+        let mut scratch = args.memory().reserve(
+            Class::Scratch,
+            row.payload.capacity() + row.contig.capacity(),
+        )?;
         let mut results = Vec::new();
         for (database, indexes) in indices.iter().enumerate() {
             let mut candidates = Vec::new();
@@ -1210,8 +1215,7 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 let mut status = Ok(());
                 let mut retain = |candidate| {
                     if status.is_ok() {
-                        status =
-                            scratch.reserve(4 * size_of::<Nearest<'_>>(), "nearest candidates");
+                        status = scratch.grow(4 * size_of::<Nearest<'_>>());
                         if status.is_ok() {
                             candidates.push(candidate);
                         }
