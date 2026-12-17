@@ -65,7 +65,7 @@ fn schema(command: &str) -> Option<Schema> {
             "-header --project",
             "",
         ),
-        "table" => ("-i --from --to --coordinates", "", ""),
+        "table" => ("-i --from --to --coordinates --schema", "", ""),
         "signal" => ("-a -b --a-format", "-split --sorted --moments", ""),
         "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
         "transcripts" => (
