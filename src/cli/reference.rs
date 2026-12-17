@@ -71,6 +71,7 @@ pub(super) fn check_index(
     {
         return Err(invalid("index requires the original --aliases dictionary"));
     }
+    index.register_identities(&args.references)?;
     for (name, length) in index.reference_lengths() {
         args.references.declare(name, Some(length), None)?;
     }

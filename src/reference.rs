@@ -8,10 +8,18 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Identity {
+    pub(crate) assembly: String,
+    pub(crate) md5: String,
+    pub(crate) topology: String,
+}
+
 #[derive(Debug, Default)]
 struct Metadata {
     lengths: HashMap<String, u64>,
     assembly: Option<String>,
+    identities: HashMap<String, Identity>,
     charge: Option<Reservation>,
 }
 
@@ -45,7 +53,10 @@ impl ReferenceDictionary {
     /// Install a shared budget before the dictionary is used.
     pub fn with_memory_limit(mut self, limit: usize, alias_bytes: usize) -> Result<Self, Error> {
         let metadata = self.metadata.get_mut().unwrap();
-        if !metadata.lengths.is_empty() || metadata.assembly.is_some() {
+        if !metadata.lengths.is_empty()
+            || !metadata.identities.is_empty()
+            || metadata.assembly.is_some()
+        {
             return Err(Error::Invalid(
                 "cannot replace a live dictionary budget".into(),
             ));
@@ -74,7 +85,27 @@ impl ReferenceDictionary {
         length: Option<u64>,
         assembly: Option<&str>,
     ) -> Result<(), Error> {
+        self.declare_sequence(name, length, assembly, None, None)
+    }
+
+    /// A declaration without a name constrains the entire assembly.
+    pub fn declare_sequence(
+        &self,
+        name: &str,
+        length: Option<u64>,
+        assembly: Option<&str>,
+        md5: Option<&str>,
+        topology: Option<&str>,
+    ) -> Result<(), Error> {
         let name = self.canonical(name);
+        if md5.is_some_and(|s| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || topology.is_some_and(|s| !matches!(s, "linear" | "circular"))
+            || assembly.is_some_and(|s| s.chars().any(char::is_control))
+        {
+            return Err(Error::Invalid(format!(
+                "invalid reference identity for {name:?}"
+            )));
+        }
         let mut meta = self
             .metadata
             .lock()
@@ -95,12 +126,53 @@ impl ReferenceDictionary {
                     "conflicting genome assemblies {old:?} and {id:?}"
                 )));
             }
-            if meta.assembly.is_none() {
+            if name.is_empty()
+                && meta
+                    .identities
+                    .values()
+                    .any(|s| !s.assembly.is_empty() && s.assembly != id)
+            {
+                return Err(Error::Invalid("conflicting genome assemblies".into()));
+            }
+            if name.is_empty() && meta.assembly.is_none() {
                 if let Some(charge) = &mut meta.charge {
                     charge.grow(id.len())?;
                 }
                 meta.assembly = Some(id.to_owned());
             }
+        }
+        if !name.is_empty()
+            && (assembly.is_some_and(|s| !s.is_empty()) || md5.is_some() || topology.is_some())
+        {
+            let mut identity = meta.identities.get(name).cloned().unwrap_or_default();
+            let mut bytes = if meta.identities.contains_key(name) {
+                0
+            } else {
+                160 + name.len()
+            };
+            for (slot, value, label) in [
+                (&mut identity.assembly, assembly, "genome assemblies"),
+                (&mut identity.md5, md5, "reference M5 checksums"),
+                (&mut identity.topology, topology, "reference topologies"),
+            ] {
+                if let Some(s) = value.filter(|s| !s.is_empty()) {
+                    if !slot.is_empty()
+                        && slot != s
+                        && !(label == "reference M5 checksums" && slot.eq_ignore_ascii_case(s))
+                    {
+                        return Err(Error::Invalid(format!("conflicting {label} for {name:?}")));
+                    }
+                    if slot.is_empty() {
+                        bytes += s.len();
+                        slot.push_str(s);
+                    }
+                }
+            }
+            identity.md5.make_ascii_lowercase();
+            if let Some(charge) = &mut meta.charge {
+                charge.grow(bytes)?;
+            }
+            meta.identities.insert(name.into(), identity);
         }
         if let Some(length) = length
             && !meta.lengths.contains_key(name)
@@ -141,6 +213,20 @@ impl ReferenceDictionary {
         Ok(sorted)
     }
 
+    pub(crate) fn identities(&self) -> Result<Vec<(String, Identity)>, Error> {
+        let state = self
+            .metadata
+            .lock()
+            .map_err(|_| Error::Invalid("reference dictionary unavailable".into()))?;
+        let mut rows: Vec<_> = state
+            .identities
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows)
+    }
+
     pub fn assembly(&self) -> Result<Option<String>, Error> {
         self.metadata
             .lock()
@@ -154,10 +240,10 @@ impl ReferenceDictionary {
         line: &str,
     ) -> Result<Option<String>, Error> {
         use crate::formats::Format;
-        let (name, length, assembly) = match format {
+        let (name, length, assembly, md5, topology) = match format {
             Format::Sam if line.starts_with("@SQ\t") => {
                 let get = |key: &str| line.split('\t').find_map(|part| part.strip_prefix(key));
-                (get("SN:"), get("LN:"), get("AS:"))
+                (get("SN:"), get("LN:"), get("AS:"), get("M5:"), get("TP:"))
             }
             Format::Vcf if line.starts_with("##contig=<") => {
                 let attributes = line
@@ -187,7 +273,13 @@ impl ReferenceDictionary {
                         .find_map(|part| part.trim().strip_prefix(key))
                         .map(|s| s.trim_matches('"'))
                 };
-                (get("ID="), get("length="), get("assembly="))
+                (
+                    get("ID="),
+                    get("length="),
+                    get("assembly="),
+                    get("md5="),
+                    None,
+                )
             }
             _ => return Ok(None),
         };
@@ -198,7 +290,7 @@ impl ReferenceDictionary {
             .map(str::parse)
             .transpose()
             .map_err(|_| Error::Invalid(format!("invalid reference length for {name:?}")))?;
-        self.declare(name, length, assembly)?;
+        self.declare_sequence(name, length, assembly, md5, topology)?;
         Ok(Some(self.canonical(name).to_owned()))
     }
 }

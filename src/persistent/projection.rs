@@ -59,6 +59,20 @@ pub(super) fn encode(
         header.extend_from_slice(&length.to_le_bytes());
         header.extend_from_slice(name.as_bytes());
     }
+    let rows = references.identities()?;
+    if !rows.is_empty() {
+        header[104..106].copy_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+        for (name, id) in rows {
+            if !valid_name(&name) {
+                return Err(invalid("invalid reference name in identity table"));
+            }
+            for field in [name, id.assembly, id.md5, id.topology] {
+                header.extend_from_slice(&(field.len() as u64).to_le_bytes());
+                header.extend_from_slice(field.as_bytes());
+            }
+        }
+    }
     header.resize(add(header.len(), 7)? & !7, 0);
     Ok(())
 }
@@ -86,7 +100,7 @@ pub(super) fn lengths(header: &[u8], count: usize) -> impl Iterator<Item = (&str
 pub(super) fn decode(header: &[u8], format: Format) -> Result<Projection, Error> {
     if header.len() < FIXED
         || !header.len().is_multiple_of(8)
-        || header[104..106] != POLICY.to_le_bytes()
+        || !(header[104..106] == POLICY.to_le_bytes() || header[104..106] == 2u16.to_le_bytes())
         || header[106] != HALF_OPEN
     {
         return Err(invalid("invalid or unsupported projection header"));
@@ -131,14 +145,75 @@ pub(super) fn decode(header: &[u8], format: Format) -> Result<Projection, Error>
         }
         previous = name;
     }
+    if header[104] == 2 {
+        read_identities(&mut bytes, None)?;
+    }
     if bytes.len() >= 8 || bytes.iter().any(|&byte| byte != 0) {
         return Err(invalid("invalid projection padding"));
     }
     Ok(Projection {
-        version: POLICY,
+        version: u16::from(header[104]),
         variant_overlap,
         columns,
         aliases,
         length_count,
     })
+}
+
+fn read_identities(bytes: &mut &[u8], refs: Option<&ReferenceDictionary>) -> Result<(), Error> {
+    let err = || invalid("invalid reference identity table");
+    let size = |bytes: &mut &[u8]| {
+        let (prefix, tail) = bytes.split_at_checked(8).ok_or_else(err)?;
+        *bytes = tail;
+        read_size(prefix, 0)
+    };
+    let count = size(bytes)?;
+    if count == 0 {
+        return Err(err());
+    }
+    let mut previous = "";
+    for _ in 0..count {
+        let mut fields = [""; 4];
+        for field in &mut fields {
+            let len = size(bytes)?;
+            let (data, tail) = bytes.split_at_checked(len).ok_or_else(err)?;
+            *bytes = tail;
+            *field = std::str::from_utf8(data).map_err(|_| err())?;
+        }
+        let [name, assembly, md5, topology] = fields;
+        if !valid_name(name)
+            || previous >= name
+            || assembly.chars().any(char::is_control)
+            || (assembly.is_empty() && md5.is_empty() && topology.is_empty())
+            || (!md5.is_empty() && (md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit())))
+            || !matches!(topology, "" | "linear" | "circular")
+        {
+            return Err(err());
+        }
+        previous = name;
+        if let Some(refs) = refs {
+            refs.declare_sequence(
+                name,
+                None,
+                Some(assembly),
+                (!md5.is_empty()).then_some(md5),
+                (!topology.is_empty()).then_some(topology),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl PersistentIndex {
+    /// Register per-contig declarations when the index carries identity metadata.
+    pub fn register_identities(&self, refs: &ReferenceDictionary) -> Result<(), Error> {
+        if let Some(policy) = self.projection().filter(|p| p.version == 2) {
+            let mut bytes = &self.storage.as_ref()[FIXED..self.layout.directory];
+            for _ in 0..policy.length_count {
+                next_length(&mut bytes)?;
+            }
+            read_identities(&mut bytes, Some(refs))?;
+        }
+        Ok(())
+    }
 }

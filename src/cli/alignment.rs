@@ -79,10 +79,17 @@ pub(super) fn bamtobed(args: &Args, out: Output<'_>) -> Result<(), Error> {
 
 pub(super) fn alignment_input(source: &str, args: &Args) -> Result<AlignmentReader, Error> {
     let source = if source == "stdin" { "-" } else { source };
-    use noodles_sam::header::record::value::map::reference_sequence::tag::ASSEMBLY_ID;
     let reader = AlignmentReader::open(Path::new(source), args.get("--reference").map(Path::new))?;
+    declare_header(args, reader.header())?;
+    Ok(reader)
+}
+
+pub(super) fn declare_header(args: &Args, header: &Header) -> Result<(), Error> {
+    use noodles_sam::header::record::value::map::reference_sequence::tag::{
+        ASSEMBLY_ID, MD5_CHECKSUM, MOLECULE_TOPOLOGY,
+    };
     let mut seen = std::collections::HashSet::new();
-    for (name, reference) in reader.header().reference_sequences() {
+    for (name, reference) in header.reference_sequences() {
         let name =
             std::str::from_utf8(name.as_ref()).map_err(|_| invalid("invalid reference name"))?;
         let assembly = reference
@@ -91,13 +98,26 @@ pub(super) fn alignment_input(source: &str, args: &Args) -> Result<AlignmentRead
             .map(|id| std::str::from_utf8(id.as_ref()))
             .transpose()
             .map_err(|_| invalid("invalid assembly label"))?;
-        args.references
-            .declare(name, Some(reference.length().get() as u64), assembly)?;
+        let field = |key| {
+            reference
+                .other_fields()
+                .get(key)
+                .map(|id| std::str::from_utf8(id.as_ref()))
+                .transpose()
+                .map_err(|_| invalid("invalid reference metadata"))
+        };
+        args.references.declare_sequence(
+            name,
+            Some(reference.length().get() as u64),
+            assembly,
+            field(&MD5_CHECKSUM)?,
+            field(&MOLECULE_TOPOLOGY)?,
+        )?;
         if !seen.insert(args.references.canonical(name)) {
             return Err(invalid("duplicate canonical reference in alignment header"));
         }
     }
-    Ok(reader)
+    Ok(())
 }
 
 pub(super) fn bedtobam(args: &Args, out: Output<'_>) -> Result<(), Error> {
