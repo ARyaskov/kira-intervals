@@ -84,6 +84,24 @@ fn write_alignment(
     Ok(())
 }
 
+fn alignment_regions(
+    args: &Args,
+    header: &sam::Header,
+    regions: &Regions,
+) -> Result<(Regions, Reservation), Error> {
+    alignment::declare_header(args, header)?;
+    let names = header
+        .reference_sequences()
+        .iter()
+        .map(|(name, reference)| {
+            let name = std::str::from_utf8(name.as_ref())
+                .map_err(|_| invalid("invalid reference name"))?;
+            Ok::<_, Error>((name, Some(reference.length().get() as u64)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    resolve_regions(args, regions, names)
+}
+
 fn bam(args: &Args, path: &str, regions: &Regions, out: Output<'_>) -> Result<(), Error> {
     let mut reader = noodles_bam::io::indexed_reader::Builder::default()
         .build_from_path(path)
@@ -94,11 +112,7 @@ fn bam(args: &Args, path: &str, regions: &Regions, out: Output<'_>) -> Result<()
             "BAM index reference count does not match the header",
         ));
     }
-    for name in regions.keys() {
-        if !header.reference_sequences().contains_key(name.as_bytes()) {
-            return Err(invalid(format!("unknown BAM region reference {name}")));
-        }
-    }
+    let (regions, _resolved) = alignment_regions(args, &header, regions)?;
     let mut writer = sam::io::Writer::new(out);
     if args.has("-header") {
         writer.write_header(&header)?;
@@ -132,11 +146,7 @@ fn cram(args: &Args, path: &str, regions: &Regions, out: Output<'_>) -> Result<(
         .build_from_path(path)
         .map_err(|e| invalid(format!("cannot open indexed CRAM {path}: {e}")))?;
     let header = reader.read_header()?;
-    for name in regions.keys() {
-        if !header.reference_sequences().contains_key(name.as_bytes()) {
-            return Err(invalid(format!("unknown CRAM region reference {name}")));
-        }
-    }
+    let (regions, _resolved) = alignment_regions(args, &header, regions)?;
     let mut writer = sam::io::Writer::new(out);
     if args.has("-header") {
         writer.write_header(&header)?;
@@ -182,11 +192,9 @@ impl<'a, 'b> VariantOutput<'a, 'b> {
             line: Vec::new(),
             out,
         };
-        if result.mode.is_some() {
-            vcf::io::Writer::new(&mut result.line).write_header(header)?;
-            args.configured_reader(result.line.as_slice(), Format::Vcf)?
-                .visit_views(|_| Ok(()))?;
-        }
+        vcf::io::Writer::new(&mut result.line).write_header(header)?;
+        args.configured_reader(result.line.as_slice(), Format::Vcf)?
+            .visit_views(|_| Ok(()))?;
         if args.has("-header") {
             vcf::io::Writer::new(&mut *result.out).write_header(header)?;
         }
@@ -239,17 +247,22 @@ fn variants(
             .build_from_path(path)
             .map_err(|e| invalid(format!("cannot open indexed BCF {path}: {e}")))?;
         let header = reader.read_header()?;
+        let declared = header
+            .contigs()
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.length().map(|length| length as u64)));
+        let (regions, _resolved) = resolve_regions(args, regions, declared)?;
         let mut writer = VariantOutput::new(args, &header, out)?;
         if variant_requires_scan(&writer.version) || header.infos().contains_key("SVLEN") {
             for record in reader.records() {
-                writer.write(&record?, regions, None)?;
+                writer.write(&record?, &regions, None)?;
             }
         } else {
-            for (name, spans) in regions {
+            for (name, spans) in &regions {
                 for batch in batches(spans) {
                     let query = reader.query(&header, &batch.extent(name)?)?;
                     for record in query.records() {
-                        writer.write(&record?, regions, Some(&batch))?;
+                        writer.write(&record?, &regions, Some(&batch))?;
                     }
                 }
             }
@@ -259,17 +272,38 @@ fn variants(
             .build_from_path(path)
             .map_err(|e| invalid(format!("cannot open indexed VCF {path}: {e}")))?;
         let header = reader.read_header()?;
+        let declared = header
+            .contigs()
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.length().map(|length| length as u64)));
+        let fallback;
+        let (regions, _resolved) = if header.contigs().is_empty()
+            && let Some(index) = reader.index().header()
+        {
+            fallback = index
+                .reference_sequence_names()
+                .iter()
+                .map(|name| {
+                    std::str::from_utf8(name.as_ref())
+                        .map(|name| (name, None))
+                        .map_err(|_| invalid("invalid VCF index reference name"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            resolve_regions(args, regions, fallback)?
+        } else {
+            resolve_regions(args, regions, declared)?
+        };
         let mut writer = VariantOutput::new(args, &header, out)?;
         if variant_requires_scan(&writer.version) || header.infos().contains_key("SVLEN") {
             for record in reader.records() {
-                writer.write(&record?, regions, None)?;
+                writer.write(&record?, &regions, None)?;
             }
         } else {
-            for (name, spans) in regions {
+            for (name, spans) in &regions {
                 for batch in batches(spans) {
                     let query = reader.query(&header, &batch.extent(name)?)?;
                     for record in query.records() {
-                        writer.write(&record?, regions, Some(&batch))?;
+                        writer.write(&record?, &regions, Some(&batch))?;
                     }
                 }
             }

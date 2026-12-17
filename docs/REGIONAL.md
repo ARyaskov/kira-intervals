@@ -45,6 +45,15 @@ base of a deletion or extending the reference footprint of an insertion.
 Native mode still opens the input index. A KINT built with the desired
 projection supports queries directly against the projected geometry.
 
+For BAM, CRAM, VCF and BCF, apply `--aliases` to both the requested
+names and the source dictionary. The query sent to the decoder uses the
+original source name. Multiple aliases for the same requested sequence
+are merged, and ambiguous source dictionaries or windows outside a known
+reference length are rejected. Raw SAM and VCF output retains source names.
+BED projection uses canonical names. External BAM and CRAM use a header
+probe for the same checks. An external compressed VCF read without the
+compression feature requires the installed bgzip command.
+
 With the `alignment` feature, indexed, endpoint, and sorted
 `intersect` plans decode BAM and CRAM natively. They read CIGAR geometry
 from the binary records and serialize SAM fields only when the result

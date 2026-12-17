@@ -194,6 +194,70 @@ fn write_projected_variant(
 
 type Regions = BTreeMap<String, Vec<Interval>>;
 
+fn resolve_regions<'a>(
+    args: &Args,
+    regions: &Regions,
+    source_names: impl IntoIterator<Item = (&'a str, Option<u64>)>,
+) -> Result<(Regions, Reservation), Error> {
+    let mut names = HashMap::new();
+    let mut metadata = args.memory().empty(Class::Index);
+    for (name, length) in source_names {
+        let key = args.references.canonical(name);
+        metadata.grow(96)?;
+        if names.insert(key, (name, length)).is_some() {
+            return Err(invalid(format!("ambiguous indexed reference {key:?}")));
+        }
+    }
+    let mut resolved = Regions::new();
+    let mut held = args.memory().empty(Class::Active);
+    for (name, spans) in regions {
+        let key = args.references.canonical(name);
+        let (source, length) = if names.is_empty() {
+            (name.as_str(), None)
+        } else {
+            names
+                .get(key)
+                .copied()
+                .ok_or_else(|| invalid(format!("unknown indexed reference {name:?}")))?
+        };
+        if !resolved.contains_key(source) {
+            held.grow(704 + source.len())?;
+        }
+        held.grow(spans.len().saturating_mul(2 * size_of::<Interval>()))?;
+        let target = resolved.entry(source.to_owned()).or_default();
+        for &span in spans {
+            validate_region(source, span.start(), span.end())?;
+            if length.is_some_and(|limit| span.end() > limit) {
+                return Err(invalid(format!(
+                    "indexed region exceeds reference length for {source:?}"
+                )));
+            }
+            target.push(span);
+        }
+    }
+    merge_regions(&mut resolved);
+    Ok((resolved, held))
+}
+
+fn merge_regions(regions: &mut Regions) {
+    for spans in regions.values_mut() {
+        let mut count = 0;
+        spans.sort_unstable();
+        for index in 0..spans.len() {
+            let current = spans[index];
+            if count != 0 && current.start() <= spans[count - 1].end() {
+                let last = spans[count - 1];
+                spans[count - 1] = Interval::new(last.start(), last.end().max(current.end()))
+                    .expect("merged valid regions");
+            } else {
+                spans[count] = current;
+                count += 1;
+            }
+        }
+        spans.truncate(count);
+    }
+}
+
 fn validate_region(name: &str, start: u64, end: u64) -> Result<Interval, Error> {
     if name.is_empty()
         || name.starts_with('-')
@@ -208,16 +272,16 @@ fn validate_region(name: &str, start: u64, end: u64) -> Result<Interval, Error> 
     Interval::new(start, end)
 }
 
-fn read_regions(args: &Args) -> Result<Regions, Error> {
+fn read_regions(args: &Args) -> Result<(Regions, Reservation), Error> {
     args.one_of(&["--region", "--regions"])?;
     let coordinates = args.require("--coordinates")?;
     let mut grouped = Regions::new();
+    let mut held = args.memory().empty(Class::Active);
     if let Some(path) = args.get("--regions") {
         if coordinates != "bed" {
             return Err(invalid("--regions requires --coordinates bed"));
         }
         check_stdin([args.require("-i")?, path])?;
-        let mut capacity = args.budget.remaining;
         let input = IntervalReader::new(open_text(path, args.buffer()?)?, Format::Bed)?
             .with_max_line(
                 args.budget
@@ -227,26 +291,13 @@ fn read_regions(args: &Args) -> Result<Regions, Error> {
         for row in records(input) {
             let row = row?;
             let span = validate_region(&row.contig, row.interval.start(), row.interval.end())?;
-            capacity = capacity
-                .checked_sub(size_of::<Interval>() * 2 + row.contig.len() + 96)
-                .ok_or_else(|| invalid("region list exceeds --memory-limit"))?;
+            if !grouped.contains_key(&row.contig) {
+                held.grow(704 + row.contig.len())?;
+            }
+            held.grow(size_of::<Interval>() * 2)?;
             grouped.entry(row.contig).or_default().push(span);
         }
-        for spans in grouped.values_mut() {
-            let mut count = 0;
-            spans.sort_unstable();
-            for index in 0..spans.len() {
-                let current = spans[index];
-                if count != 0 && current.start() <= spans[count - 1].end() {
-                    let last = spans[count - 1];
-                    spans[count - 1] = Interval::new(last.start(), last.end().max(current.end()))?;
-                } else {
-                    spans[count] = current;
-                    count += 1;
-                }
-            }
-            spans.truncate(count);
-        }
+        merge_regions(&mut grouped);
     } else {
         let (name, span) = parse_region(args.require("--region")?)?;
         let start = match coordinates {
@@ -257,6 +308,7 @@ fn read_regions(args: &Args) -> Result<Regions, Error> {
                 .ok_or_else(|| invalid("HTS positions start at one"))?,
             _ => return Err(invalid("--coordinates must be bed or hts")),
         };
+        held.grow(704 + name.len() + size_of::<Interval>())?;
         grouped.insert(
             name.to_owned(),
             vec![validate_region(name, start, span.end())?],
@@ -265,7 +317,7 @@ fn read_regions(args: &Args) -> Result<Regions, Error> {
     if grouped.is_empty() {
         return Err(invalid("region list contains no nonempty intervals"));
     }
-    Ok(grouped)
+    Ok((grouped, held))
 }
 
 pub(super) fn fetch(args: &Args, out: Output<'_>) -> Result<(), Error> {
@@ -295,7 +347,7 @@ pub(super) fn fetch(args: &Args, out: Output<'_>) -> Result<(), Error> {
     if args.has("--project") && args.has("-header") {
         return Err(invalid("--project and -header cannot be combined"));
     }
-    let regions = read_regions(args)?;
+    let (regions, _held) = read_regions(args)?;
     let batch = args.has("--regions");
     let explicit_native = backend == "native";
     if explicit_native || (backend == "auto" && (batch || args.has("--project"))) {
@@ -309,7 +361,17 @@ pub(super) fn fetch(args: &Args, out: Output<'_>) -> Result<(), Error> {
             ));
         }
     }
-    if variant && external_variant_requires_scan(args, path, &kind)? {
+    let ((regions, _resolved), scan) = if variant || alignment {
+        external_metadata(args, path, &kind, &regions)?
+    } else {
+        if args.references.has_aliases() || args.has("--assembly") {
+            return Err(invalid(
+                "indexed reference validation requires an HTS source dictionary",
+            ));
+        }
+        ((regions, args.memory().empty(Class::Active)), false)
+    };
+    if scan {
         return scan_external_variants(args, path, &kind, &regions, out);
     }
     if batch || args.has("--project") {
@@ -330,38 +392,128 @@ pub(super) fn fetch(args: &Args, out: Output<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn external_variant_requires_scan(args: &Args, path: &str, kind: &str) -> Result<bool, Error> {
+fn external_vcf_text(args: &Args, path: &str) -> Result<Box<dyn BufRead>, Error> {
+    #[cfg(not(feature = "compression"))]
+    if [".gz", ".bgz", ".bgzf"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+    {
+        let path = Path::new(path).canonicalize()?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| invalid("invalid indexed track path"))?;
+        let options = ["-d", "-c", path].map(str::to_owned);
+        return spawn("bgzip", &options, args.buffer()?);
+    }
+    open_text(path, args.buffer()?)
+}
+
+fn external_metadata(
+    args: &Args,
+    path: &str,
+    kind: &str,
+    regions: &Regions,
+) -> Result<((Regions, Reservation), bool), Error> {
     let mut source = if kind == "vcf" {
-        open_text(path, args.buffer()?)?
+        external_vcf_text(args, path)?
     } else {
         let path = Path::new(path).canonicalize()?;
-        let path = path.to_str().ok_or_else(|| invalid("invalid BCF path"))?;
-        let options = ["view", "--no-version", "-h", path].map(str::to_owned);
-        spawn("bcftools", &options, args.buffer()?)?
+        let path = path
+            .to_str()
+            .ok_or_else(|| invalid("invalid indexed track path"))?;
+        if kind == "bcf" {
+            let options = ["view", "--no-version", "-h", path].map(str::to_owned);
+            spawn("bcftools", &options, args.buffer()?)?
+        } else {
+            let mut options = ["view", "--no-PG", "-H"].map(str::to_owned).to_vec();
+            if let Some(reference) = args.get("--reference") {
+                options.extend(["-T".into(), reference.into()]);
+            }
+            options.push(path.into());
+            spawn("samtools", &options, args.buffer()?)?
+        }
     };
-    let mut line = String::new();
     let limit = args
         .budget
         .remaining
         .min(kira_intervals::formats::DEFAULT_MAX_LINE);
+    let format = decoded_format(kind).unwrap_or(Format::Vcf);
+    let mut line = String::new();
+    let mut names = Vec::new();
+    let mut memory = args.memory().empty(Class::Index);
+    let mut scan = false;
     loop {
         use std::io::Read as _;
         line.clear();
         let size = (&mut *source).take(limit as u64 + 1).read_line(&mut line)?;
         if size > limit {
-            return Err(invalid("variant line exceeds maximum line size"));
+            return Err(invalid("indexed header line exceeds maximum line size"));
         }
-        if !line.starts_with("##") {
-            return Ok(false);
+        if size == 0 {
+            break;
         }
-        if line
-            .strip_prefix("##fileformat=")
-            .is_some_and(|value| variant_requires_scan(value.trim_end()))
-            || line.starts_with("##INFO=<ID=SVLEN,")
-        {
-            return Ok(true);
+        let line = line.trim_end_matches(['\r', '\n']);
+        let fields = if format == Format::Sam {
+            line.strip_prefix("@SQ\t").map(|text| {
+                let value = |key| text.split('\t').find_map(|field| field.strip_prefix(key));
+                (value("SN:"), value("LN:"))
+            })
+        } else {
+            scan |= line
+                .strip_prefix("##fileformat=")
+                .is_some_and(variant_requires_scan)
+                || line.starts_with("##INFO=<ID=SVLEN,");
+            line.strip_prefix("##contig=<")
+                .and_then(|text| text.strip_suffix('>'))
+                .map(|text| {
+                    let value = |key| {
+                        text.split(',')
+                            .find_map(|field| field.trim().strip_prefix(key))
+                    };
+                    (value("ID="), value("length="))
+                })
+        };
+        if let Some((name, length)) = fields {
+            let name = name.ok_or_else(|| invalid("indexed header requires a reference name"))?;
+            let length = length
+                .map(str::parse::<u64>)
+                .transpose()
+                .map_err(|_| invalid("invalid indexed reference length"))?;
+            let mut header_line = line.as_bytes().chain(&b"\n"[..]);
+            args.configured_reader(&mut header_line, format)?
+                .visit_views(|_| Ok(()))?;
+            memory.grow(144 + name.len())?;
+            names.push((name.to_owned(), length));
+        }
+        if kind == "vcf" && line.starts_with("#CHROM") {
+            break;
         }
     }
+    if kind == "vcf" && names.is_empty() && args.references.has_aliases() {
+        let path = Path::new(path).canonicalize()?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| invalid("invalid indexed track path"))?;
+        let options = ["-l", path].map(str::to_owned);
+        let mut reader = spawn("tabix", &options, args.buffer()?)?;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let name = line.trim_end_matches(['\r', '\n']);
+            memory.grow(144 + name.len())?;
+            names.push((name.to_owned(), None));
+        }
+    }
+    Ok((
+        resolve_regions(
+            args,
+            regions,
+            names.iter().map(|(name, length)| (name.as_str(), *length)),
+        )?,
+        scan,
+    ))
 }
 
 fn scan_external_variants(
@@ -372,7 +524,7 @@ fn scan_external_variants(
     out: Output<'_>,
 ) -> Result<(), Error> {
     let source = if kind == "vcf" {
-        open_text(path, args.buffer()?)?
+        external_vcf_text(args, path)?
     } else {
         reader(path, kind, args, None, true)?.0
     };

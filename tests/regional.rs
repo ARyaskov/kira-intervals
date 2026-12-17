@@ -461,3 +461,56 @@ fn modern_variant_queries_use_shared_record_geometry() {
         }
     }
 }
+
+#[test]
+fn regional_aliases_resolve_to_source_names_before_querying() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    input(dir);
+    let native_index = noodles_bam::fs::index(dir.join("data.bam")).unwrap();
+    let noodles_bam::Index::Bai(index) = native_index else {
+        panic!("expected BAI for a short reference");
+    };
+    noodles_bam::bai::fs::write(dir.join("data.bam.bai"), &index).unwrap();
+    let crai = noodles_cram::fs::index(dir.join("data.cram")).unwrap();
+    noodles_cram::crai::fs::write(dir.join("data.cram.crai"), &crai).unwrap();
+    fs::write(dir.join("aliases"), "c\tchr1\none\tchr1\n").unwrap();
+    fs::write(dir.join("alias.bed"), "chr1\t0\t1\none\t0\t2\n").unwrap();
+    for path in ["data.bam", "data.cram"] {
+        for backend in ["native", "external"] {
+            if backend == "external" && !command_available("samtools") {
+                assert!(std::env::var_os("KIRA_REQUIRE_HTS_TEST_TOOLS").is_none());
+                continue;
+            }
+            let args = [
+                "fetch",
+                "-i",
+                path,
+                "--coordinates",
+                "bed",
+                "--reference",
+                "ref.fa",
+                "--aliases",
+                "aliases",
+                "--fetch-backend",
+                backend,
+            ];
+            let batch = success(cli(dir, &[&args[..], &["--regions", "alias.bed"]].concat()));
+            assert!(batch.starts_with(b"spliced\t0\tc\t"));
+            assert_eq!(batch.split(|&byte| byte == b'\n').count(), 2);
+            assert_eq!(
+                success(cli(dir, &[&args[..], &["--region", "chr1:0-2"]].concat())),
+                batch
+            );
+            for (query, error) in [
+                ("chr1:39999-40001", "reference length"),
+                ("chr2:0-2", "unknown indexed reference"),
+            ] {
+                let out = cli(dir, &[&args[..], &["--region", query, "-header"]].concat());
+                assert!(!out.status.success());
+                assert!(out.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&out.stderr).contains(error));
+            }
+        }
+    }
+}
