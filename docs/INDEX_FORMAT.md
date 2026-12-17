@@ -158,9 +158,10 @@ layout through IndexBuilder::with_endpoints. Readers still accept v1 and v2.
 Between records and text, each contig of N records has N sorted starts
 followed by N sorted ends (little-endian u64). Both arrays exclude empty
 intervals and use u64::MAX padding. The arrays cost 16 bytes per record.
-Opening verifies these arrays against the actual records using a scratch
-vector up to eight bytes per record of the largest contig and a sort of
-its ends. An unfiltered count then uses two binary searches. For one-off
+Opening verifies these arrays against the actual records. For contigs whose
+record ends are out of order, verification sorts the nonempty record ends
+using up to eight bytes per record of scratch. An unfiltered count uses two
+binary searches. For one-off
 or space-sensitive workloads the compact layout avoids this extra work.
 
 ## Version 4 projection metadata
@@ -204,3 +205,60 @@ Versions 1 through 3 report an unknown projection. Their stored intervals
 remain queryable. Rebuild from the original source when verification of a
 VCF mode or TSV mapping is needed. Byte-level source verification alone
 cannot distinguish different projections of the same file.
+
+## Opening cost and sectioned containers
+
+The default reader validates the entire index, including its checksum,
+directory, geometry, endpoint arrays, and every payload. If the ends of the
+nonempty records are already sorted, it validates the endpoint arrays in one
+pass with no endpoint scratch allocation. Otherwise it sorts just the ends of
+the nonempty records of each contig. A buffered-open limit includes the
+snapshot and this temporary array. It limits these managed allocations and
+does not represent process RSS.
+
+Keep a validated `PersistentIndex` in memory for repeated queries. The CLI
+`batch` command uses the same checked snapshot for all manifest rows. For a
+regional lookup into a multi-contig index, explicitly opt in to a sectioned
+container.
+
+```sh
+kira-intervals index -i variants.vcf --output variants.ksec --sectioned
+kira-intervals query --index variants.ksec --region chr21:0-1000000 --sectioned
+kira-intervals inspect --index variants.ksec --sectioned
+```
+
+A sectioned query verifies the directory and shared metadata at open, then
+validates the entire block for the requested contig before producing hits.
+Unrelated blocks are neither loaded nor checked by a query. Sectioned inspect
+validates every block sequentially. A reusable library session is available
+through `SectionedIndex::open_with_limit` and `load`. The loaded
+`PersistentIndex` can serve subsequent queries of that contig. The session
+limit includes the directory, shared metadata, and each newly loaded block and
+its validation scratch. Callers retaining multiple loaded blocks must account
+for them separately.
+
+The block size depends on the number of records on a contig. A regional
+query still reads the entire selected contig. Section containers use a
+separate magic value, so older readers reject them. Use a regular KINT for
+indexed joins or batch manifests.
+
+### Section container encoding
+
+All integers are little-endian. The 32-byte header starts with magic
+`4b 53 45 43 0d 0a 1a 0a`, followed by a u64 directory offset, u64 directory
+entry count, u32 directory CRC-32 and four zero bytes. The directory CRC covers
+the first 24 bytes of the header followed by the directory through EOF.
+
+Individual KINT blocks partition the bytes between the header and directory.
+The first is an ordinary KINT with zero records containing the shared
+provenance and projection metadata. Subsequent blocks contain the records
+of one contig each, ordered by contig name. Metadata such as aliases and
+reference lengths is stored once in the first block. A record block retains
+its source format and field count. The shared schema identifies the format.
+
+Each directory entry consists of a u64 offset, u64 length, u64 record count,
+u32 embedded KINT file CRC-32, u32 name byte count and UTF-8 name. Only the
+first entry has an empty name. A query checks that the chosen block checksum,
+identity and record count agree with the directory and validates all content
+using the ordinary KINT reader. CRC-32 detects accidental corruption. Keep the
+container immutable during a session.

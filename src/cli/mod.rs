@@ -12,6 +12,7 @@ mod reference;
 mod tracks_io;
 use kira_intervals::reference::ReferenceDictionary;
 use reference::IndexKeys;
+mod sectioned;
 mod sequence;
 mod sort;
 mod transforms;
@@ -120,9 +121,13 @@ fn schema(command: &str) -> Option<Schema> {
             "-split -s -S -r -D -F -p --bedtools --primary-only --exclude-secondary --exclude-supplementary",
             "-bams",
         ),
-        "index" => ("-i --input --output --assembly", "--compact", ""),
-        "query" => ("--index --region", "--bed", ""),
-        "inspect" => ("--index --verify-source", "", ""),
+        "index" => (
+            "-i --input --output --assembly",
+            "--compact --sectioned",
+            "",
+        ),
+        "query" => ("--index --region", "--bed --sectioned", ""),
+        "inspect" => ("--index --verify-source", "--sectioned", ""),
         "validate" | "stats" => ("-i --input", "", ""),
         "convert" => ("-i --input --to --ends", "-split", ""),
         _ => return None,
@@ -688,6 +693,7 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
         }
         "sort" => sort::run(args, out),
         "index" => {
+            args.one_of(&["--compact", "--sectioned"])?;
             let input = args.input()?;
             let output = args.require("--output")?;
             if Path::new(input) == Path::new(output)
@@ -714,9 +720,16 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             if let Some(assembly) = &assembly {
                 builder = builder.with_assembly(assembly);
             }
-            builder.build(output, &records)
+            if args.has("--sectioned") {
+                builder.build_sectioned(output, &records)
+            } else {
+                builder.build(output, &records)
+            }
         }
         "query" | "inspect" => {
+            if args.has("--sectioned") {
+                return sectioned::read(command, args, out);
+            }
             let index =
                 PersistentIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
             args.budget

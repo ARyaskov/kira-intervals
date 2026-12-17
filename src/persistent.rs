@@ -1,7 +1,7 @@
 //! Portable interval indexes with buffered snapshots or borrowed file mappings.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -17,6 +17,8 @@ use crate::{
     reference::ReferenceDictionary,
 };
 pub use projection::Projection;
+mod sections;
+pub use sections::SectionedIndex;
 
 const VERSION_WITH_PROJECTION: u16 = 4;
 const MAGIC: &[u8; 8] = b"KINT\r\n\x1a\n";
@@ -126,11 +128,22 @@ impl<'a> IndexBuilder<'a> {
     /// The parent directory must be trusted. The write uses O(records + contigs)
     /// scratch space and streams the original UTF-8 payloads to disk.
     pub fn build(&self, path: impl AsRef<Path>, records: &[Record]) -> Result<(), Error> {
+        atomic_write(path.as_ref(), |writer| {
+            self.write_index(writer, records.iter()).map(|_| ())
+        })
+    }
+
+    fn write_index<'r>(
+        &self,
+        writer: &mut (impl Write + Seek),
+        records: impl ExactSizeIterator<Item = &'r Record>,
+    ) -> Result<u32, Error> {
+        let base = writer.stream_position()?;
         let mut sorted = Vec::new();
         sorted
             .try_reserve_exact(records.len())
             .map_err(|_| invalid("could not allocate the record sort order"))?;
-        sorted.extend(records.iter().enumerate());
+        sorted.extend(records.enumerate());
         sorted.sort_unstable_by(|(left_id, left), (right_id, right)| {
             (&left.contig, left.interval.start(), left_id).cmp(&(
                 &right.contig,
@@ -221,84 +234,94 @@ impl<'a> IndexBuilder<'a> {
             header[100..104].copy_from_slice(&width.to_le_bytes());
         }
 
-        let path = path.as_ref();
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temporary = NamedTempFile::new_in(parent)?;
-        {
-            let mut writer = BufWriter::new(temporary.as_file_mut());
-            writer.write_all(&header[..header_size])?;
-            let mut checked = ChecksummedWriter {
-                writer: &mut writer,
-                hasher: Hasher::new(),
-            };
-            checked.hasher.update(&header[..CHECKSUM_OFFSET]);
-            checked.hasher.update(&header[HEADER_SIZE..header_size]);
-            let mut text_offset = self.assembly.len() + self.source.len();
-            for (name, range) in &groups {
-                let mut row = [0; DIRECTORY_ROW_SIZE];
-                put(&mut row, 0, text_offset);
-                put(&mut row, 8, name.len());
-                put(&mut row, 16, range.start);
-                put(&mut row, 24, range.len());
-                checked.write(&row)?;
-                text_offset += name.len();
-            }
-            for ((_, record), max_end) in sorted.iter().zip(maxima) {
-                let mut row = [0; RECORD_ROW_SIZE];
-                row[0..8].copy_from_slice(&record.interval.start().to_le_bytes());
-                row[8..16].copy_from_slice(&record.interval.end().to_le_bytes());
-                row[16..24].copy_from_slice(&max_end.to_le_bytes());
-                put(&mut row, 24, text_offset);
-                row[32..36].copy_from_slice(&(record.payload.len() as u32).to_le_bytes());
-                row[36] = encode_strand(record.strand);
-                checked.write(&row)?;
-                text_offset += record.payload.len();
-            }
-            if self.endpoints {
-                let mut ends = Vec::new();
-                for (_, range) in &groups {
-                    ends.clear();
-                    ends.try_reserve_exact(range.len())
-                        .map_err(|_| invalid("could not allocate sorted ends"))?;
-                    for (_, record) in &sorted[range.clone()] {
-                        if !record.interval.is_empty() {
-                            checked.write(&record.interval.start().to_le_bytes())?;
-                            ends.push(record.interval.end());
-                        }
-                    }
-                    let padding = range.len() - ends.len();
-                    for _ in 0..padding {
-                        checked.write(&u64::MAX.to_le_bytes())?;
-                    }
-                    ends.sort_unstable();
-                    for end in &ends {
-                        checked.write(&end.to_le_bytes())?;
-                    }
-                    for _ in 0..padding {
-                        checked.write(&u64::MAX.to_le_bytes())?;
+        writer.write_all(&header[..header_size])?;
+        let mut checked = ChecksummedWriter {
+            writer,
+            hasher: Hasher::new(),
+        };
+        checked.hasher.update(&header[..CHECKSUM_OFFSET]);
+        checked.hasher.update(&header[HEADER_SIZE..header_size]);
+        let mut text_offset = self.assembly.len() + self.source.len();
+        for (name, range) in &groups {
+            let mut row = [0; DIRECTORY_ROW_SIZE];
+            put(&mut row, 0, text_offset);
+            put(&mut row, 8, name.len());
+            put(&mut row, 16, range.start);
+            put(&mut row, 24, range.len());
+            checked.write(&row)?;
+            text_offset += name.len();
+        }
+        for ((_, record), max_end) in sorted.iter().zip(maxima) {
+            let mut row = [0; RECORD_ROW_SIZE];
+            row[0..8].copy_from_slice(&record.interval.start().to_le_bytes());
+            row[8..16].copy_from_slice(&record.interval.end().to_le_bytes());
+            row[16..24].copy_from_slice(&max_end.to_le_bytes());
+            put(&mut row, 24, text_offset);
+            row[32..36].copy_from_slice(&(record.payload.len() as u32).to_le_bytes());
+            row[36] = encode_strand(record.strand);
+            checked.write(&row)?;
+            text_offset += record.payload.len();
+        }
+        if self.endpoints {
+            let mut ends = Vec::new();
+            for (_, range) in &groups {
+                ends.clear();
+                ends.try_reserve_exact(range.len())
+                    .map_err(|_| invalid("could not allocate sorted ends"))?;
+                for (_, record) in &sorted[range.clone()] {
+                    if !record.interval.is_empty() {
+                        checked.write(&record.interval.start().to_le_bytes())?;
+                        ends.push(record.interval.end());
                     }
                 }
+                let padding = range.len() - ends.len();
+                for _ in 0..padding {
+                    checked.write(&u64::MAX.to_le_bytes())?;
+                }
+                ends.sort_unstable();
+                for end in &ends {
+                    checked.write(&end.to_le_bytes())?;
+                }
+                for _ in 0..padding {
+                    checked.write(&u64::MAX.to_le_bytes())?;
+                }
             }
-            checked.write(self.assembly.as_bytes())?;
-            checked.write(self.source.as_bytes())?;
-            for (name, _) in groups {
-                checked.write(name.as_bytes())?;
-            }
-            for (_, record) in sorted {
-                checked.write(record.payload.as_bytes())?;
-            }
-            let checksum = checked.hasher.finalize();
-            writer.seek(SeekFrom::Start(CHECKSUM_OFFSET as u64))?;
-            writer.write_all(&checksum.to_le_bytes())?;
-            writer.flush()?;
         }
-        temporary.as_file().sync_all()?;
-        temporary.persist(path).map_err(|error| error.error)?;
-        Ok(())
+        checked.write(self.assembly.as_bytes())?;
+        checked.write(self.source.as_bytes())?;
+        for (name, _) in groups {
+            checked.write(name.as_bytes())?;
+        }
+        for (_, record) in sorted {
+            checked.write(record.payload.as_bytes())?;
+        }
+        let checksum = checked.hasher.finalize();
+        let end = writer.stream_position()?;
+        writer.seek(SeekFrom::Start(base + CHECKSUM_OFFSET as u64))?;
+        writer.write_all(&checksum.to_le_bytes())?;
+        writer.seek(SeekFrom::Start(end))?;
+        Ok(checksum)
     }
+}
+
+fn atomic_write<T>(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&mut File>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    let result = {
+        let mut writer = BufWriter::new(temporary.as_file_mut());
+        let result = write(&mut writer)?;
+        writer.flush()?;
+        result
+    };
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(result)
 }
 
 struct ChecksummedWriter<'a, W> {
@@ -519,12 +542,12 @@ impl PersistentIndex {
 
     /// Validates a complete index already resident in memory.
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, Error> {
-        Self::validate(Storage::Buffered(data))
+        Self::validate(Storage::Buffered(data), usize::MAX)
     }
 
     /// Opens a buffered snapshot with a caller-defined byte limit.
     pub fn open_with_limit(path: impl AsRef<Path>, max_bytes: usize) -> Result<Self, Error> {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let size = file_size(&file)?;
         if size > max_bytes {
             return Err(invalid("file exceeds the buffered-open memory limit"));
@@ -533,12 +556,11 @@ impl PersistentIndex {
         data.try_reserve_exact(size)
             .map_err(|_| invalid("could not allocate a buffered index of the declared size"))?;
         // Limit the read even if somebody appends to the file after metadata().
-        let mut reader = BufReader::new(file);
-        (&mut reader).take(size as u64).read_to_end(&mut data)?;
-        if data.len() != size || reader.read(&mut [0])? != 0 {
+        (&mut file).take(size as u64).read_to_end(&mut data)?;
+        if data.len() != size || file.read(&mut [0])? != 0 {
             return Err(invalid("file size changed during buffered open"));
         }
-        Self::from_bytes(data)
+        Self::validate(Storage::Buffered(data), max_bytes - size)
     }
 
     /// Opens a validated file mapping without copying index data into the heap.
@@ -555,7 +577,7 @@ impl PersistentIndex {
         file_size(&file)?;
         // SAFETY: The caller guarantees the mapped file object remains immutable.
         let mapping = unsafe { Mmap::map(&file)? };
-        Self::validate(Storage::Mapped(mapping))
+        Self::validate(Storage::Mapped(mapping), usize::MAX)
     }
 
     /// Bytes in the validated snapshot, including directory and payloads.
@@ -697,7 +719,7 @@ impl PersistentIndex {
         self.overlapping(contig, interval).next().is_some()
     }
 
-    fn validate(storage: Storage) -> Result<Self, Error> {
+    fn validate(storage: Storage, scratch_limit: usize) -> Result<Self, Error> {
         let bytes = storage.as_ref();
         if bytes.len() < HEADER_SIZE || &bytes[..8] != MAGIC {
             return Err(invalid("bad magic or truncated header"));
@@ -788,11 +810,11 @@ impl PersistentIndex {
             fingerprint,
             schema,
         };
-        index.validate_content()?;
+        index.validate_content(scratch_limit)?;
         Ok(index)
     }
 
-    fn validate_content(&self) -> Result<(), Error> {
+    fn validate_content(&self, scratch_limit: usize) -> Result<(), Error> {
         let mut text_offset = 0;
         let mut width = None;
         self.validate_text(&mut text_offset, self.assembly_len)?;
@@ -850,7 +872,7 @@ impl PersistentIndex {
                 }
             }
             if self.layout.endpoints.is_some() {
-                self.validate_endpoints(range.clone(), &mut ends)?;
+                self.validate_endpoints(range.clone(), &mut ends, scratch_limit)?;
             }
             self.validate_maxima(range)?;
         }
@@ -865,37 +887,60 @@ impl PersistentIndex {
         Ok(())
     }
 
-    fn validate_endpoints(&self, range: Range<usize>, ends: &mut Vec<u64>) -> Result<(), Error> {
+    fn validate_endpoints(
+        &self,
+        range: Range<usize>,
+        scratch: &mut Vec<u64>,
+        scratch_limit: usize,
+    ) -> Result<(), Error> {
         let (starts_bytes, ends_bytes) = self.endpoint_bytes(range.clone());
-        let mut starts = starts_bytes.as_chunks::<8>().0.iter();
-        ends.clear();
-        ends.try_reserve_exact(range.len())
-            .map_err(|_| invalid("could not allocate endpoint validation scratch space"))?;
-        for id in range {
+        let mut starts = endpoint_values(starts_bytes);
+        let mut ends = endpoint_values(ends_bytes);
+        // When record ends already agree in order, validate both arrays in
+        // one pass without allocating. Otherwise count the real endpoints
+        // before reserving exactly the required sort space.
+        let mut matches_in_order = true;
+        let mut previous_end = 0;
+        let mut count = 0;
+        for id in range.clone() {
             let record = self.record_row(id);
             let start = read_u64(record, 0);
             let end = read_u64(record, 8);
             if start != end {
-                if starts.next().map(|bytes| read_u64(bytes, 0)) != Some(start) {
+                if starts.next() != Some(start) {
                     return Err(invalid("sorted start does not match indexed records"));
                 }
-                ends.push(end);
+                matches_in_order &= ends.next() == Some(end) && previous_end <= end;
+                previous_end = end;
+                count += 1;
             }
         }
-        if starts.any(|bytes| read_u64(bytes, 0) != u64::MAX) {
-            return Err(invalid("invalid start endpoint padding"));
+        if starts.any(|start| start != u64::MAX) || ends.any(|end| end != u64::MAX) {
+            return Err(invalid("invalid endpoint padding"));
         }
-        ends.sort_unstable();
-        if !ends_bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|bytes| read_u64(bytes, 0))
-            .eq(ends
-                .iter()
-                .copied()
-                .chain(std::iter::repeat(u64::MAX))
-                .take(ends_bytes.len() / 8))
+        if matches_in_order {
+            return Ok(());
+        }
+        if multiply(count, 8)? > scratch_limit {
+            return Err(invalid(
+                "endpoint validation scratch exceeds the buffered-open memory limit",
+            ));
+        }
+        scratch.clear();
+        scratch
+            .try_reserve_exact(count)
+            .map_err(|_| invalid("could not allocate endpoint validation scratch space"))?;
+        for id in range {
+            let row = self.record_row(id);
+            let end = read_u64(row, 8);
+            if read_u64(row, 0) != end {
+                scratch.push(end);
+            }
+        }
+        scratch.sort_unstable();
+        if !endpoint_values(ends_bytes)
+            .take(count)
+            .eq(scratch.iter().copied())
         {
             return Err(invalid("sorted ends do not match indexed records"));
         }
@@ -979,6 +1024,14 @@ impl PersistentIndex {
         }
         None
     }
+}
+
+fn endpoint_values(bytes: &[u8]) -> impl Iterator<Item = u64> {
+    bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| u64::from_le_bytes(*chunk))
 }
 
 fn partition_endpoints(bytes: &[u8], predicate: impl Fn(u64) -> bool) -> usize {
