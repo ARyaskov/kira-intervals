@@ -453,6 +453,7 @@ fn external_metadata(
             break;
         }
         let line = line.trim_end_matches(['\r', '\n']);
+        let contig;
         let fields = if format == Format::Sam {
             line.strip_prefix("@SQ\t").map(|text| {
                 let value = |key| text.split('\t').find_map(|field| field.strip_prefix(key));
@@ -462,16 +463,12 @@ fn external_metadata(
             scan |= line
                 .strip_prefix("##fileformat=")
                 .is_some_and(variant_requires_scan)
-                || line.starts_with("##INFO=<ID=SVLEN,");
-            line.strip_prefix("##contig=<")
-                .and_then(|text| text.strip_suffix('>'))
-                .map(|text| {
-                    let value = |key| {
-                        text.split(',')
-                            .find_map(|field| field.trim().strip_prefix(key))
-                    };
-                    (value("ID="), value("length="))
-                })
+                || kira_intervals::reference::vcf_header_fields(line, "INFO")?
+                    .is_some_and(|fields| fields.get("ID") == Some(&"SVLEN"));
+            contig = kira_intervals::reference::vcf_header_fields(line, "contig")?;
+            contig
+                .as_ref()
+                .map(|fields| (fields.get("ID").copied(), fields.get("length").copied()))
         };
         if let Some((name, length)) = fields {
             let name = name.ok_or_else(|| invalid("indexed header requires a reference name"))?;

@@ -275,38 +275,13 @@ impl ReferenceDictionary {
                 (get("SN:"), get("LN:"), get("AS:"), get("M5:"), get("TP:"))
             }
             Format::Vcf if line.starts_with("##contig=<") => {
-                let attributes = line
-                    .trim_start_matches("##contig=<")
-                    .strip_suffix('>')
-                    .ok_or_else(|| Error::Invalid("invalid VCF contig declaration".into()))?;
-                let mut quoted = false;
-                let mut escaped = false;
-                let parts = attributes
-                    .split(|ch| {
-                        if escaped {
-                            escaped = false;
-                            return false;
-                        }
-                        if ch == '\\' {
-                            escaped = true;
-                        }
-                        if ch == '"' {
-                            quoted = !quoted;
-                        }
-                        ch == ',' && !quoted
-                    })
-                    .collect::<Vec<_>>();
-                let get = |key: &str| {
-                    parts
-                        .iter()
-                        .find_map(|part| part.trim().strip_prefix(key))
-                        .map(|s| s.trim_matches('"'))
-                };
+                let fields =
+                    vcf_header_fields(line, "contig")?.expect("matched VCF contig declaration");
                 (
-                    get("ID="),
-                    get("length="),
-                    get("assembly="),
-                    get("md5="),
+                    fields.get("ID").copied(),
+                    fields.get("length").copied(),
+                    fields.get("assembly").copied(),
+                    fields.get("md5").copied(),
                     None,
                 )
             }
@@ -322,4 +297,60 @@ impl ReferenceDictionary {
         self.declare_sequence(name, length, assembly, md5, topology)?;
         Ok(Some(self.canonical(name).to_owned()))
     }
+}
+
+/// Parse a structured VCF declaration without imposing any attribute order.
+pub fn vcf_header_fields<'a>(
+    line: &'a str,
+    kind: &str,
+) -> Result<Option<HashMap<&'a str, &'a str>>, Error> {
+    let Some(line) = line
+        .strip_prefix("##")
+        .and_then(|line| line.strip_prefix(kind))
+    else {
+        return Ok(None);
+    };
+    let Some(body) = line.strip_prefix('=') else {
+        return Ok(None);
+    };
+    let invalid = || Error::Invalid(format!("invalid structured VCF {kind} declaration"));
+    let body = body
+        .strip_prefix('<')
+        .and_then(|value| value.strip_suffix('>'))
+        .ok_or_else(invalid)?;
+    let mut fields = HashMap::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for field in body.split(|ch| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        if quoted && ch == '\\' {
+            escaped = true;
+            return false;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        ch == ',' && !quoted
+    }) {
+        let (key, value) = field.split_once('=').ok_or_else(invalid)?;
+        let key = key.trim();
+        let value = value.trim();
+        let value = if let Some(quoted) = value.strip_prefix('"') {
+            quoted.strip_suffix('"').ok_or_else(invalid)?
+        } else if value.contains('"') {
+            return Err(invalid());
+        } else {
+            value
+        };
+        if key.is_empty() || fields.insert(key, value).is_some() {
+            return Err(invalid());
+        }
+    }
+    if quoted || escaped {
+        return Err(invalid());
+    }
+    Ok(Some(fields))
 }
