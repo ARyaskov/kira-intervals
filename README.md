@@ -3,7 +3,7 @@
 Genomic interval arithmetic for the command line and Rust applications. The
 library exposes interval queries, exact overlap counts, sorted streaming joins,
 sparse coverage and persistent indexes. The executable provides familiar
-BEDTools-style commands and accepts tab-separated BED, bedGraph, GFF3, GTF, VCF
+BEDTools-style commands and accepts tab-separated BED, bedGraph, GFF3, GTF, VCF,
 SAM and configurable TSV through its text reader. BEDPE is available for
 validation, statistics, endpoint conversion and paired joins. Optional KIRA alignment support adds SAM, BAM
 and reference-backed CRAM conversion and alignment counting. The sequence
@@ -20,7 +20,7 @@ prepared for publication through the release workflow.
 
 ```sh
 cargo install --path . --locked
-cargo install --path . --locked --features alignment
+cargo install --path . --locked --features alignment,bigwig
 ```
 
 ## Use
@@ -51,7 +51,21 @@ fn example(index: &EndpointIndex) -> Result<usize, Error> {
 }
 ```
 
-See [Library API](docs/LIBRARY_API.md) for construction and reuse.
+See [Library API](docs/LIBRARY_API.md) for construction and reuse,
+including [streaming batch queries](docs/INDEX_FORMAT.md#ordered-library-batches).
+
+## Data exchange
+
+- [Regional reads](docs/REGIONAL.md) support indexed alignment and
+  variant batches with the alignment feature.
+- [BigWig signal summaries](docs/SIGNAL.md) use the optional bigwig feature.
+- [Interval tables](docs/TABLES.md) exchange coordinates and strand with
+  Bioframe and PyRanges.
+- [Annotation models](docs/ANNOTATION.md) produce transcript or gene BED12
+  rows for [read and fragment assignment](docs/ASSIGNMENT.md).
+- [Join schemas](docs/RESULT_SCHEMA.md) describe BEDTools bin ordering.
+  [Workflow reporting](docs/HARDWARE.md#workflow-reporting) documents JSON
+  diagnostics on stderr.
 
 ## Performance and scope
 
@@ -66,7 +80,10 @@ The default build reuses `kira-simd` for AVX2 byte scanning. The `alignment`
 feature reuses `kira-bam` for alignment I/O. See the
 [KIRA integration inventory](docs/KIRA_INTEGRATION.md) and
 [algorithm references](docs/ALGORITHMS.md). Read
-[hardware and resource limits](docs/HARDWARE.md) before scaling up. Parallel query execution, disk-backed active sets for dense joins, and
-complete BEDTools compatibility remain open.
+[hardware and resource limits](docs/HARDWARE.md) before scaling up. See [worker scheduling](docs/WORKERS.md),
+the [performance matrix](docs/PERFORMANCE_MATRIX.md) and the
+[extended scientific checks](docs/SCIENTIFIC_EXTENDED.md). Dense joins
+must still fit the active set in memory. The compatibility inventory
+covers specific BEDTools commands and options.
 
 MIT license.

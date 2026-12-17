@@ -13,12 +13,20 @@ Both examples select the first ten bases. The coordinate convention is
 mandatory for fetch. BED ranges use zero-based half-open coordinates and
 HTS ranges use one-based inclusive coordinates. KINT query retains its
 zero-based half-open interface. Fetch requires local files, uses the
-source contig spelling and returns source rows under the external reader's
-region semantics. Request -header for HTS headers. A Tabix index may miss
+source contig spelling and selects records by their indexed extent. Request -header for HTS headers. A Tabix index may miss
 variants whose extent was unknown at indexing time. Use a sequential VCF
 or BCF scan with --variant-overlap for custom geometry.
 
-## Optional runtime readers
+## Native and external readers
+
+With the alignment feature, [regional batches](REGIONAL.md) use native
+BAM, CRAM, VCF or BCF readers. A single raw fetch still uses the
+external reader by default. Use --fetch-backend to choose explicitly.
+The alignment feature also selects native BAM and CRAM decoding for
+intersect unless using the external sort plan or requesting an external
+reader. The bigwig feature enables [direct signal summaries](SIGNAL.md).
+
+The following tools provide external input adapters.
 
 | Local input | Reader on PATH | Output of fetch | Index for fetch |
 | --- | --- | --- | --- |
@@ -55,3 +63,9 @@ contig and bounds where available. Output is BED12 in identifier order
 with merged exon geometry, no CDS annotation and escaped IDs retained.
 Exons can precede their parents or use implicit transcript IDs. This is
 a direct exon-to-transcript projection, without recursive ontology traversal.
+
+Select [hierarchy-aware transcript or gene models](ANNOTATION.md) to
+resolve GTF and GFF3 parent links, project CDS bounds and form gene
+unions. Use [assignment policies](ASSIGNMENT.md) to control how
+multicov treats units matching multiple BED rows. For named coordinate
+columns in Python workflows see [interval table exchange](TABLES.md).

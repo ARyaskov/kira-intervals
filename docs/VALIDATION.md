@@ -1,5 +1,10 @@
 # Validation and revision benchmarks
 
+See the [extended scientific suite](SCIENTIFIC_EXTENDED.md) for
+additional numerical, regional, assignment and signal checks. Use
+the [performance matrix](PERFORMANCE_MATRIX.md) for seeded workload
+generation, resource metrics and complete output checksums.
+
 ## Independent checks
 
 Build the release executable with all features enabled. The scientific
