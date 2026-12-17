@@ -37,3 +37,7 @@ unsafe_op_in_unsafe_fn = "deny"
 [[bench]]
 name = "queries"
 harness = false
+
+[[bench]]
+name = "layouts"
+harness = false

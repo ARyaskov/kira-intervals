@@ -25,3 +25,43 @@ AIList under tokenization workloads. Repository implementations and published
 packages can have different licenses. The referenced algorithms are used as
 design descriptions. The only linked KIRA implementations are identified in
 [KIRA integration](KIRA_INTEGRATION.md).
+
+## Layout experiment
+
+Run `cargo bench --locked --all-features --bench layouts`. These prototypes
+are compiled only for tests and benchmarks. They measure different ways
+of answering the same single-contig queries. The production index also
+performs contig lookup and retains the source record interface. The
+prototypes work on coordinates and IDs, so timings include that difference.
+No benchmark result changes the default planner.
+
+One release run on macOS ARM64 used 131,072 intervals and 32,768 queries
+per distribution. Sparse spans have length five and stride eight. Nested
+groups contain 128 intervals. The skewed case extends every 256th interval
+to 16,384 bases. Entries below give build / query time in milliseconds.
+
+| Distribution | IntervalIndex | AIList-style layers | NCList-style lists | van Emde Boas tree |
+| --- | ---: | ---: | ---: | ---: |
+| Sparse | 16.66 / 8.85 | 10.11 / 4.30 | 6.96 / 6.97 | 11.11 / 5.46 |
+| Nested | 7.37 / 8.29 | 5.78 / 19.60 | 6.69 / 20.48 | 8.12 / 6.91 |
+| Skewed | 6.80 / 4.82 | 4.21 / 2.53 | 4.70 / 9.51 | 8.02 / 4.71 |
+
+The layered prototype peels long intervals using a 16-record lookahead
+and at most eight layers. Its backward scans were expensive on deeply
+nested records. The nested-list prototype uses a stack and one sibling
+list per parent. The cache-oblivious prototype recursively packs upper and
+lower tree levels. Its nested query gain was small relative to the extra
+build cost. Each timed query checks the hit count and an order-independent
+ID checksum against the production tree. The regression suite separately
+checks complete sorted ID multisets against exhaustive scans, including
+empty spans, duplicates and unsigned coordinate boundaries. None of these
+comparisons certifies the production ordering contract for a replacement.
+
+For 524,288 unsigned 64-bit keys the standard sort took 6.01 ms and an
+eight-pass byte radix sort took 11.68 ms. For 131,073 lower bounds on
+sorted keys the standard binary search took 4.82 ms. Eytzinger search
+took 15.23 ms plus 1.58 ms to rearrange the sorted keys. A two-lane NEON
+binary lifting prototype with checked scalar loads took 12.56 ms. Every
+rank and sorted key was compared exactly. The NEON case runs only on a
+NEON-enabled ARM64 target. Recheck with realistic data, repeated runs,
+and equal record interfaces before adopting any alternative.
