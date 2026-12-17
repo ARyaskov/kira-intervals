@@ -68,7 +68,7 @@ fn schema(command: &str) -> Option<Schema> {
         "transcripts" => ("-i --annotation-format --model --missing-parent", "", ""),
         "intersect" | "explain" => (
             "-a -f -F -g --index --algorithm --alignment-backend --tmp-dir --a-format --b-format --reference --b-fields",
-            "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --explain",
+            "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --bedtools-order --explain",
             "-b -names",
         ),
         "sort" => ("-i -g --tmp-dir --algorithm", "-header", ""),

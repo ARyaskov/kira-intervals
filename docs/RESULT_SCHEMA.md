@@ -23,3 +23,15 @@ SAM outer join misses use the mandatory fields of an unplaced, unmapped
 record. The FLAG is 4, reference positions are zero, and the unavailable
 MAPQ is 255. Optional column placeholders are dots. The combined outer
 join row is tabular output. See the [SAM format specification](https://samtools.github.io/hts-specs/SAMv1.pdf).
+
+## BEDTools bin order
+
+For unsorted BED databases, use `intersect --bedtools-order` with
+`-wa -wb`, `-wb`, `-wo`, `-wao` or `-loj`. This profile visits the smallest
+enclosing bins first, then positions of bins and original database
+and row ordinals, matching BEDTools 2.31.1 on ordinary positive-length
+BED intervals. It requires consistent B widths, assumes BED3 for an
+empty database without an explicit width and rejects empty B intervals
+or B ends above 2^35. The usual KIRA overlap and fraction policies
+still apply. This ordering requires per-query scratch memory. Use
+the separate `-sortout` option for coordinate order across databases.

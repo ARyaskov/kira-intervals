@@ -269,6 +269,12 @@ pub(super) fn run(
     }
 
     let plan = plan(args)?;
+    let bin_order = args.has("--bedtools-order");
+    if bin_order && (plan != Plan::Indexed || !mode.wb || args.has("-sortout")) {
+        return Err(invalid(
+            "--bedtools-order requires indexed text B output without -sortout",
+        ));
+    }
     if args.has("-sortout") && matches!(plan, Plan::Sweep | Plan::External) {
         return Err(invalid("-sortout requires indexed text inputs"));
     }
@@ -362,13 +368,16 @@ pub(super) fn run(
             continue;
         }
         let mut projected = reader.projected(filter.split);
-        let (first, schema) = if mode.misses {
+        if bin_order && format != Format::Bed {
+            return Err(invalid("--bedtools-order expects BED databases"));
+        }
+        let (first, schema) = if mode.misses || bin_order {
             let first = projected.next().transpose()?;
             let schema = RecordSchema::from_text(
                 format,
                 args.tsv_columns,
                 first.as_ref().map(|(row, _)| row.payload.as_str()),
-                declared,
+                declared.or_else(|| (bin_order && first.is_none()).then_some(3)),
             )?;
             if let Some(previous) = metadata.first().and_then(|entry| entry.schema) {
                 previous.require_compatible(schema)?;
@@ -380,6 +389,11 @@ pub(super) fn run(
         metadata.push(DatabaseMeta { label, schema });
         let rows = first.into_iter().map(Ok).chain(projected).map(move |row| {
             let (record, blocks) = row?;
+            if bin_order && (record.interval.is_empty() || record.interval.end() > 1 << 35) {
+                return Err(invalid(
+                    "--bedtools-order requires nonempty BED intervals within 32 Gi bases",
+                ));
+            }
             if let Some(schema) = schema {
                 schema.check(&record.payload)?;
             }
@@ -583,7 +597,7 @@ pub(super) fn run(
         counts.fill(0);
         let a_blocks = BlockedInterval::new(&a.interval, parts.as_ref());
         let cached = |id: usize, pos: usize| geometry[id].get(pos).and_then(Option::as_ref);
-        if args.has("-sortout") && plan == Plan::Indexed && mode.wb {
+        if bin_order || (args.has("-sortout") && plan == Plan::Indexed && mode.wb) {
             let mut ordered = Vec::new();
             let mut scratch = MemoryBudget { remaining: memory };
             let mut status = Ok(());
@@ -601,9 +615,18 @@ pub(super) fn run(
                 });
             }
             status?;
-            ordered.sort_unstable_by_key(|&(interval, database_id, record_id, _)| {
-                (interval, database_id, record_id)
-            });
+            let _hits = args
+                .memory()
+                .reserve(Class::Scratch, memory - scratch.remaining)?;
+            if bin_order {
+                ordered.sort_unstable_by_key(|&(interval, database_id, record_id, _)| {
+                    (bedtools_bin(interval), database_id, record_id)
+                });
+            } else {
+                ordered.sort_unstable_by_key(|&(interval, database_id, record_id, _)| {
+                    (interval, database_id, record_id)
+                });
+            }
             for (_, id, pos, row) in ordered {
                 let database = &metadata[id];
                 if let Some(length) = filter.hit_length((&a, a_blocks), row.view(), cached(id, pos))
@@ -779,4 +802,14 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
         .collect::<Result<Vec<_>, _>>()?;
     sorted.values.insert("-b".into(), inputs);
     run(&sorted, backend, false, out)
+}
+
+// BEDTools visits fine bins before coarser bins, then source ordinals
+// inside a bin. Compute the smallest enclosing bin from the highest bit
+// at which the two inclusive endpoints differ.
+fn bedtools_bin(span: Interval) -> (u32, u64) {
+    let differing = span.start() ^ (span.end() - 1);
+    let bits = u64::BITS - differing.leading_zeros();
+    let level = bits.saturating_sub(14).div_ceil(3);
+    (level, span.start() >> (14 + 3 * level))
 }
