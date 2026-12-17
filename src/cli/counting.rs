@@ -266,6 +266,8 @@ fn visit_input(
             "--tmp-dir requires external or coordinate fragment grouping",
         ));
     }
+    let initial = *memory;
+    let mut active = args.memory().empty(Class::Active);
     let mut pending = Group::default();
     let mut runs = match mode {
         "arbitrary" | "queryname" => None,
@@ -276,6 +278,9 @@ fn visit_input(
             ));
         }
     };
+    active
+        .resize(initial - *memory)
+        .map_err(|_| invalid("fragment grouping exceeds shared --memory-limit"))?;
     let mut coordinates = CoordinateOrder::default();
     let mut accept = |feature: Feature<'_>,
                       name: &str,
@@ -299,10 +304,13 @@ fn visit_input(
             ));
         }
         if let Some(runs) = &mut runs {
-            runs.push(feature, name, group, mate)
+            runs.push(feature, name, group, mate)?;
         } else {
-            collect(&mut pending.templates, feature, name, group, mate, memory)
+            collect(&mut pending.templates, feature, name, group, mate, memory)?;
         }
+        active
+            .resize(initial - *memory)
+            .map_err(|_| invalid("fragment grouping exceeds shared --memory-limit"))
     };
     match source {
         Source::Sam(path) => {
@@ -409,7 +417,10 @@ fn visit_input(
                 &record.group,
                 record.mate,
                 memory,
-            )
+            )?;
+            active
+                .resize(initial - *memory)
+                .map_err(|_| invalid("fragment grouping exceeds shared --memory-limit"))
         })?;
     }
     let bytes = pending.name.len();

@@ -185,6 +185,7 @@ pub struct IntervalReader<R> {
     declared: std::collections::HashSet<String>,
     sam_references: HashMap<String, ReferenceBounds>,
     sam_body_started: bool,
+    header_memory: Option<crate::memory::Reservation>,
     variant_overlap: VariantOverlap,
     vcf_version: Option<String>,
     strict_vcf: bool,
@@ -208,6 +209,7 @@ impl<R: BufRead> IntervalReader<R> {
             declared: Default::default(),
             sam_references: HashMap::new(),
             sam_body_started: false,
+            header_memory: None,
             variant_overlap: VariantOverlap::default(),
             vcf_version: None,
             strict_vcf: false,
@@ -271,6 +273,7 @@ impl<R: BufRead> IntervalReader<R> {
         mut self,
         dictionary: Arc<crate::reference::ReferenceDictionary>,
     ) -> Self {
+        self.header_memory = Some(dictionary.memory().empty(crate::memory::Class::Active));
         self.references = Some(dictionary);
         self.aliases = None;
         self
@@ -336,6 +339,9 @@ impl<R: BufRead> IntervalReader<R> {
                         return Err(invalid("SAM @SQ declaration after alignment data"));
                     }
                     let (name, bounds) = sam_reference(line)?;
+                    if let Some(memory) = &mut self.header_memory {
+                        memory.grow(112 + name.len())?;
+                    }
                     if self
                         .sam_references
                         .insert(name.to_owned(), bounds)
@@ -346,11 +352,15 @@ impl<R: BufRead> IntervalReader<R> {
                 }
                 if let Some(dictionary) = &self.references
                     && let Some(name) = dictionary.header(self.format, line)?
-                    && !self.declared.insert(name.clone())
                 {
-                    return Err(invalid(format!(
-                        "duplicate canonical contig {name:?} in header"
-                    )));
+                    if let Some(memory) = &mut self.header_memory {
+                        memory.grow(96 + name.len())?;
+                    }
+                    if !self.declared.insert(name.clone()) {
+                        return Err(invalid(format!(
+                            "duplicate canonical contig {name:?} in header"
+                        )));
+                    }
                 }
                 return Ok(Some(project(EntryView::Header(line))));
             }

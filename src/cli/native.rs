@@ -62,7 +62,8 @@ fn flush_group(
     write!(out, "{}", key.join("\t"))?;
     for (values, op) in values.iter_mut().zip(ops) {
         let finished = std::mem::replace(values, Aggregate::new(op)?);
-        write!(out, "\t{}", finished.finish()?)?;
+        out.write_all(b"\t")?;
+        finished.write(out)?;
     }
     writeln!(out)?;
     Ok(())
@@ -85,6 +86,7 @@ fn groupby(args: &Args, out: Output<'_>) -> Result<(), Error> {
     }
     let budget = args.budget.remaining;
     let mut remaining = budget;
+    let mut held = args.memory().empty(Class::Active);
     let mut key: Vec<String> = Vec::new();
     let mut values = ops
         .iter()
@@ -136,6 +138,7 @@ fn groupby(args: &Args, out: Output<'_>) -> Result<(), Error> {
             let field = take_field(&row, column)?;
             values.push(field, &mut remaining)?;
         }
+        held.resize(budget - remaining)?;
     }
     if !key.is_empty() {
         flush_group(&key, &mut values, &ops, out)?;
@@ -174,10 +177,19 @@ fn expand(args: &Args, out: Output<'_>) -> Result<(), Error> {
 
 fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let index = PersistentIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
+    let _index = args.index_memory(&index)?;
     let mut manifest_args = args.clone();
     manifest_args.budget = args
         .budget
         .after_index(&index, args.references.has_aliases())?;
+    let _aliases = args.memory().reserve(
+        Class::Index,
+        if args.references.has_aliases() {
+            index.contig_count().saturating_mul(80)
+        } else {
+            0
+        },
+    )?;
     let keys = IndexKeys::new(args, &index)?;
     let path = args.require("--manifest")?;
     let mut rows = rows(&manifest_args, path)?;
@@ -187,7 +199,7 @@ fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
         ));
     }
     parallel::ordered(
-        args.threads,
+        args,
         manifest_args.budget.remaining,
         4096,
         rows,
@@ -320,9 +332,11 @@ pub(super) fn index_input(
     let mut decoded = kira_intervals::formats::decode_text(&mut tracked, args.buffer()?)?;
     let mut memory = args.budget.remaining;
     let mut rows = Vec::new();
+    let mut retained = args.memory().empty(Class::Index);
     for entry in args.configured_reader(&mut decoded, format)? {
         if let Entry::Record(row) = entry? {
             charge(&mut memory, &row)?;
+            retained.resize(args.budget.remaining - memory)?;
             rows.push(row);
         }
     }

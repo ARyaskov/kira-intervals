@@ -436,11 +436,23 @@ pub(super) fn run(
         .get("--index")
         .map(|path| PersistentIndex::open_with_limit(path, memory))
         .transpose()?;
+    let _data = args.retained(memory)?;
+    let _index = persistent
+        .as_ref()
+        .map(|index| args.index_memory(index))
+        .transpose()?;
     if let Some(index) = &persistent {
         memory = MemoryBudget { remaining: memory }
             .after_index(index, args.references.has_aliases())?
             .remaining;
     }
+    let _aliases = args.memory().reserve(
+        Class::Index,
+        persistent
+            .as_ref()
+            .filter(|_| args.references.has_aliases())
+            .map_or(0, |index| index.contig_count().saturating_mul(80)),
+    )?;
     let keys = persistent
         .as_ref()
         .map(|index| IndexKeys::new(args, index))
@@ -536,7 +548,7 @@ pub(super) fn run(
             return a_reader.visit_views(|entry| render(entry, out, &mut counts));
         }
         return parallel::ordered(
-            args.threads,
+            args,
             memory,
             4096,
             a_reader,

@@ -10,20 +10,32 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 mod ready;
 use ready::Ready;
 
-#[derive(Default)]
 struct Depth {
+    memory: Reservation,
     events: BTreeMap<u64, i64>,
     cursor: u64,
     depth: usize,
 }
 
 impl Depth {
-    fn add(&mut self, span: Interval) {
-        if span.is_empty() {
-            return;
+    fn new(pool: &Pool) -> Self {
+        Self {
+            memory: pool.empty(Class::Active),
+            cursor: 0,
+            depth: 0,
+            events: BTreeMap::new(),
         }
+    }
+    fn add(&mut self, span: Interval) -> Result<(), Error> {
+        if span.is_empty() {
+            return Ok(());
+        }
+        let extra = usize::from(!self.events.contains_key(&span.start()))
+            + usize::from(!self.events.contains_key(&span.end()));
+        self.memory.grow(extra * 64)?;
         *self.events.entry(span.start()).or_default() += 1;
         *self.events.entry(span.end()).or_default() -= 1;
+        Ok(())
     }
 
     // Events at the next input start may be cancelled by that input.
@@ -37,6 +49,7 @@ impl Depth {
                 break;
             }
             let (_, change) = self.events.pop_first().unwrap();
+            self.memory.resize(self.events.len() * 64)?;
             if change == 0 {
                 continue;
             }
@@ -57,22 +70,24 @@ struct Target {
     breadth: u64,
     covered_end: u64,
     depth: Depth,
-    histogram: BTreeMap<usize, u128>,
+    histogram: Histogram,
+    _active: Reservation,
     bytes: usize,
 }
 
 impl Target {
-    fn new(feature: Projected, bytes: usize) -> Self {
-        Self {
+    fn new(feature: Projected, bytes: usize, pool: &Pool) -> Result<Self, Error> {
+        Ok(Self {
+            _active: pool.reserve(Class::Active, bytes)?,
             feature,
             count: 0,
             area: 0,
             breadth: 0,
             covered_end: 0,
-            depth: Depth::default(),
-            histogram: BTreeMap::new(),
+            depth: Depth::new(pool),
+            histogram: Histogram::new(pool),
             bytes,
-        }
+        })
     }
 
     fn flush(&mut self, before: Option<u64>, hist: bool) -> Result<(), Error> {
@@ -80,7 +95,7 @@ impl Target {
             if depth > 0 {
                 self.breadth += end - start;
                 if hist {
-                    *self.histogram.entry(depth).or_default() += u128::from(end - start);
+                    self.histogram.add(depth, (end - start).into())?;
                 }
             }
             Ok(())
@@ -95,7 +110,8 @@ struct Report {
     counts: bool,
     mean: bool,
     high_precision: bool,
-    totals: BTreeMap<usize, u128>,
+    totals: Histogram,
+    pool: Pool,
     length: u128,
 }
 
@@ -152,11 +168,11 @@ impl Report {
             let name = &target.feature.0.payload;
             if self.hist {
                 if len > target.breadth {
-                    target.histogram.insert(0, (len - target.breadth).into());
+                    target.histogram.add(0, (len - target.breadth).into())?;
                 }
                 self.length += u128::from(len);
-                for (depth, bases) in target.histogram {
-                    *self.totals.entry(depth).or_default() += bases;
+                for (depth, bases) in target.histogram.bins {
+                    self.totals.add(depth, bases)?;
                     writeln!(
                         out,
                         "{name}\t{depth}\t{bases}\t{len}\t{:.7}",
@@ -186,6 +202,7 @@ struct Targets {
     next_input: u64,
     next_output: u64,
     ready: Option<Ready>,
+    buffers: Option<Reservation>,
 }
 
 impl Targets {
@@ -226,6 +243,7 @@ impl Targets {
                 .checked_sub(ready::BUFFER_BYTES)
                 .ok_or_else(|| invalid("ordered coverage spill buffers exceed --memory-limit"))?;
             // A later completion always has an ordinal at least this large.
+            self.buffers = Some(report.pool.reserve(Class::Scratch, ready::BUFFER_BYTES)?);
             self.ready = Some(Ready::new(self.next_output + 1)?);
         }
         self.ready
@@ -290,7 +308,8 @@ pub(super) fn targets(
         counts: args.has("-counts"),
         mean: args.has("-mean"),
         high_precision: args.has("--high-precision"),
-        totals: BTreeMap::new(),
+        totals: Histogram::new(args.memory()),
+        pool: args.memory().clone(),
         length: 0,
     };
     let mut targets = Targets::default();
@@ -299,6 +318,7 @@ pub(super) fn targets(
         .budget
         .after_genome(dictionary.as_deref().unwrap_or_default())?
         .remaining;
+    let _dictionary = args.retained(memory)?;
     let mut update = |feature: Feature<'_>, budget: &mut usize| -> Result<(), Error> {
         let key = rank(feature.contig)?;
         let start = feature.span.start();
@@ -340,7 +360,13 @@ pub(super) fn targets(
             let id = targets.admit();
             if finished {
                 // A target that has already ended needs no active entry.
-                targets.finish(id, Target::new(pair, 0), &mut report, out, budget)?;
+                targets.finish(
+                    id,
+                    Target::new(pair, 0, args.memory())?,
+                    &mut report,
+                    out,
+                    budget,
+                )?;
             } else {
                 let bytes = 384
                     + pair.0.contig.len()
@@ -350,7 +376,9 @@ pub(super) fn targets(
                     .checked_sub(bytes)
                     .ok_or_else(|| invalid("active coverage targets exceed --memory-limit"))?;
                 targets.expiring.push(Reverse((pair.0.interval.end(), id)));
-                targets.live.insert(id, Target::new(pair, bytes));
+                targets
+                    .live
+                    .insert(id, Target::new(pair, bytes, args.memory())?);
             }
         }
         for (&id, target) in &mut targets.live {
@@ -374,7 +402,7 @@ pub(super) fn targets(
                 }
                 continue;
             }
-            let old = target.depth.events.len() + target.histogram.len();
+
             if report.positions && id == targets.next_output {
                 report.positions_until(out, target, Some(start))?;
             } else if !report.positions && !report.counts && !report.mean {
@@ -391,15 +419,10 @@ pub(super) fn targets(
                 if report.mean {
                     target.area += u128::from(part.len());
                 } else {
-                    target.depth.add(part);
+                    target.depth.add(part)?;
                 }
             }
             target.count += usize::from(hit);
-            let new = target.depth.events.len() + target.histogram.len();
-            *budget = (*budget + old * 64)
-                .checked_sub(new * 64)
-                .ok_or_else(|| invalid("coverage events exceed --memory-limit"))?;
-            target.bytes = target.bytes - old * 64 + new * 64;
         }
         Ok(())
     };
@@ -424,9 +447,9 @@ pub(super) fn targets(
         args.record_spill(ready.bytes());
     }
     for pair in next.into_iter().map(Ok).chain(rows) {
-        report.finish(out, Target::new(pair?, 0))?;
+        report.finish(out, Target::new(pair?, 0, args.memory())?)?;
     }
-    for (depth, bases) in report.totals {
+    for (depth, bases) in report.totals.bins {
         writeln!(
             out,
             "all\t{depth}\t{bases}\t{}\t{:.7}",
@@ -486,9 +509,10 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .enumerate()
         .map(|(i, (c, _))| (c.as_str(), i))
         .collect();
-    let mut depth = Depth::default();
-    let mut totals = BTreeMap::new();
-    let mut histogram = BTreeMap::new();
+    let _dictionary = args.retained(limit)?;
+    let mut depth = Depth::new(args.memory());
+    let mut totals = Histogram::new(args.memory());
+    let mut histogram = Histogram::new(args.memory());
     let mut total = 0u128;
     let mut id = 0;
     let mut last = 0;
@@ -522,7 +546,7 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
                         }
                     }
                 } else {
-                    *histogram.entry(n).or_insert(0u128) += u128::from(end - start);
+                    histogram.add(n, (end - start).into())?;
                 }
                 Ok(())
             };
@@ -530,7 +554,7 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 let (_, span, blocks) = row.unwrap();
                 depth.drain(Some(span.start()), emit)?;
                 for &part in blocks {
-                    depth.add(part);
+                    depth.add(part)?;
                 }
                 if depth.events.len() > limit / 64 {
                     return Err(invalid("active depth events exceed --memory-limit"));
@@ -541,8 +565,9 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
             if depth.cursor < *len {
                 emit(depth.cursor, *len, 0)?;
             }
-            for (n, bases) in std::mem::take(&mut histogram) {
-                *totals.entry(n).or_insert(0u128) += bases;
+            let complete = std::mem::replace(&mut histogram, Histogram::new(args.memory()));
+            for (n, bases) in complete.bins {
+                totals.add(n, bases)?;
                 writeln!(
                     out,
                     "{contig}\t{n}\t{bases}\t{len}\t{}",
@@ -550,7 +575,7 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 )?;
             }
             total += u128::from(*len);
-            depth = Depth::default();
+            depth = Depth::new(args.memory());
             id += 1;
         }
         Ok(())
@@ -591,7 +616,7 @@ pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
     }
     feed(None)?;
-    for (n, bases) in totals {
+    for (n, bases) in totals.bins {
         writeln!(
             out,
             "genome\t{n}\t{bases}\t{total}\t{}",

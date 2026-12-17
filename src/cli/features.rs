@@ -55,6 +55,7 @@ pub(super) fn pairs(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
         rows.push(row);
     }
+    let _index = args.retained(memory)?;
     let index = IntervalIndex::with_threads(&endpoints, args.threads, |_| true);
     for row in pair_rows(args, a)? {
         let row = row?;
@@ -108,9 +109,10 @@ pub(super) fn pairs(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
         // Four possible endpoint matches, grouped by the original B pair.
         let mut hits = BTreeMap::new();
+        let mut hit_memory = args.memory().empty(Class::Scratch);
         for (i, end) in [pair.first, pair.second].into_iter().enumerate() {
-            if let Some(e) = end {
-                index.visit(
+            if let Some(e) = end
+                && let std::ops::ControlFlow::Break(error) = index.try_visit(
                     args.references.canonical(e.contig),
                     e.interval,
                     |id, other| {
@@ -119,10 +121,24 @@ pub(super) fn pairs(args: &Args, out: Output<'_>) -> Result<(), Error> {
                             && filter.fractions(n, e.interval.len(), other.interval.len())
                         {
                             let (record, j) = keys[id];
-                            *hits.entry(record).or_insert(0u8) |= 1 << (2 * i + j);
+                            let mask = 1u8 << (2 * i + j);
+                            match hits.entry(record) {
+                                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                                    *entry.get_mut() |= mask
+                                }
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    if let Err(e) = hit_memory.grow(80) {
+                                        return std::ops::ControlFlow::Break(e);
+                                    }
+                                    entry.insert(mask);
+                                }
+                            }
                         }
+                        std::ops::ControlFlow::Continue(())
                     },
-                );
+                )
+            {
+                return Err(error);
             }
         }
         let mut n = 0;

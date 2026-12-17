@@ -15,6 +15,7 @@ pub mod alignment;
 pub mod blocks;
 pub mod formats;
 mod hardware;
+pub mod memory;
 pub mod persistent;
 pub mod reference;
 

@@ -242,6 +242,30 @@ fn load_alignment_spans(
 
 mod streaming;
 
+/// A bin owns its charge until the histogram is consumed or dropped.
+struct Histogram {
+    bins: BTreeMap<usize, u128>,
+    memory: Reservation,
+}
+impl Histogram {
+    fn new(pool: &Pool) -> Self {
+        Self {
+            bins: BTreeMap::new(),
+            memory: pool.empty(Class::Scratch),
+        }
+    }
+    fn add(&mut self, depth: usize, bases: u128) -> Result<(), Error> {
+        match self.bins.entry(depth) {
+            std::collections::btree_map::Entry::Occupied(mut bin) => *bin.get_mut() += bases,
+            std::collections::btree_map::Entry::Vacant(bin) => {
+                self.memory.grow(96)?;
+                bin.insert(bases);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn extend_breadth(span: Interval, end: &mut u64) -> u64 {
     let added = span.end().saturating_sub(span.start().max(*end));
     *end = (*end).max(span.end());
@@ -273,6 +297,7 @@ fn endpoint_counts(args: &Args, alignment: bool, text: bool, out: Output<'_>) ->
             Ok(())
         })?;
     }
+    let _index = args.retained(remaining)?;
     let index = builder.finish_with_threads(args.threads);
     let a = args.reader(args.require("-a")?, "--a-format")?.0;
     if args.threads == 1 {
@@ -289,7 +314,7 @@ fn endpoint_counts(args: &Args, alignment: bool, text: bool, out: Output<'_>) ->
         });
     }
     parallel::ordered(
-        args.threads,
+        args,
         remaining,
         2048,
         records(a),
@@ -403,6 +428,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         let (a, a_format) = args.reader(a_path, "--a-format")?;
         (a, a_format, rows, blocks)
     };
+    let _index = args.retained(budget)?;
     let index = IntervalIndex::with_threads(&b, args.threads, |_| true);
     let filter = Filter::new(args)?;
     let hist = args.has("-hist");
@@ -413,10 +439,10 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let event_cost: usize = if depth { 320 } else { 48 };
     let reject = command == "subtract" && args.has("-A");
     let need_spans = !reject && !args.has("-counts") && !mean && !ordered_breadth;
-    let summary = std::sync::Mutex::new((BTreeMap::<usize, u128>::new(), 0u128));
+    let summary = std::sync::Mutex::new((Histogram::new(args.memory()), 0u128));
     let max_parts = blocks.iter().map(Vec::len).max().unwrap_or(1);
     parallel::ordered(
-        args.threads,
+        args,
         budget,
         2048,
         a.projected(filter.split),
@@ -451,6 +477,16 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             let mut breadth = 0u64;
             let mut covered_end = 0u64;
             let mut spans = Vec::new();
+            let _query = args.memory().reserve(
+                Class::Active,
+                2 * size_of::<kira_intervals::blocks::Projected>()
+                    + row.contig.capacity()
+                    + row.payload.capacity()
+                    + parts
+                        .as_ref()
+                        .map_or(0, kira_intervals::blocks::Blocks::heap_bytes),
+            )?;
+            let mut events = args.memory().empty(Class::Scratch);
             let mut scratch = MemoryBudget { remaining: budget };
             scratch.reserve(
                 parts
@@ -497,12 +533,23 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                         if status.is_err() {
                             return true;
                         }
+                        if spans.len() == spans.capacity() {
+                            status = events.resize(
+                                (spans.len() * 2)
+                                    .max(4)
+                                    .saturating_mul(size_of::<Interval>()),
+                            );
+                            if status.is_err() {
+                                return true;
+                            }
+                        }
                         spans.push(span);
                     }
                 }
                 reject
             });
             status?;
+            events.resize(spans.len().saturating_mul(event_cost))?;
             if command == "subtract" {
                 if args.has("-A") {
                     if count == 0 {
@@ -536,7 +583,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             };
             if depth {
                 let segments = coverage(spans);
-                let mut per_feature = BTreeMap::new();
+                let mut per_feature = Histogram::new(args.memory());
                 let runs = with_zeros(row.interval, &segments)?;
                 let domains = if by_block {
                     query_blocks
@@ -557,7 +604,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                             continue;
                         };
                         if hist {
-                            *per_feature.entry(depth).or_insert(0u128) += u128::from(part.len());
+                            per_feature.add(depth, part.len().into())?;
                         } else {
                             for position in part.start()..part.end() {
                                 writeln!(
@@ -579,8 +626,8 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                         .map_err(|_| invalid("coverage summary unavailable"))?;
                     let (totals, grand_length) = &mut *guard;
                     *grand_length += u128::from(span_length);
-                    for (depth, bases) in per_feature {
-                        *totals.entry(depth).or_default() += bases;
+                    for (depth, bases) in per_feature.bins {
+                        totals.add(depth, bases)?;
                         writeln!(
                             out,
                             "{}\t{depth}\t{bases}\t{span_length}\t{:.7}",
@@ -623,7 +670,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
         let (totals, grand_length) = summary
             .into_inner()
             .map_err(|_| invalid("coverage summary unavailable"))?;
-        for (depth, bases) in totals {
+        for (depth, bases) in totals.bins {
             writeln!(
                 out,
                 "all\t{depth}\t{bases}\t{grand_length}\t{:.7}",
@@ -888,7 +935,8 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
         return streaming::genome_depth(args, out);
     }
     let (genome, mut contigs, remaining) = genomecov_input(args)?;
-    let summary = std::sync::Mutex::new(BTreeMap::<usize, u128>::new());
+    let _data = args.retained(remaining)?;
+    let summary = std::sync::Mutex::new(Histogram::new(args.memory()));
     let grand_total = genome.iter().map(|(_, len)| u128::from(*len)).sum::<u128>();
     let jobs = genome.into_iter().map(|(contig, len)| {
         let spans = contigs.remove(&contig).unwrap_or_default();
@@ -896,14 +944,14 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     });
     // Input intervals and event storage were charged before dispatch.
     parallel::ordered(
-        args.threads,
+        args,
         remaining,
         1,
         jobs,
         |_| (0, 0),
         |(contig, len, intervals), out, _| {
             let spans = coverage(intervals);
-            let mut counts = BTreeMap::new();
+            let mut counts = Histogram::new(args.memory());
             for (span, depth) in with_zeros(Interval::new(0, len)?, &spans)? {
                 if args.has("-bg") || args.has("-bga") {
                     if depth != 0 || args.has("-bga") {
@@ -920,14 +968,14 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                         }
                     }
                 } else {
-                    *counts.entry(depth).or_insert(0u128) += u128::from(span.len());
+                    counts.add(depth, span.len().into())?;
                 }
             }
-            for (depth, count) in counts {
+            for (depth, count) in counts.bins {
                 let mut total_counts = summary
                     .lock()
                     .map_err(|_| invalid("depth summary unavailable"))?;
-                *total_counts.entry(depth).or_insert(0u128) += count;
+                total_counts.add(depth, count)?;
                 writeln!(
                     out,
                     "{contig}\t{depth}\t{count}\t{len}\t{}",
@@ -941,7 +989,7 @@ fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let total_counts = summary
         .into_inner()
         .map_err(|_| invalid("depth summary unavailable"))?;
-    for (depth, count) in total_counts {
+    for (depth, count) in total_counts.bins {
         writeln!(
             out,
             "genome\t{depth}\t{count}\t{grand_total}\t{}",
@@ -1277,6 +1325,7 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let operation = args.get("-o").unwrap_or("sum");
     Aggregate::new(operation)?;
     let (reader, b, budget) = load_pair(args)?;
+    let _index = args.retained(budget.remaining)?;
     let index = IntervalIndex::with_threads(&b, args.threads, |_| true);
     let filter = Filter::new(args)?;
     for row in records(reader) {
@@ -1298,12 +1347,16 @@ fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 .and_then(|field| values.push(field, &mut remaining));
         });
         status?;
-        let value = if !found {
-            args.get("-null").unwrap_or(".").to_owned()
+        let _scratch = args
+            .memory()
+            .reserve(Class::Scratch, budget.remaining - remaining)?;
+        write!(out, "{}\t", row.payload)?;
+        if found {
+            values.write(out)?;
         } else {
-            values.finish()?
-        };
-        writeln!(out, "{}\t{value}", row.payload)?;
+            out.write_all(args.get("-null").unwrap_or(".").as_bytes())?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }

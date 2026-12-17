@@ -336,6 +336,7 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
     }
 
+    let _index = args.retained(remaining)?;
     let region_index = IntervalIndex::with_threads(&regions, args.threads, |_| true);
     for (column, path) in paths.iter().enumerate() {
         let mut budget = remaining;

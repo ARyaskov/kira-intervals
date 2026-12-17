@@ -48,3 +48,25 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
 
 Use the first build for redistribution. The second can use extra instructions
 from the local host and must stay on compatible computers.
+
+## Managed memory diagnostics
+
+Use --stats to emit byte counts on stderr. The shared pool releases a
+reservation when its owner is dropped, including error paths. Reservations
+cover header dictionaries, retained indexes and validation buffers, pair
+matches, coverage histograms and events, ordered workers, sort chunks and
+group storage. Existing stage-local limits also apply.
+
+| Field | Meaning |
+| --- | --- |
+| memory_limit_bytes | Configured managed limit |
+| memory_peak_reserved_bytes | Maximum simultaneous pool reservations |
+| memory_index_bytes | Peak retained index, input and dictionary reservations |
+| memory_active_bytes | Peak active records, groups and worker queues |
+| memory_scratch_bytes | Peak temporary arrays, match maps, histograms and spill buffers |
+| spill_bytes | Bytes written to temporary runs and ordered output spools, including merge passes |
+
+Category peaks can occur at different times. Do not sum them to estimate
+the overall peak. The counters measure reservations, not RSS. They exclude
+allocations outside the pool, including fixed I/O buffers and legacy
+stage-specific estimates. Use process measurements to compare actual RSS.

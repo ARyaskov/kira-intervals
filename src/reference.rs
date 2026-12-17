@@ -1,5 +1,8 @@
 //! Canonical matching keys and reference metadata shared across input streams.
-use crate::Error;
+use crate::{
+    Error,
+    memory::{Class, Pool, Reservation},
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -9,6 +12,7 @@ use std::{
 struct Metadata {
     lengths: HashMap<String, u64>,
     assembly: Option<String>,
+    charge: Option<Reservation>,
 }
 
 /// A dictionary belongs to one operation. Names are resolved by a single
@@ -17,6 +21,7 @@ struct Metadata {
 pub struct ReferenceDictionary {
     aliases: Arc<HashMap<String, String>>,
     metadata: Mutex<Metadata>,
+    pool: Pool,
 }
 
 impl ReferenceDictionary {
@@ -35,6 +40,23 @@ impl ReferenceDictionary {
             aliases,
             ..Self::default()
         })
+    }
+
+    /// Install a shared budget before the dictionary is used.
+    pub fn with_memory_limit(mut self, limit: usize, alias_bytes: usize) -> Result<Self, Error> {
+        let metadata = self.metadata.get_mut().unwrap();
+        if !metadata.lengths.is_empty() || metadata.assembly.is_some() {
+            return Err(Error::Invalid(
+                "cannot replace a live dictionary budget".into(),
+            ));
+        }
+        self.pool = Pool::new(limit);
+        metadata.charge = Some(self.pool.reserve(Class::Index, alias_bytes)?);
+        Ok(self)
+    }
+
+    pub fn memory(&self) -> &Pool {
+        &self.pool
     }
 
     pub fn canonical<'a>(&'a self, name: &'a str) -> &'a str {
@@ -73,9 +95,19 @@ impl ReferenceDictionary {
                     "conflicting genome assemblies {old:?} and {id:?}"
                 )));
             }
-            meta.assembly.get_or_insert_with(|| id.to_owned());
+            if meta.assembly.is_none() {
+                if let Some(charge) = &mut meta.charge {
+                    charge.grow(id.len())?;
+                }
+                meta.assembly = Some(id.to_owned());
+            }
         }
-        if let Some(length) = length {
+        if let Some(length) = length
+            && !meta.lengths.contains_key(name)
+        {
+            if let Some(charge) = &mut meta.charge {
+                charge.grow(128 + name.len())?;
+            }
             meta.lengths.insert(name.to_owned(), length);
         }
         Ok(())

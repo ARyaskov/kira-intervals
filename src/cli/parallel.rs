@@ -10,17 +10,20 @@ use tempfile::SpooledTempFile;
 
 type Pending<'a> = ScopedJoinHandle<'a, Result<SpooledTempFile, Error>>;
 
-fn drain(job: Pending<'_>, out: Output<'_>) -> Result<(), Error> {
+fn drain(args: &Args, job: Pending<'_>, out: Output<'_>) -> Result<(), Error> {
     let mut result = job
         .join()
         .map_err(|_| invalid("parallel worker panicked"))??;
+    if result.is_rolled() {
+        args.record_spill(result.seek(std::io::SeekFrom::End(0))?);
+    }
     result.rewind()?;
     io::copy(&mut result, out)?;
     Ok(())
 }
 
 pub(super) fn ordered<T: Send>(
-    threads: usize,
+    args: &Args,
     available: usize,
     max_rows: usize,
     rows: impl Iterator<Item = Result<T, Error>>,
@@ -28,7 +31,8 @@ pub(super) fn ordered<T: Send>(
     render: impl Fn(T, Output<'_>, usize) -> Result<(), Error> + Sync,
     out: Output<'_>,
 ) -> Result<(), Error> {
-    let workers = threads.min(available / (64 * 1024));
+    let available = available.min(args.memory().available());
+    let workers = args.threads.min(available / (64 * 1024));
     if workers < 2 {
         for row in rows {
             render(row?, out, available)?;
@@ -42,6 +46,12 @@ pub(super) fn ordered<T: Send>(
     let spool = (slot / 16).min(512 * 1024);
     let write_buffer = (slot / 8).min(32 * 1024);
     let scratch = slot / 2;
+    // Worker slots include a bounded input chunk, spool growth and a writer.
+    // Query scratch is reserved by its owner while the job is running.
+    let _queues = args.memory().reserve(
+        Class::Active,
+        input * (workers + 1) + (2 * spool + write_buffer) * workers,
+    )?;
     thread::scope(|scope| {
         let mut pending = VecDeque::new();
         let render = &render;
@@ -63,7 +73,7 @@ pub(super) fn ordered<T: Send>(
                 Ok(row) => row,
                 Err(error) => {
                     while let Some(job) = pending.pop_front() {
-                        drain(job, out)?;
+                        drain(args, job, out)?;
                     }
                     for row in chunk {
                         render(row, out, available)?;
@@ -77,14 +87,14 @@ pub(super) fn ordered<T: Send>(
                 && (bytes > input - used || needed > scratch || chunk.len() >= max_rows)
             {
                 if pending.len() == workers {
-                    drain(pending.pop_front().unwrap(), out)?;
+                    drain(args, pending.pop_front().unwrap(), out)?;
                 }
                 pending.push_back(submit(std::mem::take(&mut chunk))?);
                 used = 0;
             }
             if bytes > input || needed > scratch {
                 while let Some(job) = pending.pop_front() {
-                    drain(job, out)?;
+                    drain(args, job, out)?;
                 }
                 render(row, out, available)?;
             } else {
@@ -94,12 +104,12 @@ pub(super) fn ordered<T: Send>(
         }
         if !chunk.is_empty() {
             if pending.len() == workers {
-                drain(pending.pop_front().unwrap(), out)?;
+                drain(args, pending.pop_front().unwrap(), out)?;
             }
             pending.push_back(submit(chunk)?);
         }
         for job in pending {
-            drain(job, out)?;
+            drain(args, job, out)?;
         }
         Ok(())
     })

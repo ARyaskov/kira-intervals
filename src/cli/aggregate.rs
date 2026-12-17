@@ -106,7 +106,7 @@ impl Aggregate {
             }
             Self::Distinct(values) => {
                 if !values.contains(field) {
-                    reserve(96 + field.len() * 2)?;
+                    reserve(96 + field.len())?;
                     values.insert(field.to_owned());
                 }
             }
@@ -124,7 +124,21 @@ impl Aggregate {
     }
 
     // Called only for nonempty groups.
-    pub fn finish(self) -> Result<String, Error> {
+    pub fn write(self, out: Output<'_>) -> Result<(), Error> {
+        if let Self::Distinct(values) = self {
+            for (i, value) in values.into_iter().enumerate() {
+                if i != 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(value.as_bytes())?;
+            }
+        } else {
+            out.write_all(self.finish()?.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<String, Error> {
         let result = match self {
             Self::Count(n) => return Ok(n.to_string()),
             Self::Total {
@@ -153,7 +167,7 @@ impl Aggregate {
                     *middle
                 }
             }
-            Self::Distinct(values) => return Ok(values.into_iter().collect::<Vec<_>>().join(",")),
+            Self::Distinct(_) => unreachable!("distinct values stream directly to the writer"),
             Self::Collapse(text) => return Ok(text.unwrap_or_default()),
         };
         if !result.is_finite() {

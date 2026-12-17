@@ -24,6 +24,7 @@ use kira_intervals::{
     formats::{
         DEFAULT_BUFFER_SIZE, Entry, EntryView, Format, IntervalReader, TsvColumns, open_text,
     },
+    memory::{Class, Pool, Reservation},
     persistent::{IndexBuilder, PersistentIndex},
 };
 use std::{
@@ -189,6 +190,19 @@ struct Args {
 }
 
 impl Args {
+    fn memory(&self) -> &Pool {
+        self.references.memory()
+    }
+    fn retained(&self, remaining: usize) -> Result<Reservation, Error> {
+        self.memory()
+            .reserve(Class::Index, self.budget.remaining - remaining)
+    }
+    fn index_memory(&self, index: &PersistentIndex) -> Result<Reservation, Error> {
+        let index_bytes = self.memory().reserve(Class::Index, index.storage_bytes())?;
+        self.memory()
+            .reserve(Class::Scratch, index.validation_scratch_bytes())?;
+        Ok(index_bytes)
+    }
     fn record_spill(&self, bytes: u64) {
         self.spill_bytes
             .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -272,6 +286,7 @@ impl Args {
                 _ => return Err(invalid("--columns expects CONTIG,START,END[,STRAND]")),
             };
         }
+        let limit = args.budget.remaining;
         if let Some(path) = args.get("--aliases").map(str::to_owned) {
             args.references = Arc::new(ReferenceDictionary::new(Arc::new(read_aliases(
                 &path,
@@ -279,6 +294,9 @@ impl Args {
                 &mut args.budget,
             )?))?);
         }
+        let aliases = Arc::try_unwrap(args.references).expect("new private dictionary");
+        args.references =
+            Arc::new(aliases.with_memory_limit(limit, limit - args.budget.remaining)?);
         if args.get("--assembly") == Some("") {
             return Err(invalid("empty assembly label"));
         }
@@ -672,10 +690,14 @@ pub fn run(
     } else {
         execute(&command, &args, backend, out)
     };
-    if diagnostics && result.is_ok() {
+    if diagnostics {
+        let usage = args.memory().usage();
+        let [index, active, scratch] = usage.peaks;
         eprintln!(
-            "command={command} simd={backend} elapsed_ms={:.3} spill_bytes={}",
+            "command={command} simd={backend} elapsed_ms={:.3} memory_limit_bytes={} memory_peak_reserved_bytes={} memory_index_bytes={index} memory_active_bytes={active} memory_scratch_bytes={scratch} spill_bytes={}",
             start.elapsed().as_secs_f64() * 1000.0,
+            usage.limit,
+            usage.peak,
             args.spill_bytes.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
@@ -749,6 +771,7 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
             }
             let index =
                 PersistentIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
+            let _index = args.index_memory(&index)?;
             args.budget
                 .after_index(&index, args.references.has_aliases())?;
             if command == "inspect" {
@@ -773,6 +796,14 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                     index.source()
                 )?;
             } else {
+                let _aliases = args.memory().reserve(
+                    Class::Index,
+                    if args.references.has_aliases() {
+                        index.contig_count().saturating_mul(80)
+                    } else {
+                        0
+                    },
+                )?;
                 let keys = IndexKeys::new(args, &index)?;
                 let (contig, region) = parse_region(args.require("--region")?)?;
                 for hit in index.query(keys.lookup(args.references.canonical(contig)), region) {

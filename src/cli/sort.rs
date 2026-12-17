@@ -13,7 +13,7 @@ use kira_intervals::{
     formats::{DEFAULT_MAX_LINE, Entry, open_text},
 };
 
-use super::{Args, Output, check_stdin, invalid};
+use super::{Args, Class, Output, check_stdin, invalid};
 
 const MAX_FAN_IN: usize = 32;
 const RUN_HEADER_BYTES: usize = 24;
@@ -41,6 +41,7 @@ struct Head {
 }
 
 struct Runs<'a> {
+    args: &'a Args,
     directory: tempfile::TempDir,
     order: Option<&'a ContigOrder>,
     buffer: usize,
@@ -68,6 +69,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let (reader, _) = args.reader(input, "--format")?;
     let mut chunk = Vec::new();
     let mut used = 0;
+    let mut held = args.memory().empty(Class::Active);
     let mut longest_name = 0;
     let mut runs = None;
     let mut run_count = 0;
@@ -93,6 +95,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
         if used > target - cost {
             if runs.is_none() {
                 runs = Some(Runs::new(
+                    args,
                     args.get("--tmp-dir"),
                     order.as_ref(),
                     buffer,
@@ -116,6 +119,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
             payload: record.payload,
         });
         used += cost;
+        held.resize(used)?;
         ordinal = ordinal
             .checked_add(1)
             .ok_or_else(|| invalid("sort input has too many records"))?;
@@ -126,6 +130,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     }
     if external && runs.is_none() {
         runs = Some(Runs::new(
+            args,
             args.get("--tmp-dir"),
             order.as_ref(),
             buffer,
@@ -135,6 +140,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     if let Some(runs) = runs {
         run_count += runs.spill(run_count, &mut chunk, args.threads)?;
         drop(chunk);
+        drop(held);
         let per_run = buffer + longest_name + 2 * size_of::<Head>() + size_of::<BufReader<File>>();
         let max_fan_in = (target / per_run).min(MAX_FAN_IN);
         if max_fan_in < 2 && run_count > 1 {
@@ -212,6 +218,7 @@ fn sort_chunk(chunk: &mut [SortRecord]) {
 
 impl<'a> Runs<'a> {
     fn new(
+        args: &'a Args,
         tmp_dir: Option<&str>,
         order: Option<&'a ContigOrder>,
         buffer: usize,
@@ -224,6 +231,7 @@ impl<'a> Runs<'a> {
             None => builder.tempdir()?,
         };
         Ok(Self {
+            args,
             directory,
             order,
             buffer,
@@ -276,6 +284,7 @@ impl<'a> Runs<'a> {
             output.write_all(record.payload.as_bytes())?;
         }
         output.flush()?;
+        self.args.record_spill(output.get_ref().metadata()?.len());
         Ok(())
     }
 
@@ -304,6 +313,7 @@ impl<'a> Runs<'a> {
         let mut output = BufWriter::with_capacity(self.buffer, File::create_new(path)?);
         self.merge(pass, group, &mut output, true)?;
         output.flush()?;
+        self.args.record_spill(output.get_ref().metadata()?.len());
         Ok(())
     }
 

@@ -501,6 +501,7 @@ pub struct PersistentIndex {
     fingerprint: Option<SourceFingerprint>,
     schema: Option<(Format, usize)>,
     projection: Option<Projection>,
+    validation_scratch: usize,
 }
 
 /// A record whose strings borrow from a persistent index.
@@ -583,6 +584,11 @@ impl PersistentIndex {
     /// Bytes in the validated snapshot, including directory and payloads.
     pub fn storage_bytes(&self) -> usize {
         self.storage.as_ref().len()
+    }
+
+    /// Maximum temporary endpoint buffer required during full validation.
+    pub fn validation_scratch_bytes(&self) -> usize {
+        self.validation_scratch
     }
 
     pub fn record_count(&self) -> usize {
@@ -799,7 +805,8 @@ impl PersistentIndex {
         } else {
             None
         };
-        let index = Self {
+        let mut index = Self {
+            validation_scratch: 0,
             projection,
             storage,
             layout,
@@ -810,11 +817,11 @@ impl PersistentIndex {
             fingerprint,
             schema,
         };
-        index.validate_content(scratch_limit)?;
+        index.validation_scratch = index.validate_content(scratch_limit)?;
         Ok(index)
     }
 
-    fn validate_content(&self, scratch_limit: usize) -> Result<(), Error> {
+    fn validate_content(&self, scratch_limit: usize) -> Result<usize, Error> {
         let mut text_offset = 0;
         let mut width = None;
         self.validate_text(&mut text_offset, self.assembly_len)?;
@@ -884,7 +891,7 @@ impl PersistentIndex {
         {
             return Err(invalid("source field count does not match record payloads"));
         }
-        Ok(())
+        Ok(ends.capacity() * 8)
     }
 
     fn validate_endpoints(

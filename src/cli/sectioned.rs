@@ -4,6 +4,7 @@ use kira_intervals::persistent::SectionedIndex;
 pub(super) fn read(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let mut index =
         SectionedIndex::open_with_limit(args.require("--index")?, args.budget.remaining)?;
+    let _sections = args.memory().reserve(Class::Index, index.storage_bytes())?;
     let inspecting = command == "inspect";
     let metadata = index.metadata();
     let mut budget = args.budget.after_index(metadata, false)?;
@@ -16,7 +17,7 @@ pub(super) fn read(command: &str, args: &Args, out: Output<'_>) -> Result<(), Er
         if let Some(source) = args.get("--verify-source") {
             metadata.verify_source(std::fs::File::open(source)?)?;
         }
-        index.validate_all_with_limit(budget.remaining)?;
+        index.validate_all_with_limit(budget.remaining.min(args.memory().available()))?;
         let metadata = index.metadata();
         writeln!(out, "index_layout\tsectioned")?;
         reference::describe(metadata, out)?;
@@ -54,7 +55,10 @@ pub(super) fn read(command: &str, args: &Args, out: Output<'_>) -> Result<(), Er
                 }
             }
         }
-        if let Some(block) = index.load_with_limit(&stored, budget.remaining)? {
+        if let Some(block) =
+            index.load_with_limit(&stored, budget.remaining.min(args.memory().available()))?
+        {
+            let _block = args.index_memory(&block)?;
             for hit in block.query(&stored, region) {
                 if args.has("--bed") {
                     bed(out, args.references.canonical(hit.contig), hit.interval)?;
