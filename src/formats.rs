@@ -180,6 +180,16 @@ struct AnnotationRegion {
     circular_length: Option<u64>,
 }
 
+/// Validated SAM fields borrowing the same line as the interval view.
+pub struct SamFields<'a> {
+    pub name: &'a str,
+    pub reference: &'a str,
+    pub flags: u16,
+    pub mapq: &'a str,
+    pub group: Option<&'a str>,
+    pub tags: &'a str,
+}
+
 /// Iterates over validated records and original header lines in source order.
 pub struct IntervalReader<R> {
     source: R,
@@ -204,6 +214,7 @@ pub struct IntervalReader<R> {
     reference_bounds: bool,
     finished: bool,
     capture: bool,
+    sam_policy: BlockPolicy,
     blocks: Option<Blocks>,
 }
 
@@ -232,6 +243,7 @@ impl<R: BufRead> IntervalReader<R> {
             reference_bounds: false,
             finished: false,
             capture: false,
+            sam_policy: BlockPolicy::SPLICED,
             blocks: None,
         })
     }
@@ -304,7 +316,7 @@ impl<R: BufRead> IntervalReader<R> {
 
     fn next_entry<T>(
         &mut self,
-        project: impl FnOnce(EntryView<'_>) -> T,
+        project: impl FnOnce(EntryView<'_>, Option<SamFields<'_>>, Option<&Blocks>) -> T,
     ) -> Result<Option<T>, Error> {
         loop {
             self.buffer.clear();
@@ -450,10 +462,11 @@ impl<R: BufRead> IntervalReader<R> {
                         )));
                     }
                 }
-                return Ok(Some(project(EntryView::Header(line))));
+                return Ok(Some(project(EntryView::Header(line), None, None)));
             }
             self.sam_body_started |= self.format == Format::Sam;
             self.annotation_body_started |= self.format == Format::Gff;
+            let mut sam = None;
             if let Some(mut record) = parse_with_columns(
                 line,
                 self.format,
@@ -464,11 +477,11 @@ impl<R: BufRead> IntervalReader<R> {
                     strict: self.strict_vcf,
                 },
                 self.capture.then_some(&mut self.blocks),
-                Some(&self.sam_references),
+                Some((&self.sam_references, self.sam_policy, &mut sam)),
             )? {
-                if self.format == Format::Sam {
-                    let group = sam_tags::record_group(line.split('\t').skip(11))?;
-                    sam_tags::validate_group(group, |name| {
+                if let Some(fields) = &mut sam {
+                    let group = sam_tags::record_group(fields.tags.split('\t'))?;
+                    fields.group = sam_tags::validate_group(group, |name| {
                         self.sam_read_groups.is_empty() || self.sam_read_groups.contains(name)
                     })?;
                 }
@@ -559,7 +572,11 @@ impl<R: BufRead> IntervalReader<R> {
                         }
                     }
                 }
-                return Ok(Some(project(EntryView::Record(record))));
+                return Ok(Some(project(
+                    EntryView::Record(record),
+                    sam,
+                    self.blocks.as_ref(),
+                )));
             }
         }
     }
@@ -572,7 +589,7 @@ impl<R: BufRead> IntervalReader<R> {
         if self.finished {
             return None;
         }
-        match self.next_entry(project) {
+        match self.next_entry(|entry, _, _| project(entry)) {
             Ok(Some(entry)) => Some(Ok(entry)),
             Ok(None) => {
                 self.finished = true;
@@ -592,6 +609,34 @@ impl<R: BufRead> IntervalReader<R> {
             }
         }
     }
+    /// Visit mapped SAM records without copying the payload or reparsing the CIGAR.
+    pub fn visit_sam(
+        mut self,
+        policy: Option<BlockPolicy>,
+        mut visit: impl FnMut(RecordView<'_>, SamFields<'_>, Option<&Blocks>, bool) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if self.format != Format::Sam {
+            return Err(invalid("expected SAM input"));
+        }
+        self.capture = policy.is_some();
+        self.sam_policy = policy.unwrap_or(BlockPolicy::SPLICED);
+        let mut natural = false;
+        while let Some(result) = self.next_entry(|entry, fields, blocks| match entry {
+            EntryView::Header(line) => {
+                if line.starts_with("@HD\t") {
+                    natural = line.split('\t').any(|f| f == "SS:queryname:natural");
+                }
+                Ok(())
+            }
+            EntryView::Record(row) => {
+                visit(row, fields.expect("mapped SAM fields"), blocks, natural)
+            }
+        })? {
+            result?;
+        }
+        Ok(())
+    }
+
     /// Consume the remaining input in order, stopping on the first error.
     pub fn visit_views(
         mut self,
@@ -680,13 +725,19 @@ pub fn project_vcf<'a>(
     .ok_or_else(|| invalid("missing VCF data row"))
 }
 
+type SamContext<'a, 'line> = (
+    &'a HashMap<String, ReferenceBounds>,
+    BlockPolicy,
+    &'a mut Option<SamFields<'line>>,
+);
+
 fn parse_with_columns<'a>(
     line: &'a str,
     format: Format,
     tsv_columns: TsvColumns,
     variant: variant::Options<'_>,
     geometry: Option<&mut Option<Blocks>>,
-    sam_references: Option<&HashMap<String, ReferenceBounds>>,
+    sam: Option<SamContext<'_, 'a>>,
 ) -> Result<Option<RecordView<'a>>, Error> {
     if line.bytes().any(|byte| matches!(byte, 0 | b'\n' | b'\r')) {
         return Err(invalid("record contains a forbidden control character"));
@@ -724,7 +775,7 @@ fn parse_with_columns<'a>(
         )
         .map(Some);
     }
-    let mut fields = line.split('\t');
+    let mut fields = line.splitn(if format == Format::Sam { 12 } else { 13 }, '\t');
     let mut columns = [""; 12];
     let mut count = 0;
     for field in &mut columns {
@@ -793,11 +844,20 @@ fn parse_with_columns<'a>(
             let start = number(columns[3])?
                 .checked_sub(1)
                 .ok_or_else(|| invalid("mapped SAM POS must be positive"))?;
-            let (end, parts) = cigar(
-                columns[5],
-                start,
-                geometry.is_some().then_some(BlockPolicy::SPLICED),
-            )?;
+            let (sam_references, policy) = if let Some((references, policy, fields)) = sam {
+                *fields = Some(SamFields {
+                    name: columns[0],
+                    reference: columns[2],
+                    flags,
+                    mapq: columns[4],
+                    tags: columns[11],
+                    group: None,
+                });
+                (Some(references), policy)
+            } else {
+                (None, BlockPolicy::SPLICED)
+            };
+            let (end, parts) = cigar(columns[5], start, geometry.is_some().then_some(policy))?;
             if let Some(target) = geometry {
                 *target = Some(Blocks::decoded(parts));
             }

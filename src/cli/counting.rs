@@ -98,9 +98,14 @@ pub(super) struct Feature<'a> {
     pub blocks: &'a [Interval],
 }
 
+type TemplateKey = (String, String, String, u32);
+
 #[derive(Default)]
 struct Templates {
-    fragments: HashMap<(String, String, String, u32), Fragment>,
+    // Most query-name batches contain just one template. Avoid allocating a
+    // hash table and constructing a second owned key for its mate.
+    first: Option<(TemplateKey, Fragment)>,
+    fragments: HashMap<TemplateKey, Fragment>,
     // Scope includes the read group even when a query-name batch contains several samples.
     loci: HashMap<(String, String), (u32, u32)>,
     missing_weight: f64,
@@ -124,13 +129,25 @@ fn collect(
     memory: &mut usize,
 ) -> Result<(), Error> {
     let key_contig = if whole_template { "" } else { feature.contig };
-    let key = (
-        key_contig.to_owned(),
-        mate.group.to_owned(),
-        mate.name.to_owned(),
-        mate.locus,
-    );
-    let entry = templates.fragments.entry(key);
+    let key = || {
+        (
+            key_contig.to_owned(),
+            mate.group.to_owned(),
+            mate.name.to_owned(),
+            mate.locus,
+        )
+    };
+    let first = templates
+        .first
+        .get_or_insert_with(|| (key(), Fragment::default()));
+    let (contig, group, name, locus) = &first.0;
+    let fragment =
+        if *locus == mate.locus && name == mate.name && group == mate.group && contig == key_contig
+        {
+            &mut first.1
+        } else {
+            templates.fragments.entry(key()).or_default()
+        };
     if mate.locus != 0 {
         let nh = mate
             .hits
@@ -147,7 +164,7 @@ fn collect(
         if *expected != nh {
             return Err(invalid("inconsistent NH for the same template"));
         }
-        if matches!(entry, std::collections::hash_map::Entry::Vacant(_)) {
+        if fragment.mates == 0 {
             *seen = seen
                 .checked_add(1)
                 .ok_or_else(|| invalid("too many loci"))?;
@@ -156,22 +173,18 @@ fn collect(
             }
         }
     }
-    let (overhead, combined) = match &entry {
-        std::collections::hash_map::Entry::Vacant(_) => (
-            320 + mate.name.len() + mate.group.len() + key_contig.len(),
-            None,
-        ),
-        std::collections::hash_map::Entry::Occupied(entry) => {
-            let fragment = entry.get();
-            if fragment.mates & mate.slot != 0 {
-                return Err(invalid(format!(
-                    "ambiguous primary mate for template {:?}",
-                    mate.name
-                )));
-            }
-            (0, fragment.combined.as_ref())
-        }
+    if fragment.mates & mate.slot != 0 {
+        return Err(invalid(format!(
+            "ambiguous primary mate for template {:?}",
+            mate.name
+        )));
+    }
+    let overhead = if fragment.mates == 0 {
+        320 + mate.name.len() + mate.group.len() + key_contig.len()
+    } else {
+        0
     };
+    let combined = fragment.combined.as_ref();
     let different_reference = combined.is_some_and(|part| part.contig != feature.contig);
     let allocate_part = different_reference || combined.is_none();
     let cost = feature
@@ -187,7 +200,6 @@ fn collect(
     *memory = memory
         .checked_sub(cost)
         .ok_or_else(|| invalid("fragment grouping exceeds --memory-limit"))?;
-    let fragment = entry.or_default();
     let fresh_part = || FragmentPart {
         contig: feature.contig.to_owned(),
         strand: feature.strand,
@@ -217,7 +229,12 @@ fn emit_group(
         templates.missing_weight += f64::from(nh - seen) / f64::from(nh);
         *memory += 160 + name.len() + group.len();
     }
-    for ((contig, group, name, _), mut fragment) in std::mem::take(&mut templates.fragments) {
+    for ((contig, group, name, _), mut fragment) in templates
+        .first
+        .take()
+        .into_iter()
+        .chain(std::mem::take(&mut templates.fragments))
+    {
         let mut reusable = contig.len() + group.len() + name.len();
         for part in fragment
             .combined
@@ -258,16 +275,56 @@ struct Group {
     templates: Templates,
 }
 
+// Numeric runs are compared by significant length before their digits.
+// Keep equally ranked names in one batch, but group exact QNAMEs separately.
+fn natural_order(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn digits(s: &[u8]) -> (&[u8], &[u8]) {
+        let n = s.iter().take_while(|x| x.is_ascii_digit()).count();
+        let first = s[..n].iter().position(|&x| x != b'0').unwrap_or(n);
+        (&s[first..n], &s[n..])
+    }
+    while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let (left, rest) = digits(a);
+            let (right, tail) = digits(b);
+            let order = left.len().cmp(&right.len()).then_with(|| left.cmp(right));
+            if order != Ordering::Equal {
+                return order;
+            }
+            a = rest;
+            b = tail;
+        } else {
+            if x != y {
+                return x.cmp(&y);
+            }
+            a = &a[1..];
+            b = &b[1..];
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 impl Group {
     fn advance(
         &mut self,
+        natural: bool,
         name: &str,
         memory: &mut usize,
         emit: &mut UnitVisitor<'_>,
     ) -> Result<(), Error> {
-        match name.cmp(self.name.as_str()) {
+        let order = if natural {
+            natural_order(name.as_bytes(), self.name.as_bytes())
+        } else {
+            name.cmp(self.name.as_str())
+        };
+        match order {
             std::cmp::Ordering::Less => {
-                return Err(invalid("fragment queryname input is out of bytewise order"));
+                return Err(invalid(if natural {
+                    "fragment queryname input is out of natural order"
+                } else {
+                    "fragment queryname input is out of bytewise order"
+                }));
             }
             std::cmp::Ordering::Greater => {
                 emit_group(&mut self.templates, memory, emit)?;
@@ -420,11 +477,11 @@ fn visit_input(
     let mut active = args.memory().empty(Class::Active);
     let mut pending = Group::default();
     let mut runs = match mode {
-        "arbitrary" | "queryname" => None,
+        "arbitrary" | "queryname" | "natural" | "lexicographical" => None,
         "external" | "coordinate" => Some(Runs::new(args, memory)?),
         _ => {
             return Err(invalid(
-                "--fragment-order expects arbitrary, queryname, external or coordinate",
+                "--fragment-order expects arbitrary, queryname, natural, lexicographical, external or coordinate",
             ));
         }
     };
@@ -432,7 +489,8 @@ fn visit_input(
         .resize(initial - *memory)
         .map_err(|_| invalid("fragment grouping exceeds shared --memory-limit"))?;
     let mut coordinates = CoordinateOrder::default();
-    let mut accept = |feature: Feature<'_>,
+    let mut accept = |natural: bool,
+                      feature: Feature<'_>,
                       name: &str,
                       group: &str,
                       raw_contig: &str,
@@ -443,8 +501,13 @@ fn visit_input(
         if mode == "coordinate" {
             coordinates.observe(raw_contig, feature.span.start(), memory)?;
         }
-        if mode == "queryname" && name != "*" {
-            pending.advance(name, memory, emit)?;
+        if matches!(mode, "queryname" | "natural" | "lexicographical") && name != "*" {
+            pending.advance(
+                mode == "natural" || (mode == "queryname" && natural),
+                name,
+                memory,
+                emit,
+            )?;
         }
         let locus = if loci {
             let nh = hits.ok_or_else(|| invalid("locus grouping requires NH"))?;
@@ -494,23 +557,17 @@ fn visit_input(
             if format != Format::Sam {
                 return Err(invalid("fragment grouping requires SAM, BAM or CRAM"));
             }
-            for item in reader.projected(split && blocks_policy.is_none()) {
-                let (row, blocks) = item?;
-                let mut fields = row.payload.split('\t');
-                let name = fields.next().unwrap_or("*");
-                let flags = fields
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .ok_or_else(|| invalid("invalid SAM FLAG"))?;
-                let mapq = fields
-                    .nth(2)
-                    .and_then(|n| n.parse().ok())
-                    .ok_or_else(|| invalid("invalid SAM MAPQ"))?;
+            let blocks_policy = blocks_policy.or(split.then_some(BlockPolicy::SPLICED));
+            reader.visit_sam(blocks_policy, |row, sam, blocks, natural| {
+                let flags = sam.flags;
+                let mapq = sam
+                    .mapq
+                    .parse::<u8>()
+                    .map_err(|_| invalid("invalid SAM MAPQ"))?;
                 if !policy.accepts(flags, Some(mapq)) {
-                    continue;
+                    return Ok(());
                 }
-                let cigar = fields.next().ok_or_else(|| invalid("missing SAM CIGAR"))?;
-                let mut tags = fields.skip(5);
+                let tags = sam.tags.split('\t');
                 let hits = if read_nh {
                     text_hits(tags.clone())?
                 } else {
@@ -533,37 +590,31 @@ fn visit_input(
                 } else {
                     None
                 };
-                let group = tags.find_map(|s| s.strip_prefix("RG:Z:")).unwrap_or("");
-                let projected;
-                let parts = if let Some(policy) = blocks_policy {
-                    projected =
-                        kira_intervals::formats::sam_blocks(cigar, row.interval.start(), policy)?;
-                    projected.as_slice()
-                } else {
-                    BlockedInterval::new(&row.interval, blocks.as_ref()).parts
-                };
                 accept(
+                    natural,
                     Feature {
-                        contig: &row.contig,
+                        contig: row.contig,
                         strand: row.strand,
                         span: row.interval,
-                        blocks: parts,
+                        blocks: BlockedInterval::new(&row.interval, blocks).parts,
                     },
-                    name,
-                    group,
-                    if mode == "coordinate" {
-                        row.payload.split('\t').nth(2).unwrap_or(&row.contig)
-                    } else {
-                        &row.contig
-                    },
+                    sam.name,
+                    sam.group.unwrap_or(""),
+                    sam.reference,
                     flags,
                     hits,
                     locus,
-                )?;
-            }
+                )
+            })?;
         }
         #[cfg(feature = "alignment")]
         Source::Binary(input) => {
+            use noodles_sam::header::record::value::map::header::tag::SUBSORT_ORDER;
+            let natural = input
+                .header()
+                .header()
+                .and_then(|h| h.other_fields().get(&SUBSORT_ORDER))
+                .is_some_and(|ss| ss == "queryname:natural");
             let mut blocks = Vec::new();
             while let Some((header, record)) = input.next_record()? {
                 let Some(read) = kira_intervals::alignment::Alignment::from_record(header, record)?
@@ -611,6 +662,7 @@ fn visit_input(
                     std::slice::from_ref(&span)
                 };
                 accept(
+                    natural,
                     Feature {
                         contig: args.references.canonical(read.contig),
                         strand: read.strand,
@@ -637,7 +689,7 @@ fn visit_input(
     }
     if let Some(runs) = runs {
         runs.finish(args, memory, |record: PairRecord, memory| {
-            pending.advance(&record.name, memory, emit)?;
+            pending.advance(false, &record.name, memory, emit)?;
             collect(
                 &mut pending.templates,
                 record.feature()?,
