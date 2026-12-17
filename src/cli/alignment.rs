@@ -42,8 +42,9 @@ pub(super) fn bamtobed(args: &Args, out: Output<'_>) -> Result<(), Error> {
     }
 
     let source = args.input()?;
-    let mut input = alignment_input(source, args.get("--reference"))?;
-    while let Some(record) = input.next_mapped()? {
+    let mut input = alignment_input(source, args)?;
+    while let Some(mut record) = input.next_mapped()? {
+        record.contig = args.references.canonical(record.contig);
         if blocked {
             write_bed12(out, record, split_deletions)?;
         } else if split {
@@ -76,12 +77,27 @@ pub(super) fn bamtobed(args: &Args, out: Output<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn alignment_input(
-    source: &str,
-    reference: Option<&str>,
-) -> Result<AlignmentReader, Error> {
+pub(super) fn alignment_input(source: &str, args: &Args) -> Result<AlignmentReader, Error> {
     let source = if source == "stdin" { "-" } else { source };
-    AlignmentReader::open(Path::new(source), reference.map(Path::new))
+    use noodles_sam::header::record::value::map::reference_sequence::tag::ASSEMBLY_ID;
+    let reader = AlignmentReader::open(Path::new(source), args.get("--reference").map(Path::new))?;
+    let mut seen = std::collections::HashSet::new();
+    for (name, reference) in reader.header().reference_sequences() {
+        let name =
+            std::str::from_utf8(name.as_ref()).map_err(|_| invalid("invalid reference name"))?;
+        let assembly = reference
+            .other_fields()
+            .get(&ASSEMBLY_ID)
+            .map(|id| std::str::from_utf8(id.as_ref()))
+            .transpose()
+            .map_err(|_| invalid("invalid assembly label"))?;
+        args.references
+            .declare(name, Some(reference.length().get() as u64), assembly)?;
+        if !seen.insert(args.references.canonical(name)) {
+            return Err(invalid("duplicate canonical reference in alignment header"));
+        }
+    }
+    Ok(reader)
 }
 
 pub(super) fn bedtobam(args: &Args, out: Output<'_>) -> Result<(), Error> {
@@ -323,7 +339,7 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
 
     let region_index = IntervalIndex::new(&regions);
     for (column, path) in paths.iter().enumerate() {
-        let mut input = alignment_input(path, args.get("--reference"))?;
+        let mut input = alignment_input(path, args)?;
         let mut read_blocks = Vec::new();
         while let Some(read) = input.next_mapped()? {
             if read.mapping_quality.unwrap_or(255) < mapq
@@ -342,32 +358,36 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 slice::from_ref(&span)
             };
             let read_length = read_intervals.iter().map(|block| block.len()).sum::<u64>();
-            region_index.visit(read.contig, span, |row, region| {
-                if (same_strand && read.strand != region.strand)
-                    || (other_strand
-                        && (read.strand == region.strand || region.strand == Strand::Unknown))
-                {
-                    return;
-                }
-                let region_intervals = if split {
-                    region_blocks[row].as_slice()
-                } else {
-                    slice::from_ref(&region.interval)
-                };
-                let overlap = overlap_bases(region_intervals, read_intervals);
-                if overlap == 0 {
-                    return;
-                }
-                let region_length = region_intervals
-                    .iter()
-                    .map(|block| block.len())
-                    .sum::<u64>();
-                if overlap as f64 / region_length as f64 >= fraction
-                    && (!reciprocal || overlap as f64 / read_length as f64 >= fraction)
-                {
-                    counters[row * columns + column] += 1;
-                }
-            });
+            region_index.visit(
+                args.references.canonical(read.contig),
+                span,
+                |row, region| {
+                    if (same_strand && read.strand != region.strand)
+                        || (other_strand
+                            && (read.strand == region.strand || region.strand == Strand::Unknown))
+                    {
+                        return;
+                    }
+                    let region_intervals = if split {
+                        region_blocks[row].as_slice()
+                    } else {
+                        slice::from_ref(&region.interval)
+                    };
+                    let overlap = overlap_bases(region_intervals, read_intervals);
+                    if overlap == 0 {
+                        return;
+                    }
+                    let region_length = region_intervals
+                        .iter()
+                        .map(|block| block.len())
+                        .sum::<u64>();
+                    if overlap as f64 / region_length as f64 >= fraction
+                        && (!reciprocal || overlap as f64 / read_length as f64 >= fraction)
+                    {
+                        counters[row * columns + column] += 1;
+                    }
+                },
+            );
         }
     }
 

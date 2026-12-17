@@ -444,6 +444,10 @@ pub(super) fn run(
         .get("--index")
         .map(|path| PersistentIndex::open_with_limit(path, memory))
         .transpose()?;
+    let keys = persistent
+        .as_ref()
+        .map(|index| IndexKeys::new(args, index))
+        .transpose()?;
     if let Some(index) = &persistent {
         let (format, width) = match index.schema() {
             None | Some((_, 0)) if mode.misses => {
@@ -534,7 +538,11 @@ pub(super) fn run(
                 }
                 Plan::External => unreachable!(),
                 Plan::Persistent => {
-                    for hit in persistent.as_ref().unwrap().query(&a.contig, a.interval) {
+                    for hit in persistent
+                        .as_ref()
+                        .unwrap()
+                        .query(keys.as_ref().unwrap().lookup(&a.contig), a.interval)
+                    {
                         let b = Record {
                             contig: hit.contig.to_owned(),
                             interval: hit.interval,
@@ -606,7 +614,7 @@ fn external_join(args: &Args, backend: Backend, out: Output<'_>) -> Result<(), E
                 ("--format".into(), vec![extension.into()]),
                 ("--algorithm".into(), vec!["external".into()]),
             ]),
-            aliases: args.aliases.clone(),
+            references: args.references.clone(),
             tsv_columns: args.tsv_columns,
         };
         for key in [

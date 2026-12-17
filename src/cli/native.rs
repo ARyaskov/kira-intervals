@@ -172,6 +172,7 @@ fn expand(args: &Args, out: Output<'_>) -> Result<(), Error> {
 
 fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let index = PersistentIndex::open_with_limit(args.require("--index")?, args.memory()?)?;
+    let keys = IndexKeys::new(args, &index)?;
     let path = args.require("--manifest")?;
     let mut rows = rows(args, path)?;
     if rows.next().transpose()?.as_deref() != Some("kira-intervals-batch\t1") {
@@ -194,7 +195,7 @@ fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
             return Err(invalid("batch operation ID is empty"));
         }
         let (contig, span) = parse_region(region)?;
-        let mut hits = index.query(contig, span);
+        let mut hits = index.query(keys.lookup(args.references.canonical(contig)), span);
         match *operation {
             "count" => writeln!(out, "{id}\t{}", hits.count())?,
             "exists" => writeln!(out, "{id}\t{}", u8::from(hits.next().is_some()))?,
@@ -247,11 +248,7 @@ pub(super) fn bedpe(command: &str, args: &Args, out: Output<'_>) -> Result<(), E
             if let Some(end) = data {
                 bases += u128::from(end.interval.len());
                 if command == "convert" && (ends == "both" || ends == orientation) {
-                    let contig = args
-                        .aliases
-                        .as_ref()
-                        .and_then(|map| map.get(end.contig))
-                        .map_or(end.contig, String::as_str);
+                    let contig = args.references.canonical(end.contig);
                     bed(out, contig, end.interval)?;
                 }
             }

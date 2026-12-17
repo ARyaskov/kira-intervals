@@ -1,0 +1,144 @@
+//! Canonical matching keys and reference metadata shared across input streams.
+use crate::Error;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Debug, Default)]
+struct Metadata {
+    lengths: HashMap<String, u64>,
+    assembly: Option<String>,
+}
+
+/// A dictionary belongs to one operation. Names are resolved by a single
+/// explicit alias lookup. Matching names alone do not establish assembly identity.
+#[derive(Debug, Default)]
+pub struct ReferenceDictionary {
+    aliases: Arc<HashMap<String, String>>,
+    metadata: Mutex<Metadata>,
+}
+
+impl ReferenceDictionary {
+    pub fn new(aliases: Arc<HashMap<String, String>>) -> Result<Self, Error> {
+        for (name, target) in aliases.iter() {
+            if name.is_empty()
+                || target.is_empty()
+                || aliases.get(target).is_some_and(|next| next != target)
+            {
+                return Err(Error::Invalid(format!(
+                    "invalid or chained reference alias {name:?}"
+                )));
+            }
+        }
+        Ok(Self {
+            aliases,
+            ..Self::default()
+        })
+    }
+
+    pub fn canonical<'a>(&'a self, name: &'a str) -> &'a str {
+        self.aliases.get(name).map_or(name, String::as_str)
+    }
+
+    pub fn has_aliases(&self) -> bool {
+        !self.aliases.is_empty()
+    }
+
+    /// Reject incompatible declarations. Unknown lengths and assemblies stay unknown.
+    pub fn declare(
+        &self,
+        name: &str,
+        length: Option<u64>,
+        assembly: Option<&str>,
+    ) -> Result<(), Error> {
+        let name = self.canonical(name);
+        let mut meta = self
+            .metadata
+            .lock()
+            .map_err(|_| Error::Invalid("reference dictionary unavailable".into()))?;
+        if let Some(length) = length
+            && let Some(old) = meta.lengths.get(name)
+            && *old != length
+        {
+            return Err(Error::Invalid(format!(
+                "conflicting reference lengths for {name:?}: {old} and {length}"
+            )));
+        }
+        if let Some(id) = assembly.filter(|s| !s.is_empty()) {
+            if let Some(old) = &meta.assembly
+                && old != id
+            {
+                return Err(Error::Invalid(format!(
+                    "conflicting genome assemblies {old:?} and {id:?}"
+                )));
+            }
+            meta.assembly.get_or_insert_with(|| id.to_owned());
+        }
+        if let Some(length) = length {
+            meta.lengths.insert(name.to_owned(), length);
+        }
+        Ok(())
+    }
+
+    pub fn assembly(&self) -> Result<Option<String>, Error> {
+        self.metadata
+            .lock()
+            .map(|state| state.assembly.clone())
+            .map_err(|_| Error::Invalid("reference dictionary unavailable".into()))
+    }
+
+    pub(crate) fn header(
+        &self,
+        format: crate::formats::Format,
+        line: &str,
+    ) -> Result<Option<String>, Error> {
+        use crate::formats::Format;
+        let (name, length, assembly) = match format {
+            Format::Sam if line.starts_with("@SQ\t") => {
+                let get = |key: &str| line.split('\t').find_map(|part| part.strip_prefix(key));
+                (get("SN:"), get("LN:"), get("AS:"))
+            }
+            Format::Vcf if line.starts_with("##contig=<") => {
+                let attributes = line
+                    .trim_start_matches("##contig=<")
+                    .strip_suffix('>')
+                    .ok_or_else(|| Error::Invalid("invalid VCF contig declaration".into()))?;
+                let mut quoted = false;
+                let mut escaped = false;
+                let parts = attributes
+                    .split(|ch| {
+                        if escaped {
+                            escaped = false;
+                            return false;
+                        }
+                        if ch == '\\' {
+                            escaped = true;
+                        }
+                        if ch == '"' {
+                            quoted = !quoted;
+                        }
+                        ch == ',' && !quoted
+                    })
+                    .collect::<Vec<_>>();
+                let get = |key: &str| {
+                    parts
+                        .iter()
+                        .find_map(|part| part.trim().strip_prefix(key))
+                        .map(|s| s.trim_matches('"'))
+                };
+                (get("ID="), get("length="), get("assembly="))
+            }
+            _ => return Ok(None),
+        };
+        let name = name
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::Invalid("missing reference name in header".into()))?;
+        let length = length
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| Error::Invalid(format!("invalid reference length for {name:?}")))?;
+        self.declare(name, length, assembly)?;
+        Ok(Some(self.canonical(name).to_owned()))
+    }
+}

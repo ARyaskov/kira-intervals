@@ -142,6 +142,8 @@ pub struct IntervalReader<R> {
     max_line: usize,
     tsv_columns: TsvColumns,
     aliases: Option<Arc<HashMap<String, String>>>,
+    references: Option<Arc<crate::reference::ReferenceDictionary>>,
+    declared: std::collections::HashSet<String>,
     variant_overlap: VariantOverlap,
     vcf_version: Option<String>,
     finished: bool,
@@ -158,6 +160,8 @@ impl<R: BufRead> IntervalReader<R> {
             max_line: DEFAULT_MAX_LINE,
             tsv_columns: TsvColumns::default(),
             aliases: None,
+            references: None,
+            declared: Default::default(),
             variant_overlap: VariantOverlap::default(),
             vcf_version: None,
             finished: false,
@@ -182,7 +186,18 @@ impl<R: BufRead> IntervalReader<R> {
 
     /// Remap the match key in one lookup. The original payload is preserved.
     pub fn with_contig_aliases(mut self, aliases: Arc<HashMap<String, String>>) -> Self {
+        self.references = None;
         self.aliases = Some(aliases);
+        self
+    }
+
+    /// Share reference validation across streams while retaining the input payload.
+    pub fn with_references(
+        mut self,
+        dictionary: Arc<crate::reference::ReferenceDictionary>,
+    ) -> Self {
+        self.references = Some(dictionary);
+        self.aliases = None;
         self
     }
 
@@ -238,6 +253,14 @@ impl<R: BufRead> IntervalReader<R> {
                             .is_some_and(|rest| rest.starts_with('\t'))
                     }))
             {
+                if let Some(dictionary) = &self.references
+                    && let Some(name) = dictionary.header(self.format, line)?
+                    && !self.declared.insert(name.clone())
+                {
+                    return Err(invalid(format!(
+                        "duplicate canonical contig {name:?} in header"
+                    )));
+                }
                 return Ok(Some(Entry::Header(line.to_owned())));
             }
             if let Some(mut record) = parse_with_columns(
@@ -247,7 +270,12 @@ impl<R: BufRead> IntervalReader<R> {
                 self.variant_overlap,
                 self.vcf_version.as_deref(),
             )? {
-                if let Some(name) = self
+                if let Some(references) = &self.references {
+                    let name = references.canonical(&record.contig);
+                    if name != record.contig {
+                        record.contig = name.to_owned();
+                    }
+                } else if let Some(name) = self
                     .aliases
                     .as_ref()
                     .and_then(|aliases| aliases.get(&record.contig))

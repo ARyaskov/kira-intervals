@@ -15,6 +15,7 @@ pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Err
         let reference = Reference::read(
             open_text(fasta_path, args.buffer()?)?,
             args.has("-fullHeader"),
+            &args.references,
             &mut memory,
         )?;
         match command {
@@ -73,7 +74,12 @@ struct Reference {
 }
 
 impl Reference {
-    fn read(mut input: impl BufRead, full_header: bool, memory: &mut usize) -> Result<Self, Error> {
+    fn read(
+        mut input: impl BufRead,
+        full_header: bool,
+        references: &ReferenceDictionary,
+        memory: &mut usize,
+    ) -> Result<Self, Error> {
         let spool_size = (*memory / 8).min(64 * 1024 * 1024);
         *memory -= 2 * spool_size;
         let mut data = BufWriter::new(SpooledTempFile::new(spool_size));
@@ -105,7 +111,7 @@ impl Reference {
                     .split_ascii_whitespace()
                     .next()
                     .ok_or_else(|| invalid("empty FASTA header"))?;
-                let name = if full_header { decoded } else { id };
+                let name = references.canonical(if full_header { decoded } else { id });
                 if name
                     .bytes()
                     .any(|byte| byte.is_ascii_control() && byte != b'\t')
@@ -160,6 +166,9 @@ impl Reference {
         }
         if contigs.is_empty() {
             return Err(invalid("input contains no FASTA headers"));
+        }
+        for contig in &contigs {
+            references.declare(&contig.name, Some(contig.len), None)?;
         }
         data.flush()?;
         let data = data.into_inner().map_err(|error| error.into_error())?;

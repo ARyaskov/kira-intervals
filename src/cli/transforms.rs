@@ -48,6 +48,8 @@ pub(super) fn genome(args: &Args, path: &str) -> Result<Vec<(String, u64)>, Erro
         remaining = remaining
             .checked_sub(128 + 2 * name.len())
             .ok_or_else(|| invalid("genome dictionary exceeds --memory-limit"))?;
+        args.references.declare(name, Some(length), None)?;
+        let name = args.references.canonical(name);
         if !seen.insert(name.to_owned()) {
             return Err(invalid(format!("duplicate genome contig {name:?}")));
         }
@@ -449,8 +451,8 @@ fn randomize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let mut masks = vec![Vec::new(); genome.len()];
     if let Some(path) = exclusion {
         let mut remaining = args.memory()?;
-        let reader = IntervalReader::new(open_text(path, args.buffer()?)?, Format::infer(path)?)?
-            .with_max_line(remaining.min(kira_intervals::formats::DEFAULT_MAX_LINE));
+        let reader =
+            args.configured_reader(open_text(path, args.buffer()?)?, Format::infer(path)?)?;
         for record in records(reader) {
             let record = record?;
             remaining = remaining

@@ -24,8 +24,11 @@ commands. KIRA uses explicit empty ranges instead.
 - Nearest distance is zero for overlaps, otherwise the intervening gap plus
   one. Signed distances are oriented by the reference or the specified
   record strand.
-- Contig names match exactly, including case. Assembly is a persistent index
-  metadata label. Cross-file reference identity validation is a caller responsibility. Explicit text aliases apply one
-  exact lookup to the matching key.
+- Contig names match exactly after one explicit alias lookup. The CLI shares
+  a reference dictionary across inputs. It rejects conflicting declared lengths
+  and assembly labels from SAM/BAM/CRAM, VCF contig declarations, genome sizes,
+  FASTA and KINT where available. Missing metadata cannot establish identity.
+  Use `--assembly NAME` to label an index or require a matching label when
+  opening it. For KINT, lengths cannot be recovered from interval endpoints.
 - BEDPE retains two half-open endpoints, including explicitly unmapped
   ends. TSV can select zero-based genomic coordinates from arbitrary fields.

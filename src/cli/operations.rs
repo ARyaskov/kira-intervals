@@ -23,24 +23,59 @@ fn load_pair(args: &Args) -> Result<(Reader, Format, Vec<Record>, Format), Error
     Ok((a, a_format, b, b_format))
 }
 
-fn checked_start(record: &Record, previous: &Option<(String, u64)>) -> Result<(), Error> {
-    if previous.as_ref().is_some_and(|(contig, start)| {
-        (contig.as_str(), *start) > (&record.contig, record.interval.start())
-    }) {
-        return Err(invalid(format!(
-            "input is out of order at {}:{}",
-            record.contig,
-            record.interval.start()
-        )));
+struct InputOrder<'a> {
+    ranks: Option<HashMap<&'a str, usize>>,
+    previous: Option<(String, Interval)>,
+}
+
+impl<'a> InputOrder<'a> {
+    fn new(genome: Option<&'a [(String, u64)]>) -> Self {
+        Self {
+            ranks: genome.map(|rows| {
+                rows.iter()
+                    .enumerate()
+                    .map(|(i, (name, _))| (name.as_str(), i))
+                    .collect()
+            }),
+            previous: None,
+        }
     }
-    Ok(())
+    fn check(&mut self, row: &Record, disjoint: bool) -> Result<(), Error> {
+        let name = row.contig.as_str();
+        if self
+            .ranks
+            .as_ref()
+            .is_some_and(|ranks| !ranks.contains_key(name))
+        {
+            return Err(invalid(format!("missing contig {name:?} in genome order")));
+        }
+        if let Some((prev, span)) = &self.previous {
+            let out_of_order = if prev == name {
+                row.interval.start() < if disjoint { span.end() } else { span.start() }
+            } else if let Some(ranks) = &self.ranks {
+                ranks[prev.as_str()] > ranks[name]
+            } else {
+                prev.as_str() > name
+            };
+            if out_of_order {
+                return Err(invalid(format!(
+                    "input is out of order or overlaps a previous interval at {name}:{}",
+                    row.interval.start()
+                )));
+            }
+        }
+        self.previous = Some((name.to_owned(), row.interval));
+        Ok(())
+    }
 }
 
 fn merge_cluster(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
+    check_stdin(std::iter::once(args.input()?).chain(args.get("-g")))?;
+    let dictionary = args.get("-g").map(|_| genome(args)).transpose()?;
     let (reader, _) = args.reader(args.input()?, "--format")?;
     let distance = args.number("-d", 0u64)?;
     let stranded = args.has("-s");
-    let mut previous = None;
+    let mut order = InputOrder::new(dictionary.as_deref());
     let mut contig = String::new();
     let mut active: [Option<(Interval, u64)>; 3] = [None; 3];
     let mut cluster = 0u64;
@@ -48,8 +83,7 @@ fn merge_cluster(command: &str, args: &Args, out: Output<'_>) -> Result<(), Erro
     let mut pending = Vec::new();
     for row in records(reader) {
         let record = row?;
-        checked_start(&record, &previous)?;
-        previous = Some((record.contig.clone(), record.interval.start()));
+        order.check(&record, false)?;
         if record.contig != contig {
             if command == "merge" {
                 for (span, _) in active.into_iter().flatten() {
@@ -165,13 +199,13 @@ fn load_alignment_spans(
     args: &Args,
     path: &str,
 ) -> Result<(Vec<Record>, Vec<Vec<Interval>>), Error> {
-    let mut input = super::alignment::alignment_input(path, args.get("--reference"))?;
+    let mut input = super::alignment::alignment_input(path, args)?;
     let mut memory = args.memory()?;
     let mut rows = Vec::new();
     let mut blocks = Vec::new();
     while let Some(read) = input.next_mapped()? {
         let row = Record {
-            contig: read.contig.to_owned(),
+            contig: args.references.canonical(read.contig).to_owned(),
             interval: read.interval(),
             strand: read.strand,
             payload: String::new(),
@@ -452,7 +486,7 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
         }
         #[cfg(feature = "alignment")]
         {
-            let mut input = super::alignment::alignment_input(path, args.get("--reference"))?;
+            let mut input = super::alignment::alignment_input(path, args)?;
             let genome = input
                 .header()
                 .reference_sequences()
@@ -460,14 +494,17 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
                 .map(|(name, reference)| {
                     let name = std::str::from_utf8(name.as_ref())
                         .map_err(|_| invalid("invalid UTF-8 reference name"))?;
-                    Ok((name.to_owned(), reference.length().get() as u64))
+                    Ok((
+                        args.references.canonical(name).to_owned(),
+                        reference.length().get() as u64,
+                    ))
                 })
                 .collect::<Result<_, Error>>()?;
             while let Some(read) = input.next_mapped()? {
                 add_coverage(
                     &mut contigs,
                     &mut remaining,
-                    read.contig,
+                    args.references.canonical(read.contig),
                     read.project(policy),
                 )?;
             }
@@ -1023,7 +1060,7 @@ fn multitrack(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> 
         .collect();
     for (id, path) in paths.iter().enumerate() {
         let (reader, _) = args.reader(path, "--format")?;
-        let mut last: Option<(String, u64, u64)> = None;
+        let mut order = InputOrder::new(args.has("-g").then_some(&genome));
         for row in records(reader) {
             let row = row?;
             if args.has("-g") {
@@ -1032,14 +1069,7 @@ fn multitrack(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> 
             if row.interval.is_empty() {
                 continue;
             }
-            if last.as_ref().is_some_and(|(name, start, end)| {
-                (name.as_str(), *start) > (row.contig.as_str(), row.interval.start())
-                    || (name == &row.contig && *end > row.interval.start())
-            }) {
-                return Err(invalid(
-                    "multi-track inputs require sorted, nonoverlapping records within each file",
-                ));
-            }
+            order.check(&row, true)?;
             let value = if union {
                 let value = row
                     .payload
@@ -1054,7 +1084,6 @@ fn multitrack(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> 
                 String::new()
             };
             charge(&mut memory, &row)?;
-            last = Some((row.contig.clone(), row.interval.start(), row.interval.end()));
             let events = contigs.entry(row.contig).or_default();
             events
                 .entry(row.interval.start())

@@ -60,7 +60,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let buffer = args.buffer()?.min((memory / (MAX_FAN_IN * 4)).max(2));
     let mut working_memory = memory;
     let order = ordering_path
-        .map(|path| load_order(path, buffer, &mut working_memory))
+        .map(|path| load_order(args, path, buffer, &mut working_memory))
         .transpose()?;
 
     let target = working_memory / 2;
@@ -152,7 +152,12 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     }
 }
 
-fn load_order(path: &str, buffer: usize, budget: &mut usize) -> Result<ContigOrder, Error> {
+fn load_order(
+    args: &Args,
+    path: &str,
+    buffer: usize,
+    budget: &mut usize,
+) -> Result<ContigOrder, Error> {
     let mut reader = open_text(path, buffer)?;
     let mut order = ContigOrder::new();
     let mut line = String::new();
@@ -176,6 +181,7 @@ fn load_order(path: &str, buffer: usize, budget: &mut usize) -> Result<ContigOrd
         if contig.starts_with('#') {
             continue;
         }
+        let contig = args.references.canonical(contig);
         let position = order.len();
         if order.insert(contig.to_owned(), position).is_some() {
             return Err(invalid(format!(
@@ -315,7 +321,10 @@ impl<'a> Runs<'a> {
         let contig_len = u64::from_le_bytes(header[..8].try_into().unwrap());
         let start = u64::from_le_bytes(header[8..16].try_into().unwrap());
         let payload_len = u64::from_le_bytes(header[16..].try_into().unwrap());
-        if contig_len == 0 || contig_len > payload_len || payload_len > self.line_limit as u64 {
+        if contig_len == 0
+            || contig_len > self.line_limit as u64
+            || payload_len > self.line_limit as u64
+        {
             return Err(invalid("invalid sort run record length"));
         }
         let mut bytes = vec![0; contig_len as usize];

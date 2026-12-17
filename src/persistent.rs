@@ -462,6 +462,11 @@ impl PersistentIndex {
         self.records
     }
 
+    /// Stored keys in directory order for matching an independent dictionary.
+    pub fn contig_names(&self) -> impl Iterator<Item = &str> {
+        (0..self.contigs).map(|i| self.contig_name(self.directory_row(i)))
+    }
+
     pub fn contig_count(&self) -> usize {
         self.contigs
     }

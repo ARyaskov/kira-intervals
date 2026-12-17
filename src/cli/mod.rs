@@ -3,6 +3,9 @@ mod alignment;
 mod intersect;
 mod native;
 mod operations;
+mod reference;
+use kira_intervals::reference::ReferenceDictionary;
+use reference::IndexKeys;
 mod sequence;
 mod sort;
 mod transforms;
@@ -45,7 +48,7 @@ fn schema(command: &str) -> Option<Schema> {
             "-b -names",
         ),
         "sort" => ("-i -g --tmp-dir --algorithm", "-header", ""),
-        "merge" | "cluster" => ("-i -d", "-s", ""),
+        "merge" | "cluster" => ("-i -d -g", "-s", ""),
         "subtract" => (
             "-a -b -f -F --a-format --b-format",
             "-A -s -S -r -e -split",
@@ -116,18 +119,17 @@ fn schema(command: &str) -> Option<Schema> {
 struct Args {
     switches: BTreeSet<String>,
     values: BTreeMap<String, Vec<String>>,
-    aliases: Option<Arc<HashMap<String, String>>>,
+    references: Arc<ReferenceDictionary>,
     tsv_columns: TsvColumns,
 }
 
 impl Args {
     fn parse(schema: &Schema, raw: Vec<String>) -> Result<Self, Error> {
-        let shared =
-            "--format --variant-overlap --memory-limit --buffer-size --threads --columns --aliases";
+        let shared = "--format --variant-overlap --memory-limit --buffer-size --threads --columns --aliases --assembly";
         let mut args = Self {
             switches: BTreeSet::new(),
             values: BTreeMap::new(),
-            aliases: None,
+            references: Arc::default(),
             tsv_columns: TsvColumns::default(),
         };
         let mut raw = raw.into_iter().peekable();
@@ -195,8 +197,14 @@ impl Args {
             };
         }
         if let Some(path) = args.get("--aliases") {
-            args.aliases = Some(Arc::new(read_aliases(path, buffer, budget)?));
+            args.references = Arc::new(ReferenceDictionary::new(Arc::new(read_aliases(
+                path, buffer, budget,
+            )?))?);
         }
+        if args.get("--assembly") == Some("") {
+            return Err(invalid("empty assembly label"));
+        }
+        args.references.declare("", None, args.get("--assembly"))?;
         Ok(args)
     }
 
@@ -276,17 +284,14 @@ impl Args {
         source: R,
         format: Format,
     ) -> Result<IntervalReader<R>, Error> {
-        let mut reader = IntervalReader::new(source, format)?
+        let reader = IntervalReader::new(source, format)?
             .with_variant_overlap(self.get("--variant-overlap").unwrap_or("record").parse()?)
             .with_tsv_columns(self.tsv_columns)
             .with_max_line(
                 self.memory()?
                     .min(kira_intervals::formats::DEFAULT_MAX_LINE),
             );
-        if let Some(aliases) = &self.aliases {
-            reader = reader.with_contig_aliases(Arc::clone(aliases));
-        }
-        Ok(reader)
+        Ok(reader.with_references(Arc::clone(&self.references)))
     }
 
     fn load(
@@ -535,7 +540,7 @@ pub fn run(
     if raw.as_slice() == ["--help"] || raw.as_slice() == ["-h"] {
         writeln!(
             out,
-            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --variant-overlap --columns --aliases --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip",
+            "Usage: kira-intervals {command} [OPTIONS]\nValue options: {} {}\nSwitches: {}\nShared: --format --variant-overlap --columns --aliases --assembly --memory-limit --buffer-size --threads --stats --quiet --verbose --gzip",
             schema.values, schema.lists, schema.switches
         )?;
         return Ok(());
@@ -613,13 +618,15 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 .with_source(input)
                 .with_format(format)
                 .with_fingerprint(fingerprint);
-            if let Some(assembly) = args.get("--assembly") {
+            let assembly = args.references.assembly()?;
+            if let Some(assembly) = &assembly {
                 builder = builder.with_assembly(assembly);
             }
             builder.build(output, &records)
         }
         "query" | "inspect" => {
             let index = PersistentIndex::open_with_limit(args.require("--index")?, args.memory()?)?;
+            let keys = IndexKeys::new(args, &index)?;
             if command == "inspect" {
                 if let Some(source) = args.get("--verify-source") {
                     index.verify_source(std::fs::File::open(source)?)?;
@@ -643,9 +650,9 @@ fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Res
                 )?;
             } else {
                 let (contig, region) = parse_region(args.require("--region")?)?;
-                for hit in index.query(contig, region) {
+                for hit in index.query(keys.lookup(args.references.canonical(contig)), region) {
                     if args.has("--bed") {
-                        bed(out, hit.contig, hit.interval)?;
+                        bed(out, args.references.canonical(hit.contig), hit.interval)?;
                     } else {
                         writeln!(out, "{}", hit.payload)?;
                     }

@@ -15,6 +15,7 @@ pub mod alignment;
 pub mod formats;
 mod hardware;
 pub mod persistent;
+pub mod reference;
 
 pub use hardware::{Backend, Hardware};
 use std::{fmt, io};
