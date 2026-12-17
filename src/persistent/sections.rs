@@ -29,11 +29,64 @@ pub struct SectionedIndex {
     file: File,
     directory: Vec<u8>,
     entries: Vec<Entry>,
+    max_ends: Vec<u64>,
     metadata: PersistentIndex,
     limit: usize,
     resident: usize,
     record_count: usize,
     paged: bool,
+}
+
+/// A cursor over candidate pages in directory order. Call `next_page` on the
+/// index that constructed it.
+pub struct PageCursor {
+    tree: Range<usize>,
+    limits: Range<usize>,
+    region: Interval,
+    examined: usize,
+}
+
+impl PageCursor {
+    /// Number of directory nodes examined so far.
+    pub fn examined(&self) -> usize {
+        self.examined
+    }
+}
+
+fn page_maxima(entries: &[Entry], maxima: &mut [u64]) -> u64 {
+    let mid = entries.len() / 2;
+    let Some(entry) = entries.get(mid) else {
+        return 0;
+    };
+    let (left, right) = maxima.split_at_mut(mid);
+    let (here, right) = right.split_first_mut().expect("matching maxima slice");
+    *here = entry
+        .max_end
+        .max(page_maxima(&entries[..mid], left))
+        .max(page_maxima(&entries[mid + 1..], right));
+    *here
+}
+
+fn find_page(
+    entries: &[Entry],
+    maxima: &[u64],
+    tree: Range<usize>,
+    cursor: &mut PageCursor,
+) -> Option<usize> {
+    if tree.is_empty() || tree.end <= cursor.limits.start || tree.start >= cursor.limits.end {
+        return None;
+    }
+    let mid = midpoint(&tree);
+    cursor.examined += 1;
+    if maxima[mid] <= cursor.region.start() {
+        return None;
+    }
+    find_page(entries, maxima, tree.start..mid, cursor)
+        .or_else(|| {
+            (cursor.limits.contains(&mid) && entries[mid].max_end > cursor.region.start())
+                .then_some(mid)
+        })
+        .or_else(|| find_page(entries, maxima, mid + 1..tree.end, cursor))
 }
 
 impl IndexBuilder<'_> {
@@ -195,7 +248,10 @@ impl SectionedIndex {
         }
         let directory_bytes = add(
             directory_size,
-            multiply(count, std::mem::size_of::<Entry>())?,
+            multiply(
+                count,
+                size_of::<Entry>() + if paged { size_of::<u64>() } else { 0 },
+            )?,
         )?;
         let remaining = max_bytes
             .checked_sub(directory_bytes)
@@ -287,12 +343,25 @@ impl SectionedIndex {
         if next != offset || name_end != directory.len() {
             return Err(invalid("section directory does not cover the container"));
         }
+        let mut max_ends = Vec::new();
+        if paged {
+            max_ends
+                .try_reserve_exact(count)
+                .map_err(|_| invalid("could not allocate section page maxima"))?;
+            max_ends.resize(count, 0);
+            let mut offset = 1;
+            for group in entries[1..].chunk_by(|a, b| name(&directory, a) == name(&directory, b)) {
+                page_maxima(group, &mut max_ends[offset..offset + group.len()]);
+                offset += group.len();
+            }
+        }
         let metadata = load(&mut file, &entries[0], remaining)?;
         let resident = add(directory_bytes, metadata.storage_bytes())?;
         Ok(Self {
             file,
             directory,
             entries,
+            max_ends,
             metadata,
             resident,
             record_count,
@@ -347,6 +416,47 @@ impl SectionedIndex {
         let stop = entries.partition_point(|entry| entry.min_start < region.end());
         let start = entries[..stop].partition_point(|entry| entry.prefix_end <= region.start());
         all.start + start..all.start + stop
+    }
+
+    /// Prepare a directory search without borrowing the index while pages load.
+    pub fn candidate_pages(&self, contig: &str, region: Interval) -> PageCursor {
+        let tree = self.contig_pages(contig);
+        let limits = if region.is_empty() {
+            0..0
+        } else {
+            let pages = &self.entries[tree.clone()];
+            let stop = pages.partition_point(|entry| entry.min_start < region.end());
+            let start = pages[..stop].partition_point(|entry| entry.prefix_end <= region.start());
+            tree.start + start..tree.start + stop
+        };
+        PageCursor {
+            tree,
+            limits,
+            region,
+            examined: 0,
+        }
+    }
+
+    /// Advance a candidate search, skipping subtrees ending before the query.
+    pub fn next_page(&self, cursor: &mut PageCursor) -> Option<usize> {
+        if cursor.limits.is_empty() || cursor.tree.end > self.entries.len() {
+            return None;
+        }
+        let page = if self.paged {
+            if let Some(page) =
+                find_page(&self.entries, &self.max_ends, cursor.tree.clone(), cursor)
+            {
+                page
+            } else {
+                cursor.limits.start = cursor.limits.end;
+                return None;
+            }
+        } else {
+            cursor.examined += 1;
+            cursor.limits.start
+        };
+        cursor.limits.start = page + 1;
+        Some(page)
     }
 
     /// Upper bound for a page snapshot and its validation scratch.

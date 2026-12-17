@@ -63,7 +63,8 @@ pub(super) fn read(command: &str, args: &Args, out: Output<'_>) -> Result<(), Er
                 }
             }
         }
-        for page in index.query_pages(&stored, region) {
+        let mut pages = index.candidate_pages(&stored, region);
+        while let Some(page) = index.next_page(&mut pages) {
             if index.page_load_bound(page, region).is_none() {
                 continue;
             }
@@ -128,7 +129,8 @@ pub(super) fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
         request.contig = names.get(key).map_or(key, String::as_str);
         let mut count = 0usize;
         let mut exists = false;
-        for page in index.query_pages(request.contig, request.interval) {
+        let mut pages = index.candidate_pages(request.contig, request.interval);
+        while let Some(page) = index.next_page(&mut pages) {
             let Some(bound) = index.page_load_bound(page, request.interval) else {
                 continue;
             };
@@ -166,6 +168,9 @@ pub(super) fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 }
             }
             cache.push_front(entry);
+            if exists {
+                break;
+            }
         }
         match request.operation {
             BatchOperation::Count => {

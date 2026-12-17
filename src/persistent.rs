@@ -21,7 +21,7 @@ use crate::{
 pub use bounded::StagedIndex;
 pub use projection::Projection;
 mod sections;
-pub use sections::SectionedIndex;
+pub use sections::{PageCursor, SectionedIndex};
 
 const VERSION_WITH_PROJECTION: u16 = 4;
 const MAGIC: &[u8; 8] = b"KINT\r\n\x1a\n";

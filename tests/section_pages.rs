@@ -201,3 +201,39 @@ fn selected_page_is_validated_before_emission() {
     assert!(!fail.status.success());
     assert!(fail.stdout.is_empty());
 }
+
+#[test]
+fn sparse_query_prunes_directory_despite_leading_long_interval() {
+    use kira_intervals::{
+        Interval, Record, Strand,
+        formats::Format,
+        persistent::{IndexBuilder, SectionedIndex},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index");
+    let make = |start, end| Record {
+        contig: "c".to_owned(),
+        interval: Interval::new(start, end).unwrap(),
+        strand: Strand::Unknown,
+        payload: format!("c\t{start}\t{end}\t{}", "x".repeat(192)),
+    };
+    let mut rows = vec![make(0, 100_001)];
+    rows.extend((1..=10_000).map(|i| make(10 * i, 10 * i + 1)));
+    IndexBuilder::new()
+        .with_format(Format::Bed)
+        .build_paged(&path, &rows, 1024)
+        .unwrap();
+    let index = SectionedIndex::open_with_limit(&path, usize::MAX).unwrap();
+    let region = Interval::new(100_000, 100_001).unwrap();
+    assert!(index.query_pages("c", region).len() > 1_000);
+    let mut cursor = index.candidate_pages("c", region);
+    assert_eq!(index.next_page(&mut cursor), Some(1));
+    let last = index.query_pages("c", region).end - 1;
+    assert_eq!(index.next_page(&mut cursor), Some(last));
+    assert_eq!(index.next_page(&mut cursor), None);
+    assert!(
+        cursor.examined() < 100,
+        "examined {} nodes",
+        cursor.examined()
+    );
+}
