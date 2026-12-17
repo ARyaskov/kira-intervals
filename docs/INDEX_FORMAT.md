@@ -262,3 +262,13 @@ first entry has an empty name. A query checks that the chosen block checksum,
 identity and record count agree with the directory and validates all content
 using the ordinary KINT reader. CRC-32 detects accidental corruption. Keep the
 container immutable during a session.
+
+## Ordered library batches
+
+Use PersistentIndex::batch with an iterator of BatchRequest values.
+Resolve aliases to stored contig names before submitting the requests.
+The callback receives the ID and a BatchEvent for each count, existence
+result or borrowed hit. Complete marks the end of every successful
+request, including zero-hit queries. A consumer error stops processing
+immediately. Previously delivered events remain visible. The version 1
+CLI manifest retains its original tabular format and omits Complete.

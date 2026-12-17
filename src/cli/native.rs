@@ -214,26 +214,36 @@ fn batch(args: &Args, out: Output<'_>) -> Result<(), Error> {
                     "batch rows must have three fields: ID, operation, region",
                 ));
             };
-            if id.is_empty() {
-                return Err(invalid("batch operation ID is empty"));
-            }
-            let (contig, span) = parse_region(region)?;
-            let key = keys.lookup(args.references.canonical(contig));
-            match *operation {
-                "count" => writeln!(out, "{id}\t{}", index.count(key, span))?,
-                "exists" => writeln!(out, "{id}\t{}", u8::from(index.exists(key, span)))?,
-                "query" => {
-                    for hit in index.query(key, span) {
-                        writeln!(out, "{id}\t{}", hit.payload)?;
-                    }
-                }
+            use kira_intervals::persistent::{BatchEvent, BatchOperation, BatchRequest};
+            let (contig, interval) = parse_region(region)?;
+            let contig = keys.lookup(args.references.canonical(contig));
+            let operation = match *operation {
+                "count" => BatchOperation::Count,
+                "exists" => BatchOperation::Exists,
+                "query" => BatchOperation::Query,
                 _ => {
                     return Err(invalid(format!(
                         "unsupported batch operation {operation:?}"
                     )));
                 }
-            }
-            Ok(())
+            };
+            index.batch(
+                [BatchRequest {
+                    id,
+                    operation,
+                    contig,
+                    interval,
+                }],
+                |id, event| {
+                    match event {
+                        BatchEvent::Count(n) => writeln!(out, "{id}\t{n}")?,
+                        BatchEvent::Exists(found) => writeln!(out, "{id}\t{}", u8::from(found))?,
+                        BatchEvent::Hit(hit) => writeln!(out, "{id}\t{}", hit.payload)?,
+                        BatchEvent::Complete => {}
+                    }
+                    Ok(())
+                },
+            )
         },
         out,
     )

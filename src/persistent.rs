@@ -535,7 +535,65 @@ impl<'a> IndexHit<'a> {
     }
 }
 
+/// Operation for one request against a previously validated snapshot.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum BatchOperation {
+    Count,
+    Exists,
+    Query,
+}
+
+/// Input order and IDs are preserved. Names refer to the stored dictionary.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchRequest<'q> {
+    pub id: &'q str,
+    pub operation: BatchOperation,
+    pub contig: &'q str,
+    pub interval: Interval,
+}
+
+/// Each successfully consumed request ends with Complete, even for no hits.
+pub enum BatchEvent<'a> {
+    Count(usize),
+    Exists(bool),
+    Hit(IntervalRef<'a>),
+    Complete,
+}
+
 impl PersistentIndex {
+    /// Stream ordered results without collecting payloads. The first
+    /// consumer error cancels the current request and the rest of the batch.
+    pub fn batch<'a, 'q>(
+        &'a self,
+        requests: impl IntoIterator<Item = BatchRequest<'q>>,
+        mut emit: impl FnMut(&'q str, BatchEvent<'a>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for BatchRequest {
+            id,
+            operation,
+            contig,
+            interval,
+        } in requests
+        {
+            if id.is_empty() {
+                return Err(Error::Invalid("batch operation ID is empty".into()));
+            }
+            match operation {
+                BatchOperation::Count => emit(id, BatchEvent::Count(self.count(contig, interval)))?,
+                BatchOperation::Exists => {
+                    emit(id, BatchEvent::Exists(self.exists(contig, interval)))?
+                }
+                BatchOperation::Query => {
+                    for hit in self.query(contig, interval) {
+                        emit(id, BatchEvent::Hit(hit))?;
+                    }
+                }
+            }
+            emit(id, BatchEvent::Complete)?;
+        }
+        Ok(())
+    }
+
     /// Opens a validated in-memory snapshot of a regular file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with_limit(path, isize::MAX as usize)
