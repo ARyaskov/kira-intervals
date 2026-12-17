@@ -98,3 +98,31 @@ fn sorted_depth_retains_only_live_data_and_checks_tail_order() {
     assert!(!run(d, &a).status.success());
     assert!(!run(d, &g).status.success());
 }
+
+#[test]
+fn sorted_union_ignores_nested_ends_and_retains_gaps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    fs::write(d.join("a.bed"), "c\t0\t10000\n").unwrap();
+    let mut rows = String::from("c\t0\t5000\n");
+    for i in 0..5000 {
+        rows.push_str(&format!("c\t{i}\t5000\n"));
+    }
+    rows.push_str("c\t6000\t7000\nc\t7000\t9000\n");
+    fs::write(d.join("b.bed"), rows).unwrap();
+    let r = run(
+        d,
+        &[
+            "coverage",
+            "-sorted",
+            "-a",
+            "a.bed",
+            "-b",
+            "b.bed",
+            "--memory-limit",
+            "1024",
+        ],
+    );
+    assert!(r.status.success());
+    assert_eq!(r.stdout, b"c\t0\t10000\t5003\t8000\t10000\t0.8000000\n");
+}

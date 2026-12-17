@@ -52,6 +52,7 @@ struct Target {
     count: usize,
     area: u128,
     breadth: u64,
+    covered_end: u64,
     depth: Depth,
     histogram: BTreeMap<usize, u128>,
     bytes: usize,
@@ -208,7 +209,13 @@ pub(super) fn targets(
         {
             return Err(invalid("coverage B input is out of order"));
         }
-        previous = Some((key, feature.contig.to_owned(), start));
+        if let Some((_, name, pos)) = &mut previous
+            && name == feature.contig
+        {
+            *pos = start;
+        } else {
+            previous = Some((key, feature.contig.to_owned(), start));
+        }
         loop {
             while let Some(front) = live.front() {
                 let row = &front.feature.0;
@@ -238,6 +245,7 @@ pub(super) fn targets(
                 count: 0,
                 area: 0,
                 breadth: 0,
+                covered_end: 0,
                 depth: Depth::default(),
                 histogram: BTreeMap::new(),
                 bytes,
@@ -249,6 +257,22 @@ pub(super) fn targets(
                 break;
             }
             if row.interval.end() <= start || !filter.strand_matches(row.strand, feature.strand) {
+                continue;
+            }
+            // Unsplit intersections arrive by start. Only the rightmost
+            // covered coordinate is needed to count previously unseen bases.
+            if !filter.split && !report.hist && !report.positions {
+                if let Some(common) = row.interval.intersection(feature.span) {
+                    target.count += 1;
+                    if report.mean {
+                        target.area += u128::from(common.len());
+                    } else if !report.counts {
+                        target.breadth += common
+                            .end()
+                            .saturating_sub(common.start().max(target.covered_end));
+                        target.covered_end = target.covered_end.max(common.end());
+                    }
+                }
                 continue;
             }
             let old = target.depth.events.len() + target.histogram.len();
@@ -306,6 +330,7 @@ pub(super) fn targets(
             count: 0,
             area: 0,
             breadth: 0,
+            covered_end: 0,
             depth: Depth::default(),
             histogram: BTreeMap::new(),
             bytes: 0,
