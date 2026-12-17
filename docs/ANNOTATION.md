@@ -50,10 +50,15 @@ row. Use `--annotation-profile ensembl` with Ensembl-style GTF. Gene and
 transcript identifiers remain separate and are used verbatim.
 
 Both provider profiles validate CDS phase values and check adjacent CDS segments
-in transcription order. RefSeq can describe overlapping consecutive CDS
-segments for translation exceptions, so the continuity check applies only
-across nonoverlapping segments. Both profiles reject overlap of CDS and UTR
+in transcription order. Both profiles reject overlap of CDS and UTR
 within a transcript. Gene output summarizes isoforms whose CDS and UTR can
 overlap one another. The `strict` profile preserves the existing hierarchy and
 interval checks. With either provider profile, `--verbose` reports the number
 of output transcript footprints inferred from CDS and UTR rows.
+
+Named CDS chains are checked independently within the RefSeq and Ensembl
+profiles. GFF3 uses the CDS ID and GTF uses the protein ID within its
+transcript. Anonymous CDS parts are checked together within their parent
+model. Conflicting phase values on identical spans fail validation. A
+recognized RefSeq translation exception permits overlapping segments and
+phase shifts across one- or two-base gaps.

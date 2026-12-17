@@ -68,6 +68,7 @@ enum Key {
     Gff(String),
     Gene(String),
     Transcript(String),
+    Protein(String, String),
     Anonymous(usize),
 }
 
@@ -75,9 +76,17 @@ impl Key {
     fn name(&self) -> &str {
         match self {
             Self::Gff(id) | Self::Gene(id) | Self::Transcript(id) => id,
+            Self::Protein(_, id) => id,
             Self::Anonymous(_) => "<anonymous>",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CodingPart {
+    span: Interval,
+    phase: u8,
+    exception: bool,
 }
 
 #[derive(Default)]
@@ -88,7 +97,7 @@ struct Geometry {
     exons: Vec<Interval>,
     cds: Vec<Interval>,
     utr: Vec<Interval>,
-    phases: Vec<(Interval, u8)>,
+    phases: Vec<CodingPart>,
 }
 
 impl Geometry {
@@ -144,7 +153,7 @@ impl Geometry {
                 other
                     .phases
                     .len()
-                    .saturating_mul(2 * size_of::<(Interval, u8)>()),
+                    .saturating_mul(2 * size_of::<CodingPart>()),
             )?;
             self.phases.extend_from_slice(&other.phases);
         }
@@ -157,34 +166,58 @@ impl Geometry {
         self.utr = merge(std::mem::take(&mut self.utr), 0);
     }
 
-    fn validate_coding(&mut self, profile: Profile) -> Result<(), Error> {
+    fn validate_coding(&mut self, profile: Profile, check_utr: bool) -> Result<(), Error> {
         if profile == Profile::Strict {
             return Ok(());
         }
-        if kira_intervals::blocks::block_intersections(&self.cds, &self.utr)
-            .next()
-            .is_some()
+        if check_utr
+            && kira_intervals::blocks::block_intersections(&self.cds, &self.utr)
+                .next()
+                .is_some()
         {
             return Err(invalid("annotation CDS overlaps UTR within a transcript"));
         }
         self.phases.sort_unstable();
-        self.phases.dedup();
+        let mut kept = 0;
+        for index in 0..self.phases.len() {
+            let part = self.phases[index];
+            if kept != 0 && self.phases[kept - 1].span == part.span {
+                let previous = &mut self.phases[kept - 1];
+                if previous.phase != part.phase {
+                    return Err(invalid(
+                        "conflicting annotation CDS phase for duplicate segment",
+                    ));
+                }
+                previous.exception |= part.exception;
+            } else {
+                self.phases[kept] = part;
+                kept += 1;
+            }
+        }
+        self.phases.truncate(kept);
         let minus = self.strand == Some(Strand::Minus);
         if minus {
             self.phases.reverse();
         }
         for parts in self.phases.windows(2) {
-            let (previous, phase) = parts[0];
-            let (next, next_phase) = parts[1];
-            if previous.intersection(next).is_some() {
-                // RefSeq permits overlapping CDS rows for some translation exceptions.
-                if profile == Profile::Refseq {
+            let (previous, next) = (parts[0], parts[1]);
+            let exception = profile == Profile::Refseq && (previous.exception || next.exception);
+            if previous.span.intersection(next.span).is_some() {
+                if exception {
                     continue;
                 }
                 return Err(invalid("overlapping CDS phase segments"));
             }
-            let expected = (3 + u64::from(phase) - previous.len() % 3) % 3;
-            if u64::from(next_phase) != expected {
+            let gap = if minus {
+                previous.span.start() - next.span.end()
+            } else {
+                next.span.start() - previous.span.end()
+            };
+            if exception && (1..=2).contains(&gap) {
+                continue;
+            }
+            let expected = (3 + u64::from(previous.phase) - previous.span.len() % 3) % 3;
+            if u64::from(next.phase) != expected {
                 return Err(invalid("inconsistent annotation CDS phase across segments"));
             }
         }
@@ -241,7 +274,7 @@ impl Node {
         contig: &str,
         strand: Strand,
         interval: Interval,
-        phase: Option<u8>,
+        phase: Option<CodingPart>,
     ) -> Result<(), Error> {
         if self.kind.is_model() && self.declared.replace(interval).is_some() {
             return Err(invalid("duplicate annotation model identifier"));
@@ -253,8 +286,8 @@ impl Node {
             self.memory.grow(4 * size_of::<Interval>())?;
         }
         if let Some(phase) = phase {
-            self.memory.grow(4 * size_of::<(Interval, u8)>())?;
-            self.geometry.phases.push((interval, phase));
+            self.memory.grow(4 * size_of::<CodingPart>())?;
+            self.geometry.phases.push(phase);
         }
         self.geometry.observe(contig, strand, interval)?;
         match self.kind {
@@ -319,9 +352,15 @@ fn gff_keys(attributes: &str, line: usize) -> Result<(Key, Vec<Key>), Error> {
     ))
 }
 
-fn gtf_ids(mut attributes: &str) -> Result<(Option<Key>, Option<Key>), Error> {
-    let mut gene = None;
-    let mut transcript = None;
+#[derive(Default)]
+struct GtfIds {
+    gene: Option<Key>,
+    transcript: Option<Key>,
+    protein: Option<String>,
+}
+
+fn gtf_ids(mut attributes: &str) -> Result<GtfIds, Error> {
+    let mut ids = GtfIds::default();
     while !attributes.trim().is_empty() && attributes.trim() != "." {
         attributes = attributes.trim_start();
         let split = attributes
@@ -350,7 +389,7 @@ fn gtf_ids(mut attributes: &str) -> Result<(Option<Key>, Option<Key>), Error> {
             let end = remainder.find(';').unwrap_or(remainder.len());
             value.push_str(remainder[..end].trim_end());
             attributes = &remainder[end..];
-            if matches!(key, "gene_id" | "transcript_id") {
+            if matches!(key, "gene_id" | "transcript_id" | "protein_id") {
                 return Err(invalid("GTF model identifiers must be quoted"));
             }
         }
@@ -360,17 +399,19 @@ fn gtf_ids(mut attributes: &str) -> Result<(Option<Key>, Option<Key>), Error> {
                 .ok_or_else(|| invalid("expected GTF attribute separator"))?;
         }
         let duplicate = match key {
-            "gene_id" => gene.replace(Key::Gene(valid_id(value)?)).is_some(),
-            "transcript_id" => transcript
+            "gene_id" => ids.gene.replace(Key::Gene(valid_id(value)?)).is_some(),
+            "transcript_id" => ids
+                .transcript
                 .replace(Key::Transcript(valid_id(value)?))
                 .is_some(),
+            "protein_id" if !value.is_empty() => ids.protein.replace(valid_id(value)?).is_some(),
             _ => false,
         };
         if duplicate {
             return Err(invalid("duplicate GTF model identifier attribute"));
         }
     }
-    Ok((gene, transcript))
+    Ok(ids)
 }
 
 fn resolve(
@@ -491,22 +532,44 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
             continue;
         };
         let phase = fields.nth(4).expect("GFF or GTF record has nine columns");
+        let attrs = fields.next().expect("GFF or GTF record has nine columns");
         let phase = if kind == Kind::Cds && profile != Profile::Strict {
-            Some(
-                phase
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|&value| value <= 2)
-                    .ok_or_else(|| invalid("annotation CDS phase must be 0, 1 or 2"))?,
-            )
+            let phase = phase
+                .parse::<u8>()
+                .ok()
+                .filter(|&value| value <= 2)
+                .ok_or_else(|| invalid("annotation CDS phase must be 0, 1 or 2"))?;
+            let exception = profile == Profile::Refseq
+                && attrs.split(';').any(|field| {
+                    let Some(value) = field.strip_prefix("exception=") else {
+                        return false;
+                    };
+                    matches!(
+                        value,
+                        "ribosomal slippage"
+                            | "ribosomal%20slippage"
+                            | "unclassified translation discrepancy"
+                            | "unclassified%20translation%20discrepancy"
+                            | "annotated by transcript or proteomic data"
+                            | "annotated%20by%20transcript%20or%20proteomic%20data"
+                    )
+                });
+            Some(CodingPart {
+                span: row.interval,
+                phase,
+                exception,
+            })
         } else {
             None
         };
-        let attrs = fields.next().expect("GFF or GTF record has nine columns");
         let (id, mut parents) = if format == Format::Gff {
             gff_keys(attrs, line)?
         } else {
-            let (gene, transcript) = gtf_ids(attrs)?;
+            let GtfIds {
+                gene,
+                transcript,
+                protein,
+            } = gtf_ids(attrs)?;
             if let (Some(transcript), Some(gene)) = (&transcript, &gene) {
                 if let Some(old) = links.get(transcript) {
                     if old != gene {
@@ -523,7 +586,21 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
                     transcript.ok_or_else(|| invalid("missing GTF transcript_id"))?,
                     gene.into_iter().collect(),
                 ),
-                _ => (Key::Anonymous(line), transcript.into_iter().collect()),
+                _ => {
+                    let id = if kind == Kind::Cds && profile != Profile::Strict {
+                        protein.and_then(|protein| {
+                            transcript.as_ref().map(|transcript| {
+                                Key::Protein(transcript.name().to_owned(), protein)
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    (
+                        id.unwrap_or(Key::Anonymous(line)),
+                        transcript.into_iter().collect(),
+                    )
+                }
             }
         };
         if kind.is_model() && matches!(id, Key::Anonymous(_)) {
@@ -573,8 +650,13 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     while let Some(key) = ready.pop() {
         let mut child = nodes.remove(&key).expect("ready node exists");
         child.geometry.merge_parts();
+        let named_cds = child.kind == Kind::Cds && !matches!(key, Key::Anonymous(_));
+        if named_cds || matches!(child.kind, Kind::Transcript | Kind::Gene) {
+            child
+                .geometry
+                .validate_coding(profile, child.kind == Kind::Transcript)?;
+        }
         if child.kind == Kind::Transcript {
-            child.geometry.validate_coding(profile)?;
             if child.geometry.exons.is_empty() {
                 // CDS and UTR can describe the exon footprint in a sparse annotation.
                 child.memory.grow(
@@ -594,9 +676,18 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 .get_mut(parent_key)
                 .expect("parent processed after child");
             if profile.includes(child.kind, parent) {
+                let direct_cds = parent.kind == Kind::Gene && child.kind == Kind::Cds;
+                if direct_cds && !named_cds && model != Kind::Gene {
+                    parent
+                        .memory
+                        .grow(child.geometry.phases.len() * 2 * size_of::<CodingPart>())?;
+                    parent
+                        .geometry
+                        .phases
+                        .extend_from_slice(&child.geometry.phases);
+                }
                 let project = parent.kind != Kind::Gene || model == Kind::Gene;
-                if project && parent.kind == Kind::Gene && child.kind == Kind::Cds {
-                    child.geometry.validate_coding(profile)?;
+                if project && direct_cds {
                     // RefSeq can describe a coding footprint directly under the gene.
                     parent
                         .memory
@@ -608,7 +699,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
                     parent.declared,
                     &mut parent.memory,
                     project,
-                    parent.kind == Kind::Transcript,
+                    (parent.kind == Kind::Transcript || direct_cds) && !named_cds,
                 )?;
             } else {
                 invalid_edge = true;

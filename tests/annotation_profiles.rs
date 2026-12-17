@@ -72,3 +72,48 @@ c\tensembl\tfive_prime_UTR\t25\t30\t.\t-\t.\tgene_id \"g\"; transcript_id \"t\";
         assert!(result.stdout.is_empty());
     }
 }
+
+#[test]
+fn refseq_validates_each_cds_and_requires_context_for_overlaps() {
+    let annotation = "c\tRefSeq\tgene\t1\t31\t.\t+\t.\tID=g\n\
+c\tRefSeq\tmRNA\t1\t31\t.\t+\t.\tID=t;Parent=g\n\
+c\tRefSeq\tCDS\t1\t5\t.\t+\t0\tID=a;Parent=t\n\
+c\tRefSeq\tCDS\t10\t15\t.\t+\t1\tID=a;Parent=t\n\
+c\tRefSeq\tCDS\t3\t6\t.\t+\t0\tID=b;Parent=t\n";
+    assert!(success(run(annotation, "gff3", "refseq", "transcript")).contains("\tt\t"));
+    let overlap = annotation.replace("\t10\t15\t", "\t5\t15\t");
+    assert!(
+        !run(&overlap, "gff3", "refseq", "transcript")
+            .status
+            .success()
+    );
+    let marked = overlap.replace(
+        "ID=a;Parent=t\n",
+        "ID=a;Parent=t;exception=ribosomal%20slippage\n",
+    );
+    assert!(
+        run(&marked, "gff3", "refseq", "transcript")
+            .status
+            .success()
+    );
+    let conflict = format!("{marked}c\tRefSeq\tCDS\t1\t5\t.\t+\t1\tID=a;Parent=t\n");
+    assert!(
+        !run(&conflict, "gff3", "refseq", "transcript")
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn invalid_direct_cds_is_rejected_for_either_output_model() {
+    let annotation = "c\tRefSeq\tCDS\t1\t4\t.\t+\t0\tID=a;Parent=g\n\
+c\tRefSeq\tCDS\t7\t12\t.\t+\t0\tID=a;Parent=g\n\
+c\tRefSeq\tgene\t1\t31\t.\t+\t.\tID=g\n";
+    for model in ["transcript", "gene"] {
+        let result = run(annotation, "gff3", "refseq", model);
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("inconsistent annotation CDS phase")
+        );
+    }
+}
