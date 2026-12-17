@@ -67,13 +67,13 @@ fn schema(command: &str) -> Option<Schema> {
             "",
         ),
         "coverage" => (
-            "-a -b --a-format --b-format --reference -q --missing-mapq --unit --denominator",
-            "-counts -mean -d -hist -s -S -split -p --primary-only --exclude-secondary --exclude-supplementary --exclude-duplicates --exclude-qcfail",
+            "-a -b --a-format --b-format --reference -q --missing-mapq --unit --denominator -g",
+            "-counts -mean -d -hist -sorted -s -S -split -p --primary-only --exclude-secondary --exclude-supplementary --exclude-duplicates --exclude-qcfail",
             "",
         ),
         "genomecov" => (
             "-i -g -ibam --reference",
-            "-bg -bga -d -dz -split -ignoreD",
+            "-bg -bga -d -dz -split -ignoreD -sorted",
             "",
         ),
         "multiinter" | "unionbedg" => ("-g -filler", "-header -empty", "-i -names"),

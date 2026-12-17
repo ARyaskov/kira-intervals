@@ -56,3 +56,18 @@ keeps MAPQ 255 by default. With `-S`, an unstranded target differs from either
 mapped strand in this mode. The native mode requires a known target strand.
 The compatibility switch does not change the counting unit or imply
 compatibility with every BEDTools feature.
+
+## Sorted inputs
+
+Use `coverage -sorted` to stream coordinate-sorted A and B records in the
+same contig order (lexical by default, or provided by -g). Counts and means
+need no depth events. Breadth and histograms drain completed events.
+Per-position output drains the first active target as input advances.
+Nested targets can remain pending behind earlier rows to preserve A order.
+Arbitrary-order mate grouping requires the indexed path. Omit -sorted for
+fragment counting. The default command still accepts unsorted input.
+
+With genomecov -sorted, input order follows the supplied genome sizes or
+the alignment header. Future blocks of spliced reads stay pending until
+their coordinates are reached. Disorder can be detected after partial
+output. Always check the exit code.

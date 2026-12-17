@@ -1,0 +1,487 @@
+//! Sorted coverage. Each source feature is discarded after updating live targets.
+use super::*;
+use crate::cli::counting::{self, Feature};
+use kira_intervals::{
+    blocks::{BlockedInterval, Projected},
+    formats::{BlockPolicy, sam_blocks},
+};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+struct Depth {
+    events: BTreeMap<u64, i64>,
+    cursor: u64,
+    depth: usize,
+}
+
+impl Depth {
+    fn add(&mut self, span: Interval) {
+        if span.is_empty() {
+            return;
+        }
+        *self.events.entry(span.start()).or_default() += 1;
+        *self.events.entry(span.end()).or_default() -= 1;
+    }
+
+    // Events at the next input start may be cancelled by that input.
+    fn drain(
+        &mut self,
+        before: Option<u64>,
+        mut emit: impl FnMut(u64, u64, usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        while let Some((&at, _)) = self.events.first_key_value() {
+            if before.is_some_and(|limit| at >= limit) {
+                break;
+            }
+            let (_, change) = self.events.pop_first().unwrap();
+            if change == 0 {
+                continue;
+            }
+            if at > self.cursor {
+                emit(self.cursor, at, self.depth)?;
+            }
+            self.cursor = at;
+            self.depth = (self.depth as i64 + change) as usize;
+        }
+        Ok(())
+    }
+}
+
+struct Target {
+    feature: Projected,
+    count: usize,
+    area: u128,
+    breadth: u64,
+    depth: Depth,
+    histogram: BTreeMap<usize, u128>,
+    bytes: usize,
+}
+
+impl Target {
+    fn flush(&mut self, before: Option<u64>, hist: bool) -> Result<(), Error> {
+        self.depth.drain(before, |start, end, depth| {
+            if depth > 0 {
+                self.breadth += end - start;
+                if hist {
+                    *self.histogram.entry(depth).or_default() += u128::from(end - start);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+struct Report<'a> {
+    out: Output<'a>,
+    by_block: bool,
+    hist: bool,
+    positions: bool,
+    counts: bool,
+    mean: bool,
+    totals: BTreeMap<usize, u128>,
+    length: u128,
+}
+
+impl Report<'_> {
+    fn positions_until(&mut self, target: &mut Target, before: Option<u64>) -> Result<(), Error> {
+        let (row, parts) = &target.feature;
+        let query = BlockedInterval::new(&row.interval, parts.as_ref().filter(|_| self.by_block));
+        let mut emit = |start: u64, end: u64, depth: usize| -> Result<(), Error> {
+            let first = query.parts.partition_point(|block| block.end() <= start);
+            for block in query.parts[first..]
+                .iter()
+                .take_while(|block| block.start() < end)
+            {
+                for pos in start.max(block.start())..end.min(block.end()) {
+                    writeln!(
+                        self.out,
+                        "{}\t{}\t{depth}",
+                        row.payload,
+                        pos - row.interval.start() + 1
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        target.depth.drain(before, &mut emit)?;
+        if before.is_none() {
+            emit(target.depth.cursor, row.interval.end(), 0)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, mut target: Target) -> Result<(), Error> {
+        let (row, parts) = &target.feature;
+        let query = BlockedInterval::new(&row.interval, parts.as_ref().filter(|_| self.by_block));
+        let len = query.length;
+        let name = &row.payload;
+        if self.counts {
+            writeln!(self.out, "{name}\t{}", target.count)?;
+        } else if self.mean {
+            writeln!(self.out, "{name}\t{:.7}", ratio(target.area, len.into()))?;
+        } else if self.positions {
+            self.positions_until(&mut target, None)?;
+        } else {
+            target.flush(None, self.hist)?;
+            let name = &target.feature.0.payload;
+            if self.hist {
+                if len > target.breadth {
+                    target.histogram.insert(0, (len - target.breadth).into());
+                }
+                self.length += u128::from(len);
+                for (depth, bases) in target.histogram {
+                    *self.totals.entry(depth).or_default() += bases;
+                    writeln!(
+                        self.out,
+                        "{name}\t{depth}\t{bases}\t{len}\t{:.7}",
+                        ratio(bases, len.into())
+                    )?;
+                }
+            } else {
+                writeln!(
+                    self.out,
+                    "{name}\t{}\t{}\t{len}\t{:.7}",
+                    target.count,
+                    target.breadth,
+                    ratio(target.breadth.into(), len.into())
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn targets(
+    args: &Args,
+    alignment: bool,
+    text: bool,
+    by_block: bool,
+    out: Output<'_>,
+) -> Result<(), Error> {
+    if args.get("--unit") == Some("fragment") {
+        return Err(invalid(
+            "fragment grouping requires the indexed coverage path; omit -sorted",
+        ));
+    }
+    let a = args.require("-a")?;
+    let b = args.require("-b")?;
+    check_stdin([a, b].into_iter().chain(args.get("-g")))?;
+    let dictionary = args.get("-g").map(|_| genome(args)).transpose()?;
+    let mut order = InputOrder::new(dictionary.as_deref());
+    let ranks = order.ranks.clone();
+    let rank = |name: &str| -> Result<usize, Error> {
+        match &ranks {
+            Some(map) => map
+                .get(name)
+                .copied()
+                .ok_or_else(|| invalid(format!("unknown contig {name:?} in sorted input"))),
+            None => Ok(0),
+        }
+    };
+    let filter = Filter::new(args)?;
+    let (reader, _) = args.reader(a, "--a-format")?;
+    let mut rows = reader.projected(filter.split).map(|item| {
+        let pair = item?;
+        order.check(&pair.0, false)?;
+        Ok::<_, Error>(pair)
+    });
+    let mut next = rows.next().transpose()?;
+    let mut report = Report {
+        out,
+        by_block,
+        hist: args.has("-hist"),
+        positions: args.has("-d"),
+        counts: args.has("-counts"),
+        mean: args.has("-mean"),
+        totals: BTreeMap::new(),
+        length: 0,
+    };
+    let mut live = VecDeque::<Target>::new();
+    let mut previous: Option<(usize, String, u64)> = None;
+    let mut memory = args.memory()?;
+    let mut update = |feature: Feature<'_>, budget: &mut usize| -> Result<(), Error> {
+        let key = rank(feature.contig)?;
+        let start = feature.span.start();
+        let here = (key, feature.contig);
+        if let Some((prev, name, pos)) = &previous
+            && (*prev, name.as_str(), *pos) > (key, feature.contig, start)
+        {
+            return Err(invalid("coverage B input is out of order"));
+        }
+        previous = Some((key, feature.contig.to_owned(), start));
+        loop {
+            while let Some(front) = live.front() {
+                let row = &front.feature.0;
+                if row.contig == feature.contig && row.interval.end() > start {
+                    break;
+                }
+                let done = live.pop_front().unwrap();
+                *budget += done.bytes;
+                report.finish(done)?;
+            }
+            let Some((row, _)) = &next else { break };
+            let row_key = (rank(&row.contig)?, row.contig.as_str());
+            if row_key > here || (row_key == here && row.interval.start() >= feature.span.end()) {
+                break;
+            }
+            let pair = next.take().unwrap();
+            next = rows.next().transpose()?;
+            let bytes = 384
+                + pair.0.contig.len()
+                + pair.0.payload.len()
+                + pair.1.as_ref().map_or(0, |b| b.heap_bytes());
+            *budget = budget
+                .checked_sub(bytes)
+                .ok_or_else(|| invalid("active coverage targets exceed --memory-limit"))?;
+            live.push_back(Target {
+                feature: pair,
+                count: 0,
+                area: 0,
+                breadth: 0,
+                depth: Depth::default(),
+                histogram: BTreeMap::new(),
+                bytes,
+            });
+        }
+        for (i, target) in live.iter_mut().enumerate() {
+            let row = &target.feature.0;
+            if row.interval.start() >= feature.span.end() {
+                break;
+            }
+            if row.interval.end() <= start || !filter.strand_matches(row.strand, feature.strand) {
+                continue;
+            }
+            let old = target.depth.events.len() + target.histogram.len();
+            if report.positions && i == 0 {
+                report.positions_until(target, Some(start))?;
+            } else if !report.positions && !report.counts && !report.mean {
+                target.flush(Some(start), report.hist)?;
+            }
+            let (row, parts) = &target.feature;
+            let query = BlockedInterval::new(&row.interval, parts.as_ref());
+            let mut hit = false;
+            for part in block_intersections(query.parts, feature.blocks) {
+                hit = true;
+                if report.counts {
+                    break;
+                }
+                if report.mean {
+                    target.area += u128::from(part.len());
+                } else {
+                    target.depth.add(part);
+                }
+            }
+            target.count += usize::from(hit);
+            let new = target.depth.events.len() + target.histogram.len();
+            *budget = (*budget + old * 64)
+                .checked_sub(new * 64)
+                .ok_or_else(|| invalid("coverage events exceed --memory-limit"))?;
+            target.bytes = target.bytes - old * 64 + new * 64;
+        }
+        Ok(())
+    };
+    if alignment {
+        counting::visit(args, b, text, false, &mut memory, &mut update)?;
+    } else {
+        for pair in args.reader(b, "--b-format")?.0.projected(filter.split) {
+            let (row, parts) = pair?;
+            update(
+                Feature {
+                    contig: &row.contig,
+                    strand: row.strand,
+                    span: row.interval,
+                    blocks: BlockedInterval::new(&row.interval, parts.as_ref()).parts,
+                },
+                &mut memory,
+            )?;
+        }
+    }
+    for target in live {
+        report.finish(target)?;
+    }
+    for pair in next.into_iter().map(Ok).chain(rows) {
+        let feature = pair?;
+        report.finish(Target {
+            feature,
+            count: 0,
+            area: 0,
+            breadth: 0,
+            depth: Depth::default(),
+            histogram: BTreeMap::new(),
+            bytes: 0,
+        })?;
+    }
+    for (depth, bases) in report.totals {
+        writeln!(
+            report.out,
+            "all\t{depth}\t{bases}\t{}\t{:.7}",
+            report.length,
+            ratio(bases, report.length)
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn genome_depth(args: &Args, out: Output<'_>) -> Result<(), Error> {
+    let policy = BlockPolicy {
+        split_skips: args.has("-split"),
+        split_deletions: !args.has("-ignoreD"),
+    };
+    let limit = args.memory()?;
+    #[cfg(feature = "alignment")]
+    let mut binary = None;
+    let genome = if let Some(path) = args.get("-ibam") {
+        args.one_of(&["-i", "-ibam"])?;
+        if args.has("-g") || args.has("--format") {
+            return Err(invalid("-ibam uses the alignment dictionary"));
+        }
+        #[cfg(not(feature = "alignment"))]
+        {
+            let _ = path;
+            return Err(invalid("-ibam requires the alignment feature"));
+        }
+        #[cfg(feature = "alignment")]
+        {
+            let input = crate::cli::alignment::alignment_input(path, args)?;
+            let dictionary = input
+                .header()
+                .reference_sequences()
+                .iter()
+                .map(|(key, r)| {
+                    let name = std::str::from_utf8(key.as_ref())
+                        .map_err(|_| invalid("invalid reference name"))?;
+                    Ok::<_, Error>((
+                        args.references.canonical(name).to_owned(),
+                        r.length().get() as u64,
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            binary = Some(input);
+            dictionary
+        }
+    } else {
+        if args.has("--reference") {
+            return Err(invalid("--reference requires -ibam"));
+        }
+        check_stdin([args.input()?, args.require("-g")?])?;
+        genome(args)?
+    };
+    let ids: HashMap<_, _> = genome
+        .iter()
+        .enumerate()
+        .map(|(i, (c, _))| (c.as_str(), i))
+        .collect();
+    let mut depth = Depth::default();
+    let mut totals = BTreeMap::new();
+    let mut histogram = BTreeMap::new();
+    let mut total = 0u128;
+    let mut id = 0;
+    let mut last = 0;
+    let mut feed = |row: Option<(&str, Interval, &[Interval])>| -> Result<(), Error> {
+        let next = if let Some((contig, span, _)) = row {
+            let &rank = ids
+                .get(contig)
+                .ok_or_else(|| invalid("unknown genome contig"))?;
+            if rank < id || (rank == id && span.start() < last) {
+                return Err(invalid("genomecov input is out of order"));
+            }
+            if span.end() > genome[rank].1 {
+                return Err(invalid("interval exceeds genome length"));
+            }
+            last = span.start();
+            rank
+        } else {
+            genome.len()
+        };
+        while id < genome.len() {
+            let (contig, len) = &genome[id];
+            let mut emit = |start: u64, end: u64, n: usize| -> Result<(), Error> {
+                if args.has("-bg") || args.has("-bga") {
+                    if n > 0 || args.has("-bga") {
+                        writeln!(out, "{contig}\t{start}\t{end}\t{n}")?;
+                    }
+                } else if args.has("-d") || args.has("-dz") {
+                    if n > 0 || args.has("-d") {
+                        for p in start..end {
+                            writeln!(out, "{contig}\t{}\t{n}", p + u64::from(args.has("-d")))?;
+                        }
+                    }
+                } else {
+                    *histogram.entry(n).or_insert(0u128) += u128::from(end - start);
+                }
+                Ok(())
+            };
+            if id == next {
+                let (_, span, blocks) = row.unwrap();
+                depth.drain(Some(span.start()), emit)?;
+                for &part in blocks {
+                    depth.add(part);
+                }
+                if depth.events.len() > limit / 64 {
+                    return Err(invalid("active depth events exceed --memory-limit"));
+                }
+                break;
+            }
+            depth.drain(None, &mut emit)?;
+            if depth.cursor < *len {
+                emit(depth.cursor, *len, 0)?;
+            }
+            for (n, bases) in std::mem::take(&mut histogram) {
+                *totals.entry(n).or_insert(0u128) += bases;
+                writeln!(
+                    out,
+                    "{contig}\t{n}\t{bases}\t{len}\t{}",
+                    report_ratio(bases, (*len).into())
+                )?;
+            }
+            total += u128::from(*len);
+            depth = Depth::default();
+            id += 1;
+        }
+        Ok(())
+    };
+    #[cfg(feature = "alignment")]
+    if let Some(mut input) = binary {
+        while let Some(read) = input.next_mapped()? {
+            let parts: Vec<_> = read.project(policy).collect();
+            feed(Some((
+                args.references.canonical(read.contig),
+                read.interval(),
+                &parts,
+            )))?;
+        }
+    }
+    if !args.has("-ibam") {
+        let (reader, format) = args.reader(args.input()?, "--format")?;
+        if args.has("-ignoreD") && format != Format::Sam {
+            return Err(invalid("-ignoreD requires alignment input"));
+        }
+        for pair in reader.projected(policy.split_skips && format != Format::Sam) {
+            let (row, blocks) = pair?;
+            let sam;
+            let parts = if format == Format::Sam {
+                sam = sam_blocks(
+                    row.payload
+                        .split('\t')
+                        .nth(5)
+                        .ok_or_else(|| invalid("missing SAM CIGAR"))?,
+                    row.interval.start(),
+                    policy,
+                )?;
+                &sam[..]
+            } else {
+                BlockedInterval::new(&row.interval, blocks.as_ref()).parts
+            };
+            feed(Some((&row.contig, row.interval, parts)))?;
+        }
+    }
+    feed(None)?;
+    for (n, bases) in totals {
+        writeln!(
+            out,
+            "genome\t{n}\t{bases}\t{total}\t{}",
+            report_ratio(bases, total)
+        )?;
+    }
+    Ok(())
+}

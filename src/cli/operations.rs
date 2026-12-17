@@ -224,6 +224,8 @@ fn load_alignment_spans(
     Ok((rows, blocks))
 }
 
+mod streaming;
+
 fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     let a_path = args.require("-a")?;
     let b_path = args.require("-b")?;
@@ -261,28 +263,35 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     if !binary_alignment && args.has("--reference") {
         return Err(invalid("--reference requires BAM/CRAM B input"));
     }
+    if args.has("-g") && !args.has("-sorted") {
+        return Err(invalid("coverage -g requires -sorted"));
+    }
+    if !alignment
+        && command == "coverage"
+        && [
+            "--unit",
+            "-p",
+            "-q",
+            "--primary-only",
+            "--exclude-duplicates",
+            "--exclude-qcfail",
+            "--exclude-secondary",
+            "--exclude-supplementary",
+            "--missing-mapq",
+        ]
+        .iter()
+        .any(|s| args.has(s))
+    {
+        return Err(invalid("alignment filters require SAM, BAM or CRAM input"));
+    }
+    if args.has("-sorted") {
+        return streaming::targets(args, alignment, text_alignment, by_block, out);
+    }
     let (a, a_format, b, blocks) = if alignment {
         let (rows, blocks) = load_alignment_spans(args, b_path, text_alignment)?;
         let (reader, format) = args.reader(a_path, "--a-format")?;
         (reader, format, rows, blocks)
     } else {
-        if command == "coverage"
-            && [
-                "--unit",
-                "-p",
-                "-q",
-                "--primary-only",
-                "--exclude-duplicates",
-                "--exclude-qcfail",
-                "--exclude-secondary",
-                "--exclude-supplementary",
-                "--missing-mapq",
-            ]
-            .iter()
-            .any(|s| args.has(s))
-        {
-            return Err(invalid("alignment filters require SAM, BAM or CRAM input"));
-        }
         let (reader, _) = args.reader(b_path, "--b-format")?;
         let mut budget = args.memory()?;
         let mut rows = Vec::new();
@@ -625,6 +634,9 @@ fn genomecov_input(args: &Args) -> Result<GenomeCoverageInput, Error> {
 
 fn genomecov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     args.one_of(&["-bg", "-bga", "-d", "-dz"])?;
+    if args.has("-sorted") {
+        return streaming::genome_depth(args, out);
+    }
     let (genome, mut contigs) = genomecov_input(args)?;
     let mut total_counts = BTreeMap::new();
     let mut grand_total = 0u128;
