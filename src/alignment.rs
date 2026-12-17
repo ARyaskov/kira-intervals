@@ -3,6 +3,7 @@
 use std::{fs::File, io, path::Path};
 
 use kira_bam::BamReader;
+use noodles_sam::header::record::value::map::reference_sequence::tag::MOLECULE_TOPOLOGY;
 use noodles_sam::{
     Header,
     alignment::{
@@ -16,6 +17,7 @@ use noodles_sam::{
 
 use crate::{
     Error, Hardware, Interval, Strand,
+    blocks::Blocks,
     formats::{BlockPolicy, ReferenceBounds, alignment_interval},
 };
 
@@ -63,7 +65,6 @@ impl<'a> Alignment<'a> {
                     .ok_or_else(|| invalid("alignment CIGAR span overflows u64"))?;
             }
         }
-        use noodles_sam::header::record::value::map::reference_sequence::tag::MOLECULE_TOPOLOGY;
         let bounds = ReferenceBounds::new(
             reference.length().get() as u64,
             reference
@@ -117,6 +118,11 @@ impl<'a> Alignment<'a> {
             split_skips: true,
             split_deletions,
         })
+    }
+
+    /// Retain the ordered reference blocks under a caller's split policy.
+    pub fn projected_blocks(&self, policy: BlockPolicy) -> Blocks {
+        Blocks::decoded(self.project(policy).collect())
     }
 
     /// Project aligned blocks according to the caller's coverage semantics.
@@ -179,6 +185,19 @@ impl AlignmentReader {
         Hardware::detect()?;
         let reader = BamReader::from_reader(input, reference)
             .map_err(|err| invalid(format!("cannot open alignment stream: {err:#}")))?;
+        for (name, sequence) in reader.header().reference_sequences() {
+            let name: &[u8] = name.as_ref();
+            if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
+                return Err(invalid("SAM @SQ requires a valid SN reference name"));
+            }
+            ReferenceBounds::new(
+                sequence.length().get() as u64,
+                sequence
+                    .other_fields()
+                    .get(&MOLECULE_TOPOLOGY)
+                    .map(AsRef::as_ref),
+            )?;
+        }
         Ok(Self {
             reader,
             record: RecordBuf::default(),
@@ -190,20 +209,27 @@ impl AlignmentReader {
         self.reader.header()
     }
 
+    fn advance(&mut self) -> Result<bool, Error> {
+        self.reader
+            .read_record_buf(&mut self.record)
+            .map_err(|err| invalid(format!("cannot decode alignment record: {err:#}")))
+    }
+
+    /// Advance one record and borrow the decoded fields and their header.
+    pub fn next_record(&mut self) -> Result<Option<(&Header, &RecordBuf)>, Error> {
+        Ok(self
+            .advance()?
+            .then_some((self.reader.header(), &self.record)))
+    }
+
     /// Advance to the next mapped record and borrow its interval fields.
     pub fn next_mapped(&mut self) -> Result<Option<Alignment<'_>>, Error> {
-        loop {
-            if !self
-                .reader
-                .read_record_buf(&mut self.record)
-                .map_err(|err| invalid(format!("cannot decode alignment record: {err:#}")))?
-            {
-                return Ok(None);
-            }
+        while self.advance()? {
             if !self.record.flags().is_unmapped() {
                 return Alignment::from_record(self.reader.header(), &self.record);
             }
         }
+        Ok(None)
     }
 }
 

@@ -1,6 +1,7 @@
 mod aggregate;
 #[cfg(feature = "alignment")]
 mod alignment;
+mod alignment_join;
 use aggregate::Aggregate;
 mod compact;
 mod counting;
@@ -59,7 +60,7 @@ fn schema(command: &str) -> Option<Schema> {
         "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
         "transcripts" => ("-i --annotation-format --model --missing-parent", "", ""),
         "intersect" | "explain" => (
-            "-a -f -F -g --index --algorithm --tmp-dir --a-format --b-format --reference --b-fields",
+            "-a -f -F -g --index --algorithm --alignment-backend --tmp-dir --a-format --b-format --reference --b-fields",
             "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --explain",
             "-b -names",
         ),

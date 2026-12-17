@@ -332,7 +332,8 @@ pub(super) fn run(
     let mut endpoint = Vec::new();
     let mut sweeps: Vec<Sweep> = Vec::new();
     for (id, path) in paths.iter().enumerate() {
-        let (reader, format) = args.reader(path, "--b-format")?;
+        let (reader, format) =
+            super::alignment_join::Reader::open(args, path, "--b-format", mode.wb || mode.misses)?;
         let label = args.list("-names").get(id).cloned().unwrap_or_else(|| {
             if args.has("-filenames") {
                 path.to_owned()
@@ -449,7 +450,8 @@ pub(super) fn run(
         .as_ref()
         .map(|index| IndexKeys::new(args, index))
         .transpose()?;
-    let (mut a_reader, a_format) = args.reader(a_path, "--a-format")?;
+    let (mut a_reader, a_format) =
+        super::alignment_join::Reader::open(args, a_path, "--a-format", true)?;
     if let Some(index) = &persistent {
         if let Some(policy) = index.projection() {
             if a_format == Format::Vcf
