@@ -17,7 +17,14 @@ commands. KIRA uses explicit empty ranges instead.
   and omit gaps. The alignment feature also supports deletion splitting
   through `bamtobed -splitD`. For SAM, BAM and CRAM, `genomecov` excludes
   deletions unless `-ignoreD` is set and excludes skips only with `-split`.
-  Unmapped records have no interval.
+  Unmapped records have no interval. Mapped records must consume at least
+  one reference base. SAM, BAM and CRAM reject intervals beyond the
+  declared reference length and require a mapped reference to appear in
+  its input dictionary when one is present. SAM without @SQ lines remains
+  supported with unknown lengths. Explicit aliases apply to matching
+  across streams after each alignment is checked against its own header.
+  Alignments crossing the origin of a reference declared with TP:circular
+  return an unsupported-geometry error.
 - BED12 blocks must be positive, ordered, nonoverlapping, and inside the
   outer span. The split intersection counts a logical record pair once and
   computes its total shared block bases.

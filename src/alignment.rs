@@ -14,7 +14,10 @@ use noodles_sam::{
     },
 };
 
-use crate::{Error, Hardware, Interval, Strand, formats::BlockPolicy};
+use crate::{
+    Error, Hardware, Interval, Strand,
+    formats::{BlockPolicy, ReferenceBounds, alignment_interval},
+};
 
 /// A mapped alignment borrowing its reference name and CIGAR.
 #[derive(Clone, Copy, Debug)]
@@ -60,16 +63,15 @@ impl<'a> Alignment<'a> {
                     .ok_or_else(|| invalid("alignment CIGAR span overflows u64"))?;
             }
         }
-        if end == start {
-            return Err(invalid(
-                "mapped alignment CIGAR consumes no reference bases",
-            ));
-        }
-        if end > reference.length().get() as u64 {
-            return Err(invalid(
-                "alignment end exceeds the declared reference length",
-            ));
-        }
+        use noodles_sam::header::record::value::map::reference_sequence::tag::MOLECULE_TOPOLOGY;
+        let bounds = ReferenceBounds::new(
+            reference.length().get() as u64,
+            reference
+                .other_fields()
+                .get(&MOLECULE_TOPOLOGY)
+                .map(AsRef::as_ref),
+        )?;
+        let interval = alignment_interval(start, end, Some(bounds))?;
         let strand = if flags.is_reverse_complemented() {
             Strand::Minus
         } else {
@@ -87,7 +89,7 @@ impl<'a> Alignment<'a> {
         Ok(Some(Self {
             read_group,
             contig,
-            interval: Interval::new(start, end)?,
+            interval,
             strand,
             name,
             flags,

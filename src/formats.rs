@@ -183,6 +183,8 @@ pub struct IntervalReader<R> {
     aliases: Option<Arc<HashMap<String, String>>>,
     references: Option<Arc<crate::reference::ReferenceDictionary>>,
     declared: std::collections::HashSet<String>,
+    sam_references: HashMap<String, ReferenceBounds>,
+    sam_body_started: bool,
     variant_overlap: VariantOverlap,
     vcf_version: Option<String>,
     finished: bool,
@@ -203,6 +205,8 @@ impl<R: BufRead> IntervalReader<R> {
             aliases: None,
             references: None,
             declared: Default::default(),
+            sam_references: HashMap::new(),
+            sam_body_started: false,
             variant_overlap: VariantOverlap::default(),
             vcf_version: None,
             finished: false,
@@ -319,6 +323,19 @@ impl<R: BufRead> IntervalReader<R> {
                             .is_some_and(|rest| rest.starts_with('\t'))
                     }))
             {
+                if self.format == Format::Sam && line.starts_with("@SQ\t") {
+                    if self.sam_body_started {
+                        return Err(invalid("SAM @SQ declaration after alignment data"));
+                    }
+                    let (name, bounds) = sam_reference(line)?;
+                    if self
+                        .sam_references
+                        .insert(name.to_owned(), bounds)
+                        .is_some()
+                    {
+                        return Err(invalid(format!("duplicate SAM reference {name:?}")));
+                    }
+                }
                 if let Some(dictionary) = &self.references
                     && let Some(name) = dictionary.header(self.format, line)?
                     && !self.declared.insert(name.clone())
@@ -329,6 +346,7 @@ impl<R: BufRead> IntervalReader<R> {
                 }
                 return Ok(Some(project(EntryView::Header(line))));
             }
+            self.sam_body_started |= self.format == Format::Sam;
             if let Some(mut record) = parse_with_columns(
                 line,
                 self.format,
@@ -336,6 +354,7 @@ impl<R: BufRead> IntervalReader<R> {
                 self.variant_overlap,
                 self.vcf_version.as_deref(),
                 self.capture.then_some(&mut self.blocks),
+                Some(&self.sam_references),
             )? {
                 if let Some(references) = &self.references {
                     record.contig = references.canonical(record.contig);
@@ -439,6 +458,7 @@ pub fn parse_record(line: &str, format: Format) -> Result<Option<Record>, Error>
         VariantOverlap::default(),
         None,
         None,
+        None,
     )
     .map(|r| r.map(Into::into))
 }
@@ -450,6 +470,7 @@ fn parse_with_columns<'a>(
     mode: VariantOverlap,
     version: Option<&str>,
     geometry: Option<&mut Option<Blocks>>,
+    sam_references: Option<&HashMap<String, ReferenceBounds>>,
 ) -> Result<Option<RecordView<'a>>, Error> {
     if line.bytes().any(|byte| matches!(byte, 0 | b'\n' | b'\r')) {
         return Err(invalid("record contains a forbidden control character"));
@@ -562,7 +583,21 @@ fn parse_with_columns<'a>(
             } else {
                 Strand::Minus
             };
-            (columns[2], Interval::new(start, end)?, direction)
+            let bounds = if let Some(references) = sam_references.filter(|map| !map.is_empty()) {
+                Some(*references.get(columns[2]).ok_or_else(|| {
+                    invalid(format!(
+                        "mapped alignment reference {:?} is absent from the SAM @SQ dictionary",
+                        columns[2]
+                    ))
+                })?)
+            } else {
+                None
+            };
+            (
+                columns[2],
+                alignment_interval(start, end, bounds)?,
+                direction,
+            )
         }
         Format::Tsv => unreachable!(),
     };
@@ -629,6 +664,81 @@ fn bed_blocks(
         return Err(invalid("BED12 lists do not match block count"));
     }
     Ok(blocks)
+}
+
+// Each decoder resolves the bounds in its own input dictionary before
+// applying this shared rule. Cross-stream aliases cannot add header entries.
+#[derive(Clone, Copy)]
+pub(crate) struct ReferenceBounds {
+    length: u64,
+    circular: bool,
+}
+
+impl ReferenceBounds {
+    pub(crate) fn new(length: u64, topology: Option<&[u8]>) -> Result<Self, Error> {
+        if length == 0 {
+            return Err(invalid("alignment reference length must be positive"));
+        }
+        let circular = match topology {
+            None | Some(b"linear") => false,
+            Some(b"circular") => true,
+            _ => return Err(invalid("SAM reference topology must be linear or circular")),
+        };
+        Ok(Self { length, circular })
+    }
+}
+
+fn sam_reference(line: &str) -> Result<(&str, ReferenceBounds), Error> {
+    let mut name = None;
+    let mut length = None;
+    let mut topology = None;
+    for field in line.split('\t').skip(1) {
+        let previous = if let Some(value) = field.strip_prefix("SN:") {
+            name.replace(value)
+        } else if let Some(value) = field.strip_prefix("LN:") {
+            length.replace(value)
+        } else if let Some(value) = field.strip_prefix("TP:") {
+            topology.replace(value)
+        } else {
+            continue;
+        };
+        if previous.is_some() {
+            return Err(invalid("duplicate SAM @SQ reference field"));
+        }
+    }
+    let name = name
+        .filter(|name| !name.is_empty() && !name.bytes().any(|b| !b.is_ascii_graphic()))
+        .ok_or_else(|| invalid("SAM @SQ requires a valid SN reference name"))?;
+    let length = number(length.ok_or_else(|| invalid("SAM @SQ requires an LN reference length"))?)?;
+    Ok((
+        name,
+        ReferenceBounds::new(length, topology.map(str::as_bytes))?,
+    ))
+}
+
+pub(crate) fn alignment_interval(
+    start: u64,
+    end: u64,
+    bounds: Option<ReferenceBounds>,
+) -> Result<Interval, Error> {
+    if end == start {
+        return Err(invalid(
+            "mapped alignment CIGAR consumes no reference bases",
+        ));
+    }
+    if let Some(bounds) = bounds
+        && end > bounds.length
+    {
+        if bounds.circular && start < bounds.length {
+            return Err(invalid(
+                "alignment spans the origin of a circular reference, which is unsupported",
+            ));
+        }
+        return Err(invalid(
+            "alignment end exceeds the declared reference length",
+        ));
+    }
+    Interval::new(start, end)
 }
 
 /// Reference-consuming operations to exclude from projected coverage blocks.
