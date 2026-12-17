@@ -23,6 +23,7 @@ pub struct Alignment<'a> {
     interval: Interval,
     pub strand: Strand,
     pub name: &'a str,
+    pub read_group: Option<&'a str>,
     pub flags: Flags,
     pub mapping_quality: Option<u8>,
     cigar: &'a [Op],
@@ -74,7 +75,17 @@ impl<'a> Alignment<'a> {
         } else {
             Strand::Plus
         };
+        use noodles_sam::alignment::{record::data::field::Tag, record_buf::data::field::Value};
+        let read_group = match record.data().get(&Tag::READ_GROUP) {
+            Some(Value::String(group)) => Some(
+                std::str::from_utf8(group.as_ref())
+                    .map_err(|_| invalid("invalid read group name"))?,
+            ),
+            Some(_) => return Err(invalid("invalid read group tag")),
+            None => None,
+        };
         Ok(Some(Self {
+            read_group,
             contig,
             interval: Interval::new(start, end)?,
             strand,

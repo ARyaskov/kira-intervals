@@ -307,11 +307,8 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let same_strand = args.has("-s");
     let other_strand = args.has("-S");
     let split = args.has("-split");
-    let allow_duplicates = args.has("-D");
-    let allow_failed_qc = args.has("-F");
-    let proper_pairs = args.has("-p");
     let reciprocal = args.has("-r");
-    let mapq = args.number("-q", 0u8)?;
+    let bedtools = args.has("--bedtools");
     let fraction = args.number("-f", 1e-9_f64)?;
     if !(0.0..=1.0).contains(&fraction) {
         return Err(invalid("-f must be between zero and one"));
@@ -339,56 +336,48 @@ pub(super) fn multicov(args: &Args, out: Output<'_>) -> Result<(), Error> {
 
     let region_index = IntervalIndex::new(&regions);
     for (column, path) in paths.iter().enumerate() {
-        let mut input = alignment_input(path, args)?;
-        let mut read_blocks = Vec::new();
-        while let Some(read) = input.next_mapped()? {
-            if read.mapping_quality.unwrap_or(255) < mapq
-                || (!allow_duplicates && read.flags.is_duplicate())
-                || (!allow_failed_qc && read.flags.is_qc_fail())
-                || (proper_pairs && !read.flags.is_properly_segmented())
-            {
-                continue;
-            }
-            let span = read.interval();
-            let read_intervals = if split {
-                read_blocks.clear();
-                read_blocks.extend(read.blocks(false));
-                read_blocks.as_slice()
-            } else {
-                slice::from_ref(&span)
-            };
-            let read_length = read_intervals.iter().map(|block| block.len()).sum::<u64>();
-            region_index.visit(
-                args.references.canonical(read.contig),
-                span,
-                |row, region| {
-                    if (same_strand && read.strand != region.strand)
-                        || (other_strand
-                            && (read.strand == region.strand || region.strand == Strand::Unknown))
-                    {
-                        return;
-                    }
-                    let region_intervals = if split {
-                        region_blocks[row].as_slice()
+        let mut budget = remaining;
+        super::counting::visit(args, path, false, true, &mut budget, |read, _| {
+            let read_length = read.blocks.iter().map(|b| b.len()).sum::<u64>();
+            region_index.visit(read.contig, read.span, |row, region| {
+                if (same_strand && read.strand != region.strand)
+                    || (other_strand
+                        && (read.strand == region.strand
+                            || (!bedtools && region.strand == Strand::Unknown)))
+                {
+                    return;
+                }
+                let region_intervals = if split {
+                    region_blocks[row].as_slice()
+                } else {
+                    slice::from_ref(&region.interval)
+                };
+                let overlap = overlap_bases(region_intervals, read.blocks);
+                if overlap == 0 {
+                    return;
+                }
+                let region_length = region_intervals.iter().map(|b| b.len()).sum::<u64>();
+                // BEDTools 2.31.1 uses the alignment footprint and a strict
+                // threshold only on its split path. Native thresholds are inclusive.
+                let passes = if bedtools {
+                    let a = overlap as f32 / region_length as f32;
+                    let b = overlap as f32 / read_length as f32;
+                    let f = fraction as f32;
+                    if split {
+                        b > f && (!reciprocal || a > f)
                     } else {
-                        slice::from_ref(&region.interval)
-                    };
-                    let overlap = overlap_bases(region_intervals, read_intervals);
-                    if overlap == 0 {
-                        return;
+                        a >= f && (!reciprocal || b >= f)
                     }
-                    let region_length = region_intervals
-                        .iter()
-                        .map(|block| block.len())
-                        .sum::<u64>();
-                    if overlap as f64 / region_length as f64 >= fraction
+                } else {
+                    overlap as f64 / region_length as f64 >= fraction
                         && (!reciprocal || overlap as f64 / read_length as f64 >= fraction)
-                    {
-                        counters[row * columns + column] += 1;
-                    }
-                },
-            );
-        }
+                };
+                if passes {
+                    counters[row * columns + column] += 1;
+                }
+            });
+            Ok(())
+        })?;
     }
 
     for (region, counts) in regions.iter().zip(counters.chunks_exact(columns)) {

@@ -54,6 +54,9 @@ intersection mode emits the envelope intersection.
 | `bedtobam` | `-i -g -mapq -bed12 -ubam`. Input order with dictionary-ordered header. |
 | `multicov` | `-bed -bams -q -f --reference -split -s -S -r -D -F -p`. BED order with one count column per alignment file. |
 
+See [coverage policies](COVERAGE.md) for `--unit`, `--denominator`,
+alignment filters, and the `multicov --bedtools` threshold convention.
+
 The last three commands and binary coverage input require the `alignment` feature. Alignment regions
 use checked reference bounds. BAM output accepts alignment-length fields
 that fit the upstream BAM writer. FASTA lookup is strict about missing

@@ -194,32 +194,32 @@ fn validate_bounds(bounds: &BTreeMap<&str, u64>, record: &Record) -> Result<(), 
     Ok(())
 }
 
-#[cfg(feature = "alignment")]
 fn load_alignment_spans(
     args: &Args,
     path: &str,
+    text: bool,
 ) -> Result<(Vec<Record>, Vec<Vec<Interval>>), Error> {
-    let mut input = super::alignment::alignment_input(path, args)?;
     let mut memory = args.memory()?;
     let mut rows = Vec::new();
     let mut blocks = Vec::new();
-    while let Some(read) = input.next_mapped()? {
+    let use_blocks = args.has("-split") || args.get("--unit") == Some("fragment");
+    super::counting::visit(args, path, text, false, &mut memory, |feature, budget| {
         let row = Record {
-            contig: args.references.canonical(read.contig).to_owned(),
-            interval: read.interval(),
-            strand: read.strand,
+            contig: feature.contig.to_owned(),
+            interval: feature.span,
+            strand: feature.strand,
             payload: String::new(),
         };
-        charge(&mut memory, &row)?;
-        if args.has("-split") {
-            let parts: Vec<_> = read.blocks(false).collect();
-            memory = memory
-                .checked_sub(parts.capacity().saturating_mul(16).saturating_add(32))
+        charge(budget, &row)?;
+        if use_blocks {
+            *budget = budget
+                .checked_sub(size_of_val(feature.blocks) + 32)
                 .ok_or_else(|| invalid("alignment blocks exceed --memory-limit"))?;
-            blocks.push(parts);
+            blocks.push(feature.blocks.to_vec());
         }
         rows.push(row);
-    }
+        Ok(())
+    })?;
     Ok((rows, blocks))
 }
 
@@ -242,24 +242,50 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 },
                 |format| matches!(format, "bam" | "cram"),
             );
-    let (a, a_format, b, b_format, alignment_blocks) = if binary_alignment {
-        #[cfg(feature = "alignment")]
-        {
-            let (b, blocks) = load_alignment_spans(args, b_path)?;
-            let (a, a_format) = args.reader(a_path, "--a-format")?;
-            (a, a_format, b, Format::Bed, blocks)
-        }
-        #[cfg(not(feature = "alignment"))]
-        return Err(invalid(
-            "coverage from BAM/CRAM requires the alignment feature",
-        ));
+    let text_alignment = command == "coverage"
+        && !binary_alignment
+        && args
+            .get("--b-format")
+            .or_else(|| args.get("--format"))
+            .map_or_else(
+                || Format::infer(b_path).ok() == Some(Format::Sam),
+                |f| f == "sam",
+            );
+    let alignment = binary_alignment || text_alignment;
+    let by_block = match args.get("--denominator") {
+        None | Some("span") => false,
+        Some("blocks") if args.has("-split") => true,
+        _ => return Err(invalid("--denominator expects span, or blocks with -split")),
+    };
+    if !binary_alignment && args.has("--reference") {
+        return Err(invalid("--reference requires BAM/CRAM B input"));
+    }
+    let (a, a_format, b, b_format, alignment_blocks) = if alignment {
+        let (rows, blocks) = load_alignment_spans(args, b_path, text_alignment)?;
+        let (reader, format) = args.reader(a_path, "--a-format")?;
+        (reader, format, rows, Format::Sam, blocks)
     } else {
-        if args.has("--reference") {
-            return Err(invalid("--reference requires BAM/CRAM B input"));
+        if command == "coverage"
+            && [
+                "--unit",
+                "-p",
+                "-q",
+                "--primary-only",
+                "--exclude-duplicates",
+                "--exclude-qcfail",
+                "--exclude-secondary",
+                "--exclude-supplementary",
+                "--missing-mapq",
+            ]
+            .iter()
+            .any(|s| args.has(s))
+        {
+            return Err(invalid("alignment filters require SAM, BAM or CRAM input"));
         }
         let (a, a_format, b, b_format) = load_pair(args)?;
-        (a, a_format, b, b_format, Vec::<Vec<Interval>>::new())
+        (a, a_format, b, b_format, Vec::new())
     };
+    let fragment = args.get("--unit") == Some("fragment");
     let index = IntervalIndex::new(&b);
     let filter = Filter::new(args)?;
     let hist = args.has("-hist");
@@ -280,8 +306,8 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             if !filter.strand_matches(row.strand, other.strand) {
                 continue;
             }
-            let other_blocks = if filter.split {
-                if binary_alignment {
+            let other_blocks = if filter.split || fragment {
+                if alignment {
                     std::borrow::Cow::Borrowed(alignment_blocks[id].as_slice())
                 } else {
                     std::borrow::Cow::Owned(split_blocks(other, b_format)?)
@@ -289,7 +315,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             } else {
                 std::borrow::Cow::Borrowed(std::slice::from_ref(&other.interval))
             };
-            let matches = if filter.split {
+            let matches = if filter.split || fragment {
                 filter.matches_blocks(&query_blocks, &other_blocks)
             } else {
                 filter.matches((&row, &[]), other, b_format)?
@@ -330,7 +356,11 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             continue;
         }
         let segments = coverage(spans);
-        let span_length = row.interval.len();
+        let span_length = if by_block {
+            query_blocks.iter().map(|b| b.len()).sum()
+        } else {
+            row.interval.len()
+        };
         let breadth: u64 = segments.iter().map(|segment| segment.interval.len()).sum();
         let area: u128 = segments
             .iter()
@@ -338,17 +368,39 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             .sum();
         if hist || args.has("-d") {
             let mut per_feature = BTreeMap::new();
-            for (part, depth) in with_zeros(row.interval, &segments)? {
-                if hist {
-                    *per_feature.entry(depth).or_insert(0u128) += u128::from(part.len());
-                } else {
-                    for position in part.start()..part.end() {
-                        writeln!(
-                            out,
-                            "{}\t{}\t{depth}",
-                            row.payload,
-                            position - row.interval.start() + 1
-                        )?;
+            let runs = with_zeros(row.interval, &segments)?;
+            let domains = if by_block {
+                query_blocks.as_ref()
+            } else {
+                std::slice::from_ref(&row.interval)
+            };
+            let mut remaining = domains;
+            for (run, depth) in runs {
+                // Walk both sorted partitions once. Keep genomic offsets for -d.
+                while let Some(&domain) = remaining.first() {
+                    if domain.start() >= run.end() {
+                        break;
+                    }
+                    if domain.end() <= run.end() {
+                        remaining = &remaining[1..];
+                    }
+                    let Some(part) = run.intersection(domain) else {
+                        continue;
+                    };
+                    if hist {
+                        *per_feature.entry(depth).or_insert(0u128) += u128::from(part.len());
+                    } else {
+                        for position in part.start()..part.end() {
+                            writeln!(
+                                out,
+                                "{}\t{}\t{depth}",
+                                row.payload,
+                                position - row.interval.start() + 1
+                            )?;
+                        }
+                    }
+                    if domain.end() > run.end() {
+                        break;
                     }
                 }
             }

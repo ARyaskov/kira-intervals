@@ -1,5 +1,6 @@
 #[cfg(feature = "alignment")]
 mod alignment;
+mod counting;
 mod intersect;
 mod native;
 mod operations;
@@ -66,8 +67,8 @@ fn schema(command: &str) -> Option<Schema> {
             "",
         ),
         "coverage" => (
-            "-a -b --a-format --b-format --reference",
-            "-counts -mean -d -hist -s -S -split",
+            "-a -b --a-format --b-format --reference -q --missing-mapq --unit --denominator",
+            "-counts -mean -d -hist -s -S -split -p --primary-only --exclude-secondary --exclude-supplementary --exclude-duplicates --exclude-qcfail",
             "",
         ),
         "genomecov" => (
@@ -97,8 +98,8 @@ fn schema(command: &str) -> Option<Schema> {
         "bamtobed" => ("-i --reference", "-split -splitD -bed12 -cigar", ""),
         "bedtobam" => ("-i -g -mapq", "-bed12 -ubam", ""),
         "multicov" => (
-            "-bed -q -f --reference",
-            "-split -s -S -r -D -F -p",
+            "-bed -q -f --reference --unit --missing-mapq",
+            "-split -s -S -r -D -F -p --bedtools --primary-only --exclude-secondary --exclude-supplementary",
             "-bams",
         ),
         "index" => ("-i --input --output --assembly", "", ""),

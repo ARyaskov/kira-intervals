@@ -290,3 +290,240 @@ fn dictionary_order_controls_merge_and_multitrack_inputs() {
         "chr2\t0\t2\t2\t1,2\t1\t1\nchr10\t0\t2\t2\t1,2\t1\t1\n"
     );
 }
+
+#[test]
+fn block_denominator_controls_breadth_mean_depth_and_histogram() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let a = "c\t0\t10\ttx\t0\t+\t0\t10\t0\t2\t2,2\t0,8";
+    fs::write(dir.join("a.bed"), format!("{a}\n")).unwrap();
+    fs::write(dir.join("b.bed"), "c\t0\t2\nc\t8\t9\nc\t3\t7\n").unwrap();
+    let mut args = vec!["coverage", "-a", "a.bed", "-b", "b.bed", "-split"];
+    assert_eq!(output(dir, &args), format!("{a}\t2\t3\t10\t0.3000000\n"));
+    args.extend(["--denominator", "blocks"]);
+    assert_eq!(output(dir, &args), format!("{a}\t2\t3\t4\t0.7500000\n"));
+    args.push("-hist");
+    assert_eq!(
+        output(dir, &args),
+        format!(
+            "{a}\t0\t1\t4\t0.2500000\n{a}\t1\t3\t4\t0.7500000\nall\t0\t1\t4\t0.2500000\nall\t1\t3\t4\t0.7500000\n"
+        )
+    );
+    args.pop();
+    args.push("-mean");
+    assert_eq!(output(dir, &args), format!("{a}\t0.7500000\n"));
+    args.pop();
+    args.push("-d");
+    assert_eq!(
+        output(dir, &args),
+        format!("{a}\t1\t1\n{a}\t2\t1\n{a}\t9\t1\n{a}\t10\t0\n")
+    );
+}
+
+#[test]
+fn fragment_coverage_unions_overlapping_mates_and_preserves_gaps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("regions.bed"), "c\t0\t20\nc\t10\t12\n").unwrap();
+    let rows = [
+        "a\t99\tc\t1\t60\t6M\t=\t5\t10\tAAAAAA\t*",
+        "b\t99\tc\t1\t60\t2M\t=\t13\t14\tAA\t*",
+        "a\t147\tc\t5\t60\t6M\t=\t1\t-10\tAAAAAA\t*",
+        "b\t147\tc\t13\t60\t2M\t=\t1\t-14\tAA\t*",
+    ];
+    for ids in [[0, 1, 2, 3], [0, 2, 1, 3]] {
+        fs::write(
+            dir.join("pairs.sam"),
+            format!("@SQ\tSN:c\tLN:20\n{}\n", ids.map(|i| rows[i]).join("\n")),
+        )
+        .unwrap();
+        let mut args = vec![
+            "coverage",
+            "-a",
+            "regions.bed",
+            "-b",
+            "pairs.sam",
+            "--unit",
+            "fragment",
+        ];
+        assert_eq!(
+            output(dir, &args),
+            "c\t0\t20\t2\t12\t20\t0.6000000\nc\t10\t12\t0\t0\t2\t0.0000000\n"
+        );
+        args.push("-mean");
+        assert_eq!(
+            output(dir, &args),
+            "c\t0\t20\t0.7000000\nc\t10\t12\t0.0000000\n"
+        );
+        args.pop();
+        args.pop();
+        args.extend(["read", "-counts"]);
+        assert_eq!(output(dir, &args), "c\t0\t20\t4\nc\t10\t12\t0\n");
+        #[cfg(feature = "alignment")]
+        assert_eq!(
+            output(
+                dir,
+                &[
+                    "multicov",
+                    "-bed",
+                    "regions.bed",
+                    "-bams",
+                    "pairs.sam",
+                    "--unit",
+                    "fragment"
+                ]
+            ),
+            "c\t0\t20\t2\nc\t10\t12\t0\n"
+        );
+    }
+}
+
+#[test]
+fn missing_mapq_and_alignment_flags_are_explicit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("regions.bed"), "c\t0\t10\n").unwrap();
+    let mut sam = String::from("@SQ\tSN:c\tLN:100\n");
+    for (i, (flag, q)) in [
+        (0, 30),
+        (256, 30),
+        (2048, 30),
+        (512, 30),
+        (1024, 30),
+        (0, 255),
+        (0, 5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sam.push_str(&format!("r{i}\t{flag}\tc\t1\t{q}\t1M\t*\t0\t0\tA\t*\n"));
+    }
+    fs::write(dir.join("reads.sam"), sam).unwrap();
+    let mut args = vec![
+        "coverage",
+        "-a",
+        "regions.bed",
+        "-b",
+        "reads.sam",
+        "-counts",
+        "-q",
+        "10",
+        "--primary-only",
+        "--exclude-duplicates",
+        "--exclude-qcfail",
+    ];
+    assert_eq!(output(dir, &args), "c\t0\t10\t1\n");
+    args.extend(["--missing-mapq", "include"]);
+    assert_eq!(output(dir, &args), "c\t0\t10\t2\n");
+    #[cfg(feature = "alignment")]
+    {
+        let mut args = vec![
+            "multicov",
+            "-bed",
+            "regions.bed",
+            "-bams",
+            "reads.sam",
+            "-q",
+            "10",
+        ];
+        assert_eq!(output(dir, &args), "c\t0\t10\t3\n");
+        args.extend(["-D", "-F", "--primary-only", "--missing-mapq", "include"]);
+        assert_eq!(output(dir, &args), "c\t0\t10\t4\n");
+    }
+}
+
+#[cfg(feature = "alignment")]
+#[test]
+fn multicov_split_threshold_uses_the_requested_convention() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("regions.bed"), "c\t0\t100\nc\t0\t5\n").unwrap();
+    fs::write(
+        dir.join("reads.sam"),
+        "@SQ\tSN:c\tLN:100\nr\t0\tc\t1\t60\t10M\t*\t0\t0\tAAAAAAAAAA\t*\n",
+    )
+    .unwrap();
+    let mut args = vec![
+        "multicov",
+        "-bed",
+        "regions.bed",
+        "-bams",
+        "reads.sam",
+        "-split",
+        "-f",
+        "0.5",
+    ];
+    assert_eq!(output(dir, &args), "c\t0\t100\t0\nc\t0\t5\t1\n");
+    args.push("--bedtools");
+    assert_eq!(output(dir, &args), "c\t0\t100\t1\nc\t0\t5\t0\n");
+    args.push("-r");
+    assert_eq!(output(dir, &args), "c\t0\t100\t0\nc\t0\t5\t0\n");
+}
+
+#[test]
+fn fragment_identity_includes_the_read_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("a.bed"), "c\t0\t10\n").unwrap();
+    let args = [
+        "coverage", "-a", "a.bed", "-b", "b.sam", "--unit", "fragment", "-counts",
+    ];
+    let sam = "@SQ\tSN:c\tLN:10\nread\t73\tc\t1\t60\t1M\t*\t0\t0\tA\t*\tRG:Z:first\nread\t73\tc\t2\t60\t1M\t*\t0\t0\tA\t*\tRG:Z:second\n";
+    fs::write(dir.join("b.sam"), sam).unwrap();
+    assert_eq!(output(dir, &args), "c\t0\t10\t2\n");
+    fs::write(dir.join("b.sam"), sam.replace("second", "first")).unwrap();
+    assert!(!run(dir, &args).status.success());
+}
+
+#[test]
+fn fragment_memory_is_reused_when_groups_are_drained() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("a.bed"), "c\t0\t10\n").unwrap();
+    let mut sam = String::from("@SQ\tSN:c\tLN:10\n");
+    for id in 0..10 {
+        sam.push_str(&format!(
+            "r{id}\t99\tc\t1\t60\t2M\t=\t2\t3\tAA\t*\nr{id}\t147\tc\t2\t60\t2M\t=\t1\t-3\tAA\t*\n"
+        ));
+    }
+    fs::write(dir.join("b.sam"), sam).unwrap();
+    let mut args = vec![
+        "coverage",
+        "-a",
+        "a.bed",
+        "-b",
+        "b.sam",
+        "--unit",
+        "fragment",
+        "-counts",
+        "--memory-limit",
+        "5900",
+    ];
+    assert_eq!(output(dir, &args), "c\t0\t10\t10\n");
+    *args.last_mut().unwrap() = "1024";
+    assert!(!run(dir, &args).status.success());
+}
+
+#[cfg(feature = "alignment")]
+#[test]
+fn multicov_compatibility_compares_unknown_strands_literally() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("regions.bed"), "c\t0\t10\n").unwrap();
+    fs::write(
+        dir.join("reads.sam"),
+        "@SQ\tSN:c\tLN:10\nr\t0\tc\t1\t60\t1M\t*\t0\t0\tA\t*\n",
+    )
+    .unwrap();
+    let mut args = vec![
+        "multicov",
+        "-bed",
+        "regions.bed",
+        "-bams",
+        "reads.sam",
+        "-S",
+    ];
+    assert_eq!(output(dir, &args), "c\t0\t10\t0\n");
+    args.push("--bedtools");
+    assert_eq!(output(dir, &args), "c\t0\t10\t1\n");
+}
