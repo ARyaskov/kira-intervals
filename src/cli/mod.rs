@@ -73,7 +73,7 @@ fn schema(command: &str) -> Option<Schema> {
             "",
         ),
         "intersect" | "explain" => (
-            "-a -f -F -g --index --algorithm --alignment-backend --tmp-dir --a-format --b-format --reference --b-fields",
+            "-a -f -F -g --index --algorithm --alignment-backend --tmp-dir --a-format --b-format --reference --b-fields --intersection-output",
             "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --bedtools-order --explain",
             "-b -names",
         ),

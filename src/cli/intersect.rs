@@ -109,7 +109,15 @@ struct DatabaseMeta {
 }
 
 #[derive(Clone, Copy)]
+enum Shape {
+    Envelope,
+    Blocks,
+    Bed12,
+}
+
+#[derive(Clone, Copy)]
 struct Mode {
+    shape: Shape,
     wa: bool,
     wb: bool,
     overlap: bool,
@@ -130,7 +138,29 @@ impl Mode {
         {
             return Err(invalid("-wa and -wb apply only to ordinary overlap output"));
         }
+        let shape = match args.get("--intersection-output") {
+            None => Shape::Envelope,
+            Some(_)
+                if !args.has("-split")
+                    || ["-wa", "-wb", "-wo", "-wao", "-loj", "-c", "-C", "-u", "-v"]
+                        .iter()
+                        .any(|key| args.has(key)) =>
+            {
+                return Err(invalid(
+                    "--intersection-output requires ordinary -split output",
+                ));
+            }
+            Some("envelope") => Shape::Envelope,
+            Some("blocks") => Shape::Blocks,
+            Some("bed12") => Shape::Bed12,
+            Some(_) => {
+                return Err(invalid(
+                    "expected --intersection-output envelope, blocks or bed12",
+                ));
+            }
+        };
         Ok(Self {
+            shape,
             wa: args.has("-wa"),
             wb: args.has("-wb") || args.has("-wo") || args.has("-wao") || args.has("-loj"),
             overlap: args.has("-wo") || args.has("-wao"),
@@ -147,11 +177,65 @@ impl Mode {
         out: Output<'_>,
         a: RecordView<'_>,
         a_format: Format,
-        b: (Interval, &str),
+        b: (Interval, &str, BlockedInterval<'_>, BlockedInterval<'_>),
         length: u64,
         database: Option<&DatabaseMeta>,
     ) -> Result<(), Error> {
         if self.presence || self.absence || self.total || self.per_file {
+            return Ok(());
+        }
+        if !matches!(self.shape, Shape::Envelope) {
+            let spans = || kira_intervals::blocks::block_intersections(b.2.parts, b.3.parts);
+            if matches!(self.shape, Shape::Blocks) {
+                for span in spans() {
+                    bed(out, a.contig, span)?;
+                }
+                return Ok(());
+            }
+            let mut parts = spans();
+            let first = parts
+                .next()
+                .ok_or_else(|| invalid("missing split intersection"))?;
+            let start = first.start();
+            let mut end = first.end();
+            let mut n = 1usize;
+            for part in parts {
+                n += 1;
+                end = part.end();
+            }
+            let name = if a_format == Format::Bed {
+                a.payload
+                    .split('\t')
+                    .nth(3)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(".")
+            } else {
+                "."
+            };
+            let strand = match a.strand {
+                Strand::Plus => "+",
+                Strand::Minus => "-",
+                Strand::Unknown => ".",
+            };
+            write!(
+                out,
+                "{}\t{start}\t{end}\t{name}\t0\t{strand}\t{start}\t{start}\t0\t{n}\t",
+                a.contig
+            )?;
+            for (i, part) in spans().enumerate() {
+                if i != 0 {
+                    write!(out, ",")?;
+                }
+                write!(out, "{}", part.len())?;
+            }
+            write!(out, "\t")?;
+            for (i, part) in spans().enumerate() {
+                if i != 0 {
+                    write!(out, ",")?;
+                }
+                write!(out, "{}", part.start() - start)?;
+            }
+            writeln!(out)?;
             return Ok(());
         }
         if self.wa || self.overlap || self.misses {
@@ -589,7 +673,7 @@ pub(super) fn run(
                                             out,
                                             a,
                                             a_format,
-                                            (hit.interval, payload),
+                                            (hit.interval, payload, left, right),
                                             length,
                                             None,
                                         )?;
@@ -701,7 +785,12 @@ pub(super) fn run(
                         out,
                         (&a).into(),
                         a_format,
-                        (row.interval, &row.payload),
+                        (
+                            row.interval,
+                            &row.payload,
+                            a_blocks,
+                            BlockedInterval::new(&row.interval, cached(id, pos)),
+                        ),
                         length,
                         (metadata.len() > 1).then_some(database),
                     )?;
@@ -729,7 +818,12 @@ pub(super) fn run(
                         out,
                         (&a).into(),
                         a_format,
-                        (b.interval, b.payload),
+                        (
+                            b.interval,
+                            b.payload,
+                            a_blocks,
+                            BlockedInterval::new(&b.interval, blocks),
+                        ),
                         length,
                         (metadata.len() > 1).then_some(database),
                     )?;
