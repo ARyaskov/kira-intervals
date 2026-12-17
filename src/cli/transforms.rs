@@ -1,6 +1,11 @@
 use super::*;
 use kira_intervals::{Strand, algorithms::merge};
-use std::io::Read;
+use std::{
+    collections::VecDeque,
+    hash::{BuildHasher, Hasher, RandomState},
+    io::Read,
+    ops::Range,
+};
 
 pub(super) fn run(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     match command {
@@ -358,14 +363,39 @@ struct Random(u64);
 impl Random {
     fn new(args: &Args) -> Result<Self, Error> {
         args.one_of(&["-seed", "--seed"])?;
-        // A fixed default keeps unseeded invocations reproducible as well.
-        Ok(Self(args.number("-seed", args.number("--seed", 0)?)?))
+        let value = args
+            .get("-seed")
+            .or_else(|| args.get("--seed"))
+            .unwrap_or("0");
+        let replicate = args.get("--replicate");
+        let mut seed = if value == "auto" {
+            if replicate.is_some() {
+                return Err(invalid("--replicate requires an integer master seed"));
+            }
+            RandomState::new().build_hasher().finish()
+        } else {
+            value
+                .parse::<u64>()
+                .map_err(|_| invalid("seed must be an unsigned integer or auto"))?
+        };
+        if replicate.is_some() {
+            let index = args.number("--replicate", 0u64)?;
+            seed = Self::mix(seed.wrapping_add(Self::STEP.wrapping_mul(index.wrapping_add(1))));
+        }
+        if (value == "auto" || replicate.is_some()) && !args.has("--quiet") {
+            writeln!(std::io::stderr().lock(), "seed\t{seed}")?;
+        }
+        Ok(Self(seed))
     }
 
+    const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
     fn next(&mut self) -> u64 {
-        // SplitMix64 state transition and output permutation.
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = self.0;
+        self.0 = self.0.wrapping_add(Self::STEP);
+        Self::mix(self.0)
+    }
+
+    fn mix(mut value: u64) -> u64 {
         value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         value ^ (value >> 31)
@@ -485,9 +515,10 @@ fn randomize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             if previous < *length {
                 gaps.push((previous, *length));
             }
-            gaps
+            Gaps::new(gaps)
         })
         .collect();
+    let mut distributions = Distributions::new((args.memory()? / 8).min(8 * 1024 * 1024));
     let mut rng = Random::new(args)?;
     if shuffle {
         let (reader, format) = args.reader(input, "--format")?;
@@ -521,38 +552,31 @@ fn randomize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                     "shuffle requires nonempty input intervals within the genome",
                 ));
             }
-            let range = if args.has("-chrom") {
-                source..source + 1
-            } else {
-                0..genome.len()
-            };
-            let mut placements = Placements::default();
-            if args.has("-chromFirst") {
-                let eligible: Vec<_> = range
-                    .filter(|id| gaps[*id].iter().any(|&(start, end)| end - start >= length))
-                    .collect();
-                if eligible.is_empty() {
+            let contig = if args.has("-chromFirst") {
+                let eligible = || {
+                    gaps.iter()
+                        .enumerate()
+                        .filter(|(_, gaps)| gaps.fits(length))
+                };
+                let count = eligible().count();
+                if count == 0 {
                     return Err(invalid("no valid placement for shuffled interval"));
                 }
-                let id = eligible[rng.below(eligible.len() as u128) as usize];
-                placements.add(id, &gaps[id], length);
+                let ordinal = rng.below(count as u128) as usize;
+                eligible().nth(ordinal).map(|(id, _)| id)
+            } else if args.has("-chrom") {
+                Some(source)
             } else {
-                for id in range {
-                    placements.add(id, &gaps[id], length);
-                }
-            }
-            let (id, span) = placements.choose(&mut rng, length)?;
+                None
+            };
+            let (id, span) = distributions.choose(&gaps, contig, length, &mut rng)?;
             write_transformed(out, &record, format, &genome[id].0, span)?;
         }
     } else {
         let count = args.number("-n", 1_000_000u64)?;
         let length = positive(args, "-l", 100)?;
-        let mut placements = Placements::default();
-        for (id, gaps) in gaps.iter().enumerate() {
-            placements.add(id, gaps, length);
-        }
         for name in 1..=count {
-            let (id, span) = placements.choose(&mut rng, length)?;
+            let (id, span) = distributions.choose(&gaps, None, length, &mut rng)?;
             let strand = if rng.next() & 1 == 0 { '+' } else { '-' };
             writeln!(
                 out,
@@ -566,28 +590,110 @@ fn randomize(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Default)]
+/// Coordinate order determines seeded output. The length index enables a
+/// sparse scan when only a few gaps can accommodate the requested interval.
+struct Gaps {
+    coordinates: Vec<(u64, u64)>,
+    by_width: Vec<(u64, usize)>,
+}
+
+impl Gaps {
+    fn new(coordinates: Vec<(u64, u64)>) -> Self {
+        let mut by_width: Vec<_> = coordinates
+            .iter()
+            .enumerate()
+            .map(|(id, &(start, end))| (end - start, id))
+            .collect();
+        by_width.sort_unstable();
+        Self {
+            coordinates,
+            by_width,
+        }
+    }
+
+    fn eligible(&self, length: u64) -> &[(u64, usize)] {
+        &self.by_width[self.by_width.partition_point(|&(width, _)| width < length)..]
+    }
+
+    fn fits(&self, length: u64) -> bool {
+        self.by_width
+            .last()
+            .is_some_and(|&(width, _)| width >= length)
+    }
+
+    fn visit(&self, length: u64, mut f: impl FnMut(u64, u64)) {
+        let eligible = self.eligible(length);
+        if eligible.is_empty() {
+            return;
+        }
+        if eligible.len() <= 256 && eligible.len() < self.coordinates.len() / 8 {
+            let mut ids = [0; 256];
+            for (slot, &(_, id)) in ids.iter_mut().zip(eligible) {
+                *slot = id;
+            }
+            let ids = &mut ids[..eligible.len()];
+            ids.sort_unstable();
+            for &id in ids.iter() {
+                let (start, end) = self.coordinates[id];
+                f(start, end - start - length + 1);
+            }
+        } else {
+            for &(start, end) in &self.coordinates {
+                if end - start >= length {
+                    f(start, end - start - length + 1);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlacementKey {
+    contig: Option<usize>,
+    length: u64,
+}
+
+impl PlacementKey {
+    fn range(self, count: usize) -> Range<usize> {
+        self.contig.map_or(0..count, |id| id..id + 1)
+    }
+
+    fn interval(self, first: u64, offset: u128) -> Result<Interval, Error> {
+        // Each gap has at most u64::MAX starts. The draw lands within it.
+        let start = first + offset as u64;
+        Interval::new(start, start + self.length)
+    }
+
+    fn no_placement(self) -> Error {
+        invalid(format!(
+            "no placement accommodates interval of length {}",
+            self.length
+        ))
+    }
+}
+
 struct Placements {
     cumulative: Vec<(u128, usize, u64)>,
     total: u128,
 }
 
 impl Placements {
-    fn add(&mut self, contig: usize, gaps: &[(u64, u64)], length: u64) {
-        for &(start, end) in gaps {
-            let width = end - start;
-            if width >= length {
-                self.total += u128::from(width - length) + 1;
-                self.cumulative.push((self.total, contig, start));
-            }
+    fn build(gaps: &[Gaps], key: PlacementKey, count: usize) -> Self {
+        let mut cumulative = Vec::with_capacity(count);
+        let mut total = 0;
+        let range = key.range(gaps.len());
+        for (id, gaps) in range.clone().zip(&gaps[range]) {
+            gaps.visit(key.length, |start, starts| {
+                total += u128::from(starts);
+                cumulative.push((total, id, start));
+            });
         }
+        Self { cumulative, total }
     }
 
-    fn choose(&self, rng: &mut Random, length: u64) -> Result<(usize, Interval), Error> {
+    fn choose(&self, key: PlacementKey, rng: &mut Random) -> Result<(usize, Interval), Error> {
         if self.total == 0 {
-            return Err(invalid(format!(
-                "no placement accommodates interval of length {length}"
-            )));
+            return Err(key.no_placement());
         }
         let draw = rng.below(self.total);
         let index = self.cumulative.partition_point(|&(end, _, _)| end <= draw);
@@ -597,8 +703,84 @@ impl Placements {
         } else {
             self.cumulative[index - 1].0
         };
-        let start = first + (draw - previous) as u64;
-        Ok((contig, Interval::new(start, start + length)?))
+        Ok((contig, key.interval(first, draw - previous)?))
+    }
+}
+
+struct Distributions {
+    limit: usize,
+    used: usize,
+    cached: VecDeque<(PlacementKey, Placements)>,
+}
+
+impl Distributions {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: 0,
+            cached: VecDeque::new(),
+        }
+    }
+
+    fn choose(
+        &mut self,
+        gaps: &[Gaps],
+        contig: Option<usize>,
+        length: u64,
+        rng: &mut Random,
+    ) -> Result<(usize, Interval), Error> {
+        let key = PlacementKey { contig, length };
+        if let Some((_, cached)) = self.cached.iter().find(|(cached, _)| *cached == key) {
+            return cached.choose(key, rng);
+        }
+        let count: usize = key
+            .range(gaps.len())
+            .map(|id| gaps[id].eligible(length).len())
+            .sum();
+        if count == 0 {
+            return Err(key.no_placement());
+        }
+        let bytes = count.saturating_mul(size_of::<(u128, usize, u64)>());
+        if bytes <= self.limit {
+            while self.used > self.limit - bytes || self.cached.len() == 64 {
+                let (_, oldest) = self
+                    .cached
+                    .pop_front()
+                    .expect("a distribution exceeds cache capacity");
+                self.used -= oldest.cumulative.capacity() * size_of::<(u128, usize, u64)>();
+            }
+            let placements = Placements::build(gaps, key, count);
+            let result = placements.choose(key, rng)?;
+            self.used += placements.cumulative.capacity() * size_of::<(u128, usize, u64)>();
+            self.cached.push_back((key, placements));
+            return Ok(result);
+        }
+        // Large distributions are drawn in coordinate order using bounded
+        // scratch space. Summing widths in index order leaves the draw unchanged.
+        let total = key
+            .range(gaps.len())
+            .flat_map(|id| gaps[id].eligible(length))
+            .map(|&(width, _)| u128::from(width - length) + 1)
+            .sum();
+        let mut draw = rng.below(total);
+        let range = key.range(gaps.len());
+        for (id, gaps) in range.clone().zip(&gaps[range]) {
+            let mut placement = None;
+            gaps.visit(length, |start, starts| {
+                if placement.is_some() {
+                    return;
+                }
+                if draw < u128::from(starts) {
+                    placement = Some((start, draw));
+                } else {
+                    draw -= u128::from(starts);
+                }
+            });
+            if let Some((start, offset)) = placement {
+                return Ok((id, key.interval(start, offset)?));
+            }
+        }
+        Err(key.no_placement())
     }
 }
 
@@ -627,14 +809,21 @@ mod tests {
 
     #[test]
     fn valid_starts_include_final_base_and_never_cross_gaps() {
-        let mut placements = Placements::default();
-        placements.add(0, &[(1, 4), (9, 11)], 3);
-        placements.add(2, &[(5, 9)], 3);
+        let gaps = [
+            Gaps::new(vec![(1, 4), (9, 11)]),
+            Gaps::new(vec![]),
+            Gaps::new(vec![(5, 9)]),
+        ];
+        let key = PlacementKey {
+            contig: None,
+            length: 3,
+        };
+        let placements = Placements::build(&gaps, key, 2);
         assert_eq!(placements.total, 3);
         let mut rng = Random(42);
         let mut hits = BTreeSet::new();
         for _ in 0..64 {
-            let (contig, interval) = placements.choose(&mut rng, 3).unwrap();
+            let (contig, interval) = placements.choose(key, &mut rng).unwrap();
             hits.insert((contig, interval.start()));
         }
         assert_eq!(hits, BTreeSet::from([(0, 1), (2, 5), (2, 6)]));
