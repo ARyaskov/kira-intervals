@@ -527,3 +527,81 @@ fn multicov_compatibility_compares_unknown_strands_literally() {
     args.push("--bedtools");
     assert_eq!(output(dir, &args), "c\t0\t10\t1\n");
 }
+
+#[test]
+fn aggregation_preserves_small_terms_and_selects_middles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(
+        path.join("signals"),
+        "a\t1e16\na\t1\na\t-1e16\nb\t9\nb\t2\nb\t-1\nb\t3\n",
+    )
+    .unwrap();
+    assert_eq!(
+        output(
+            path,
+            &[
+                "groupby",
+                "-i",
+                "signals",
+                "-g",
+                "1",
+                "-c",
+                "2",
+                "-o",
+                "count,sum,mean,min,max,median"
+            ]
+        ),
+        "a\t3\t1\t0.3333333333333333\t-10000000000000000\t10000000000000000\t1\nb\t4\t13\t3.25\t-1\t9\t2.5\n"
+    );
+    fs::write(path.join("a.bed"), "a\t0\t4\na\t4\t5\n").unwrap();
+    fs::write(
+        path.join("b.bed"),
+        "a\t0\t1\t1e16\na\t1\t2\t1\na\t2\t3\t-1e16\n",
+    )
+    .unwrap();
+    assert_eq!(
+        output(
+            path,
+            &["map", "-a", "a.bed", "-b", "b.bed", "-c", "4", "-o", "sum"]
+        ),
+        "a\t0\t4\t1\na\t4\t5\t.\n"
+    );
+    fs::write(path.join("signals"), "a\tinf\n").unwrap();
+    assert!(
+        !run(path, &["groupby", "-i", "signals", "-g", "1", "-c", "2"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn large_groups_use_constant_space_for_simple_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("signals"), "a\t3\n".repeat(5000)).unwrap();
+    let args = [
+        "groupby",
+        "-i",
+        "signals",
+        "-g",
+        "1",
+        "-c",
+        "2",
+        "--memory-limit",
+        "1024",
+        "-o",
+    ];
+    assert_eq!(
+        output(
+            path,
+            &[&args[..], &["count,sum,mean,min,max,distinct"]].concat()
+        ),
+        "a\t5000\t15000\t3\t3\t3\t3\n"
+    );
+    for op in ["median", "collapse"] {
+        let failed = run(path, &[&args[..], &[op]].concat());
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("memory-limit"));
+    }
+}

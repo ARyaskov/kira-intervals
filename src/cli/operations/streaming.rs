@@ -119,7 +119,11 @@ impl Report<'_> {
         if self.counts {
             writeln!(self.out, "{name}\t{}", target.count)?;
         } else if self.mean {
-            writeln!(self.out, "{name}\t{:.7}", ratio(target.area, len.into()))?;
+            writeln!(
+                self.out,
+                "{name}\t{:.7}",
+                display_ratio(target.area, len.into())
+            )?;
         } else if self.positions {
             self.positions_until(&mut target, None)?;
         } else {
@@ -135,7 +139,7 @@ impl Report<'_> {
                     writeln!(
                         self.out,
                         "{name}\t{depth}\t{bases}\t{len}\t{:.7}",
-                        ratio(bases, len.into())
+                        display_ratio(bases, len.into())
                     )?;
                 }
             } else {
@@ -144,7 +148,7 @@ impl Report<'_> {
                     "{name}\t{}\t{}\t{len}\t{:.7}",
                     target.count,
                     target.breadth,
-                    ratio(target.breadth.into(), len.into())
+                    display_ratio(target.breadth.into(), len.into())
                 )?;
             }
         }
@@ -341,7 +345,7 @@ pub(super) fn targets(
             report.out,
             "all\t{depth}\t{bases}\t{}\t{:.7}",
             report.length,
-            ratio(bases, report.length)
+            display_ratio(bases, report.length)
         )?;
     }
     Ok(())

@@ -1,4 +1,4 @@
-use super::{operations::aggregate, *};
+use super::*;
 use std::io::Read;
 
 fn fields(args: &Args, key: &str, default: &str) -> Result<Vec<usize>, Error> {
@@ -54,15 +54,14 @@ fn take_field<'a>(row: &[&'a str], column: usize) -> Result<&'a str, Error> {
 
 fn flush_group(
     key: &[String],
-    values: &mut [Vec<String>],
+    values: &mut [Aggregate],
     ops: &[&str],
     out: Output<'_>,
 ) -> Result<(), Error> {
     write!(out, "{}", key.join("\t"))?;
     for (values, op) in values.iter_mut().zip(ops) {
-        let refs: Vec<_> = values.iter().map(String::as_str).collect();
-        write!(out, "\t{}", aggregate(op, &refs)?)?;
-        values.clear();
+        let finished = std::mem::replace(values, Aggregate::new(op)?);
+        write!(out, "\t{}", finished.finish()?)?;
     }
     writeln!(out)?;
     Ok(())
@@ -83,13 +82,13 @@ fn groupby(args: &Args, out: Output<'_>) -> Result<(), Error> {
             "list lengths for -c and -o must match, or one must contain a single entry",
         ));
     }
-    for op in &ops {
-        aggregate(op, &["0"])?;
-    }
     let budget = args.memory()?;
     let mut remaining = budget;
     let mut key: Vec<String> = Vec::new();
-    let mut values = vec![Vec::new(); ops.len()];
+    let mut values = ops
+        .iter()
+        .map(|op| Aggregate::new(op))
+        .collect::<Result<Vec<_>, _>>()?;
     for (index, line) in rows(args, args.input()?)?.enumerate() {
         let line = line?;
         let row: Vec<_> = line.split('\t').collect();
@@ -132,10 +131,7 @@ fn groupby(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
         for (&column, values) in columns.iter().zip(&mut values) {
             let field = take_field(&row, column)?;
-            remaining = remaining
-                .checked_sub(field.len() + 64)
-                .ok_or_else(|| invalid("group exceeds --memory-limit"))?;
-            values.push(field.to_owned());
+            values.push(field, &mut remaining)?;
         }
     }
     if !key.is_empty() {

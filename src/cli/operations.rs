@@ -438,7 +438,7 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                         out,
                         "{}\t{depth}\t{bases}\t{span_length}\t{:.7}",
                         row.payload,
-                        ratio(bases, u128::from(span_length))
+                        display_ratio(bases, u128::from(span_length))
                     )?;
                 }
             }
@@ -447,14 +447,14 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
                 out,
                 "{}\t{:.7}",
                 row.payload,
-                ratio(area, u128::from(span_length))
+                display_ratio(area, u128::from(span_length))
             )?;
         } else {
             writeln!(
                 out,
                 "{}\t{count}\t{breadth}\t{span_length}\t{:.7}",
                 row.payload,
-                ratio(u128::from(breadth), u128::from(span_length))
+                display_ratio(u128::from(breadth), u128::from(span_length))
             )?;
         }
     }
@@ -463,24 +463,35 @@ fn join(command: &str, args: &Args, out: Output<'_>) -> Result<(), Error> {
             writeln!(
                 out,
                 "all\t{depth}\t{bases}\t{grand_length}\t{:.7}",
-                ratio(bases, grand_length)
+                display_ratio(bases, grand_length)
             )?;
         }
     }
     Ok(())
 }
 
-fn ratio(numerator: u128, denominator: u128) -> f32 {
+fn ratio(numerator: u128, denominator: u128) -> f64 {
     if denominator == 0 {
         0.0
     } else {
-        numerator as f32 / denominator as f32
+        numerator as f64 / denominator as f64
     }
+}
+
+// Only round to single precision at the BEDTools output boundary.
+fn display_ratio(numerator: u128, denominator: u128) -> f32 {
+    ratio(numerator, denominator) as f32
+}
+
+#[test]
+fn ratios_keep_precision_above_the_single_precision_integer_range() {
+    assert!(ratio(16_777_217, 16_777_216) > 1.);
+    assert_eq!(ratio(0, 0), 0.);
 }
 
 // The reference uses C++ defaultfloat with six significant digits here.
 fn report_ratio(numerator: u128, denominator: u128) -> String {
-    let value = ratio(numerator, denominator);
+    let value = display_ratio(numerator, denominator);
     if value == 0.0 {
         return "0".to_owned();
     }
@@ -971,82 +982,40 @@ fn closest(args: &Args, out: Output<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn aggregate(operation: &str, values: &[&str]) -> Result<String, Error> {
-    match operation {
-        "count" => Ok(values.len().to_string()),
-        "distinct" => Ok(values
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(",")),
-        "collapse" => Ok(values.join(",")),
-        "sum" | "mean" | "median" | "min" | "max" => {
-            let mut values = values
-                .iter()
-                .map(|value| {
-                    value
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite())
-                        .ok_or_else(|| invalid(format!("invalid finite numeric value {value:?}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let result = match operation {
-                "sum" => values.iter().sum(),
-                "mean" => values.iter().sum::<f64>() / values.len() as f64,
-                "min" => values.iter().copied().reduce(f64::min).unwrap(),
-                "max" => values.iter().copied().reduce(f64::max).unwrap(),
-                _ => {
-                    values.sort_by(f64::total_cmp);
-                    let middle = values.len() / 2;
-                    if values.len().is_multiple_of(2) {
-                        values[middle - 1] / 2.0 + values[middle] / 2.0
-                    } else {
-                        values[middle]
-                    }
-                }
-            };
-            if !result.is_finite() {
-                return Err(invalid("numeric aggregation overflow"));
-            }
-            Ok(result.to_string())
-        }
-        _ => Err(invalid(format!("unsupported aggregation {operation:?}"))),
-    }
-}
-
 fn map(args: &Args, out: Output<'_>) -> Result<(), Error> {
     let column = args
         .number("-c", 5usize)?
         .checked_sub(1)
         .ok_or_else(|| invalid("-c must be positive"))?;
     let operation = args.get("-o").unwrap_or("sum");
-    aggregate(operation, &["0"])?;
+    Aggregate::new(operation)?;
     let (reader, _, b, _) = load_pair(args)?;
     let index = IntervalIndex::new(&b);
     let filter = Filter::new(args)?;
+    let budget = args.memory()?;
     for row in records(reader) {
         let row = row?;
-        let mut values = Vec::new();
-        let mut missing = false;
+        let mut values = Aggregate::new(operation)?;
+        let mut remaining = budget;
+        let mut found = false;
+        let mut status = Ok(());
         index.visit(&row.contig, row.interval, |_, b| {
-            if !filter.strand_matches(row.strand, b.strand) {
+            if status.is_err() || !filter.strand_matches(row.strand, b.strand) {
                 return;
             }
-            match b.payload.split('\t').nth(column) {
-                Some(value) => values.push(value),
-                None => missing = true,
-            }
+            found = true;
+            status = b
+                .payload
+                .split('\t')
+                .nth(column)
+                .ok_or_else(|| invalid(format!("B input lacks column {}", column + 1)))
+                .and_then(|field| values.push(field, &mut remaining));
         });
-        if missing {
-            return Err(invalid(format!("B input lacks column {}", column + 1)));
-        }
-        let value = if values.is_empty() {
+        status?;
+        let value = if !found {
             args.get("-null").unwrap_or(".").to_owned()
         } else {
-            aggregate(operation, &values)?
+            values.finish()?
         };
         writeln!(out, "{}\t{value}", row.payload)?;
     }
