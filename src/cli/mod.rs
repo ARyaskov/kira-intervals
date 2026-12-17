@@ -21,6 +21,7 @@ mod schema;
 mod sectioned;
 mod sequence;
 mod sort;
+mod table;
 mod transforms;
 
 use kira_intervals::{
@@ -47,7 +48,7 @@ Commands: intersect, merge, subtract, complement, closest, window, coverage,\n\
           genomecov, sort, cluster, multiinter, unionbedg, map, jaccard, slop,\n\
           flank, shift, makewindows, random, shuffle, sample, groupby, expand,\n\
           getfasta, maskfasta, nuc, bamtobed, bedtobam, multicov, index, query, validate, convert, stats,\n\
-          inspect, batch, explain, fetch, pairtopair, transcripts, signal\n\
+          inspect, batch, explain, fetch, pairtopair, transcripts, signal, table\n\
 Use kira-intervals COMMAND --help for accepted options.\n";
 
 struct Schema {
@@ -63,6 +64,7 @@ fn schema(command: &str) -> Option<Schema> {
             "-header --project",
             "",
         ),
+        "table" => ("-i --from --to --coordinates", "", ""),
         "signal" => ("-a -b --a-format", "", ""),
         "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
         "transcripts" => ("-i --annotation-format --model --missing-parent", "", ""),
@@ -716,6 +718,7 @@ pub fn run(
 
 fn execute(command: &str, args: &Args, backend: Backend, out: Output<'_>) -> Result<(), Error> {
     match command {
+        "table" => table::run(args, out),
         "fetch" => tracks_io::fetch(args, out),
         #[cfg(feature = "bigwig")]
         "signal" => signal::run(args, out),
