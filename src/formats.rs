@@ -1,5 +1,6 @@
 //! Streaming readers for text interval formats.
 
+pub(crate) mod sam_tags;
 mod variant;
 pub use variant::VariantOverlap;
 
@@ -185,6 +186,7 @@ pub struct IntervalReader<R> {
     declared: std::collections::HashSet<String>,
     sam_references: HashMap<String, ReferenceBounds>,
     sam_body_started: bool,
+    sam_read_groups: std::collections::HashSet<String>,
     header_memory: Option<crate::memory::Reservation>,
     variant_overlap: VariantOverlap,
     vcf_version: Option<String>,
@@ -209,6 +211,7 @@ impl<R: BufRead> IntervalReader<R> {
             declared: Default::default(),
             sam_references: HashMap::new(),
             sam_body_started: false,
+            sam_read_groups: Default::default(),
             header_memory: None,
             variant_overlap: VariantOverlap::default(),
             vcf_version: None,
@@ -350,6 +353,18 @@ impl<R: BufRead> IntervalReader<R> {
                         return Err(invalid(format!("duplicate SAM reference {name:?}")));
                     }
                 }
+                if self.format == Format::Sam && line.starts_with("@RG\t") {
+                    if self.sam_body_started {
+                        return Err(invalid("SAM @RG declaration after alignment data"));
+                    }
+                    let name = sam_tags::header_group(line)?;
+                    if let Some(memory) = &mut self.header_memory {
+                        memory.grow(96 + name.len())?;
+                    }
+                    if !self.sam_read_groups.insert(name.to_owned()) {
+                        return Err(invalid(format!("duplicate SAM read group {name:?}")));
+                    }
+                }
                 if let Some(dictionary) = &self.references
                     && let Some(name) = dictionary.header(self.format, line)?
                 {
@@ -377,6 +392,12 @@ impl<R: BufRead> IntervalReader<R> {
                 self.capture.then_some(&mut self.blocks),
                 Some(&self.sam_references),
             )? {
+                if self.format == Format::Sam {
+                    let group = sam_tags::record_group(line.split('\t').skip(11))?;
+                    sam_tags::validate_group(group, |name| {
+                        self.sam_read_groups.is_empty() || self.sam_read_groups.contains(name)
+                    })?;
+                }
                 if let Some(references) = &self.references {
                     record.contig = references.canonical(record.contig);
                 } else if let Some(name) = self

@@ -18,7 +18,7 @@ use noodles_sam::{
 use crate::{
     Error, Hardware, Interval, Strand,
     blocks::Blocks,
-    formats::{BlockPolicy, ReferenceBounds, alignment_interval},
+    formats::{BlockPolicy, ReferenceBounds, alignment_interval, sam_tags},
 };
 
 /// A mapped alignment borrowing its reference name and CIGAR.
@@ -87,6 +87,10 @@ impl<'a> Alignment<'a> {
             Some(_) => return Err(invalid("invalid read group tag")),
             None => None,
         };
+        let read_group = sam_tags::validate_group(read_group, |name| {
+            let groups = header.read_groups();
+            groups.is_empty() || groups.contains_key(name.as_bytes())
+        })?;
         Ok(Some(Self {
             read_group,
             contig,
