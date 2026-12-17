@@ -168,6 +168,7 @@ struct Model {
 
 pub(super) fn transcripts(args: &Args, out: Output<'_>) -> Result<(), Error> {
     if args.has("--model")
+        || args.has("--annotation-profile")
         || args.has("--annotation-format")
         || args.has("--missing-parent")
         || Format::infer(args.input()?).is_ok_and(|format| format == Format::Gtf)

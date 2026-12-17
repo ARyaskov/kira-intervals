@@ -10,11 +10,17 @@ enum Kind {
 }
 
 impl Kind {
-    fn parse(feature: &str) -> Option<Self> {
+    fn parse(feature: &str, profile: Profile) -> Option<Self> {
         Some(match feature {
             "gene" | "pseudogene" => Self::Gene,
             "transcript" | "mRNA" | "pseudogenic_transcript" => Self::Transcript,
             "exon" => Self::Exon,
+            "pseudogenic_exon" if profile == Profile::Refseq => Self::Exon,
+            "C_gene_segment" | "D_gene_segment" | "J_gene_segment" | "V_gene_segment"
+                if profile == Profile::Refseq =>
+            {
+                Self::Transcript
+            }
             "CDS" => Self::Cds,
             "UTR" | "five_prime_UTR" | "three_prime_UTR" => Self::Utr,
             name if name.ends_with("RNA") => Self::Transcript,
@@ -32,6 +38,21 @@ impl Kind {
 
     fn is_model(self) -> bool {
         matches!(self, Self::Gene | Self::Transcript)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Strict,
+    Refseq,
+    Ensembl,
+}
+impl Profile {
+    fn includes(self, child: Kind, parent: &Node) -> bool {
+        child.parent() == Some(parent.kind)
+            || (self == Self::Refseq
+                && parent.kind == Kind::Gene
+                && (child == Kind::Cds || (child == Kind::Exon && parent.pseudogene)))
     }
 }
 
@@ -67,6 +88,7 @@ struct Geometry {
     exons: Vec<Interval>,
     cds: Vec<Interval>,
     utr: Vec<Interval>,
+    phases: Vec<(Interval, u8)>,
 }
 
 impl Geometry {
@@ -97,18 +119,35 @@ impl Geometry {
         other: &Self,
         declared: Option<Interval>,
         memory: &mut Reservation,
+        project: bool,
+        phases: bool,
     ) -> Result<(), Error> {
         if let Some(span) = other.span {
             if declared.is_some_and(|p| p.start() > span.start() || p.end() < span.end()) {
                 return Err(invalid("annotation child extends outside parent"));
             }
+            if self.span.is_none() {
+                memory.grow(other.contig.len())?;
+            }
             self.observe(&other.contig, other.strand.unwrap_or(Strand::Unknown), span)?;
+        }
+        if !project {
+            return Ok(());
         }
         let count = other.exons.len() + other.cds.len() + other.utr.len();
         memory.grow(count.saturating_mul(2 * size_of::<Interval>()))?;
         self.exons.extend_from_slice(&other.exons);
         self.cds.extend_from_slice(&other.cds);
         self.utr.extend_from_slice(&other.utr);
+        if phases {
+            memory.grow(
+                other
+                    .phases
+                    .len()
+                    .saturating_mul(2 * size_of::<(Interval, u8)>()),
+            )?;
+            self.phases.extend_from_slice(&other.phases);
+        }
         Ok(())
     }
 
@@ -116,6 +155,40 @@ impl Geometry {
         self.exons = merge(std::mem::take(&mut self.exons), 0);
         self.cds = merge(std::mem::take(&mut self.cds), 0);
         self.utr = merge(std::mem::take(&mut self.utr), 0);
+    }
+
+    fn validate_coding(&mut self, profile: Profile) -> Result<(), Error> {
+        if profile == Profile::Strict {
+            return Ok(());
+        }
+        if kira_intervals::blocks::block_intersections(&self.cds, &self.utr)
+            .next()
+            .is_some()
+        {
+            return Err(invalid("annotation CDS overlaps UTR within a transcript"));
+        }
+        self.phases.sort_unstable();
+        self.phases.dedup();
+        let minus = self.strand == Some(Strand::Minus);
+        if minus {
+            self.phases.reverse();
+        }
+        for parts in self.phases.windows(2) {
+            let (previous, phase) = parts[0];
+            let (next, next_phase) = parts[1];
+            if previous.intersection(next).is_some() {
+                // RefSeq permits overlapping CDS rows for some translation exceptions.
+                if profile == Profile::Refseq {
+                    continue;
+                }
+                return Err(invalid("overlapping CDS phase segments"));
+            }
+            let expected = (3 + u64::from(phase) - previous.len() % 3) % 3;
+            if u64::from(next_phase) != expected {
+                return Err(invalid("inconsistent annotation CDS phase across segments"));
+            }
+        }
+        Ok(())
     }
 
     fn validate_parts(&self) -> Result<(), Error> {
@@ -141,6 +214,7 @@ impl Geometry {
 
 struct Node {
     kind: Kind,
+    pseudogene: bool,
     parents: Vec<Key>,
     children: usize,
     declared: Option<Interval>,
@@ -153,6 +227,7 @@ impl Node {
         let bytes = 512 + 2 * key.name().len() + parents.iter().map(key_cost).sum::<usize>();
         Ok(Self {
             kind,
+            pseudogene: false,
             parents,
             children: 0,
             declared: None,
@@ -161,7 +236,13 @@ impl Node {
         })
     }
 
-    fn add(&mut self, contig: &str, strand: Strand, interval: Interval) -> Result<(), Error> {
+    fn add(
+        &mut self,
+        contig: &str,
+        strand: Strand,
+        interval: Interval,
+        phase: Option<u8>,
+    ) -> Result<(), Error> {
         if self.kind.is_model() && self.declared.replace(interval).is_some() {
             return Err(invalid("duplicate annotation model identifier"));
         }
@@ -170,6 +251,10 @@ impl Node {
         }
         if !self.kind.is_model() {
             self.memory.grow(4 * size_of::<Interval>())?;
+        }
+        if let Some(phase) = phase {
+            self.memory.grow(4 * size_of::<(Interval, u8)>())?;
+            self.geometry.phases.push((interval, phase));
         }
         self.geometry.observe(contig, strand, interval)?;
         match self.kind {
@@ -370,6 +455,23 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
         Some("gene") => Kind::Gene,
         _ => return Err(invalid("--model expects transcript or gene")),
     };
+    let profile = match args.get("--annotation-profile").unwrap_or("strict") {
+        "strict" => Profile::Strict,
+        "refseq" => Profile::Refseq,
+        "ensembl" => Profile::Ensembl,
+        _ => {
+            return Err(invalid(
+                "--annotation-profile expects strict, refseq or ensembl",
+            ));
+        }
+    };
+    if (profile == Profile::Refseq && format != Format::Gff)
+        || (profile == Profile::Ensembl && format != Format::Gtf)
+    {
+        return Err(invalid(
+            "the refseq profile expects GFF3 and the ensembl profile expects GTF",
+        ));
+    }
     let missing = match args.get("--missing-parent") {
         None | Some("error") => Missing::Error,
         Some("infer") => Missing::Infer,
@@ -384,10 +486,23 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     for (line, row) in records(reader).enumerate() {
         let row = row?;
         let mut fields = row.payload.split('\t');
-        let Some(kind) = fields.nth(2).and_then(Kind::parse) else {
+        let feature = fields.nth(2).expect("GFF or GTF record has nine columns");
+        let Some(kind) = Kind::parse(feature, profile) else {
             continue;
         };
-        let attrs = fields.nth(5).expect("GFF or GTF record has nine columns");
+        let phase = fields.nth(4).expect("GFF or GTF record has nine columns");
+        let phase = if kind == Kind::Cds && profile != Profile::Strict {
+            Some(
+                phase
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&value| value <= 2)
+                    .ok_or_else(|| invalid("annotation CDS phase must be 0, 1 or 2"))?,
+            )
+        } else {
+            None
+        };
+        let attrs = fields.next().expect("GFF or GTF record has nine columns");
         let (id, mut parents) = if format == Format::Gff {
             gff_keys(attrs, line)?
         } else {
@@ -432,7 +547,8 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
         if node.kind != kind || node.parents != parents {
             return Err(invalid("inconsistent annotation rows with the same ID"));
         }
-        node.add(&row.contig, row.strand, row.interval)?;
+        node.pseudogene |= feature == "pseudogene";
+        node.add(&row.contig, row.strand, row.interval, phase)?;
     }
     for (transcript, gene) in &links {
         if let Some(node) = nodes.get_mut(transcript)
@@ -453,10 +569,12 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
         .collect();
     let mut results = BTreeMap::new();
     let mut invalid_edge = false;
+    let mut inferred_footprints = 0usize;
     while let Some(key) = ready.pop() {
         let mut child = nodes.remove(&key).expect("ready node exists");
         child.geometry.merge_parts();
         if child.kind == Kind::Transcript {
+            child.geometry.validate_coding(profile)?;
             if child.geometry.exons.is_empty() {
                 // CDS and UTR can describe the exon footprint in a sparse annotation.
                 child.memory.grow(
@@ -466,6 +584,8 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
                 let mut pieces = child.geometry.cds.clone();
                 pieces.extend_from_slice(&child.geometry.utr);
                 child.geometry.exons = merge(pieces, 0);
+                inferred_footprints +=
+                    usize::from(!child.geometry.exons.is_empty() && model == Kind::Transcript);
             }
             child.geometry.validate_parts()?;
         }
@@ -473,10 +593,23 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
             let parent = nodes
                 .get_mut(parent_key)
                 .expect("parent processed after child");
-            if child.kind.parent() == Some(parent.kind) {
-                parent
-                    .geometry
-                    .absorb(&child.geometry, parent.declared, &mut parent.memory)?;
+            if profile.includes(child.kind, parent) {
+                let project = parent.kind != Kind::Gene || model == Kind::Gene;
+                if project && parent.kind == Kind::Gene && child.kind == Kind::Cds {
+                    child.geometry.validate_coding(profile)?;
+                    // RefSeq can describe a coding footprint directly under the gene.
+                    parent
+                        .memory
+                        .grow(2 * size_of::<Interval>() * child.geometry.cds.len())?;
+                    parent.geometry.exons.extend_from_slice(&child.geometry.cds);
+                }
+                parent.geometry.absorb(
+                    &child.geometry,
+                    parent.declared,
+                    &mut parent.memory,
+                    project,
+                    parent.kind == Kind::Transcript,
+                )?;
             } else {
                 invalid_edge = true;
             }
@@ -487,6 +620,7 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
         }
         if child.kind == model && !child.geometry.exons.is_empty() {
             child.parents = Vec::new();
+            child.geometry.phases = Vec::new();
             let geometry = &child.geometry;
             child.memory.resize(
                 512 + key.name().len()
@@ -507,6 +641,9 @@ pub(super) fn run(args: &Args, out: Output<'_>) -> Result<(), Error> {
     }
     for (id, model) in results {
         write_model(out, id.name(), model.geometry)?;
+    }
+    if profile != Profile::Strict && args.has("--verbose") && !args.has("--quiet") {
+        eprintln!("annotation_inferred_transcript_footprints={inferred_footprints}");
     }
     Ok(())
 }

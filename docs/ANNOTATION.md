@@ -39,3 +39,21 @@ span from its children; links above that model require explicit records.
 branch of a feature with multiple parents. A part with no parent identifier
 can only be skipped. Other feature classes are outside the hierarchy reader's
 gene, transcript, exon, CDS and UTR model.
+
+## Provider profiles
+
+Use `--annotation-profile refseq` with RefSeq GFF3 to allow direct CDS
+children of genes, exon children of declared pseudogenes and immunoglobulin
+or T-cell receptor V, D, J and C gene segments as transcript-like nodes. A direct
+CDS contributes to the gene's coding footprint. It does not create a transcript
+row. Use `--annotation-profile ensembl` with Ensembl-style GTF. Gene and
+transcript identifiers remain separate and are used verbatim.
+
+Both provider profiles validate CDS phase values and check adjacent CDS segments
+in transcription order. RefSeq can describe overlapping consecutive CDS
+segments for translation exceptions, so the continuity check applies only
+across nonoverlapping segments. Both profiles reject overlap of CDS and UTR
+within a transcript. Gene output summarizes isoforms whose CDS and UTR can
+overlap one another. The `strict` profile preserves the existing hierarchy and
+interval checks. With either provider profile, `--verbose` reports the number
+of output transcript footprints inferred from CDS and UTR rows.

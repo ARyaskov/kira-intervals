@@ -67,7 +67,11 @@ fn schema(command: &str) -> Option<Schema> {
         "table" => ("-i --from --to --coordinates", "", ""),
         "signal" => ("-a -b --a-format", "", ""),
         "pairtopair" => ("-a -b -type -f", "-s -S -c -u -v", ""),
-        "transcripts" => ("-i --annotation-format --model --missing-parent", "", ""),
+        "transcripts" => (
+            "-i --annotation-format --model --missing-parent --annotation-profile",
+            "",
+            "",
+        ),
         "intersect" | "explain" => (
             "-a -f -F -g --index --algorithm --alignment-backend --tmp-dir --a-format --b-format --reference --b-fields",
             "-wa -wb -wo -wao -loj -u -v -c -C -r -e -s -S -split -sorted -header -filenames -sortout --bedtools-order --explain",
