@@ -62,3 +62,38 @@ fn shrinking_ends_duplicates_empty_and_trailing_bad_order() {
         .success()
     );
 }
+
+#[test]
+fn sorted_counter_supports_repeated_and_distinct_dense_edges_with_low_memory() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    fs::write(
+        d.join("a.bed"),
+        "c\t0\t10000\nc\t0\t3\nc\t4000\t4001\nd\t0\t2\n",
+    )
+    .unwrap();
+    let args = [
+        "intersect",
+        "-a",
+        "a.bed",
+        "-b",
+        "b.bed",
+        "-sorted",
+        "-c",
+        "--memory-limit",
+        "64K",
+    ];
+    fs::write(d.join("b.bed"), "c\t1\t9000\n".repeat(10_000) + "d\t0\t1\n").unwrap();
+    assert_eq!(
+        ok(d, &args),
+        "c\t0\t10000\t10000\nc\t0\t3\t10000\nc\t4000\t4001\t10000\nd\t0\t2\t1\n"
+    );
+    let rows = (1..5001)
+        .map(|start| format!("c\t{start}\t{}\n", start + 1))
+        .collect::<String>();
+    fs::write(d.join("b.bed"), rows + "d\t0\t1\n").unwrap();
+    assert_eq!(
+        ok(d, &args),
+        "c\t0\t10000\t5000\nc\t0\t3\t2\nc\t4000\t4001\t1\nd\t0\t2\t1\n"
+    );
+}
