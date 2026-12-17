@@ -6,10 +6,25 @@ import tempfile
 import unittest
 
 import extended_fixtures
-from matrix import CASES, Phase, bootstrap_change, check_outputs, digest, fixture, measure, summarize, write_row
+from matrix import regressions, CASES, Phase, bootstrap_change, check_outputs, digest, fixture, measure, summarize, write_row
 
 
 class MatrixTests(unittest.TestCase):
+    def test_regressions_require_matched_samples_and_both_thresholds(self):
+        def phase(before, after, bound):
+            return {"summary": {k: {"wall_ms": {"median": v}} for k, v in
+                                (("baseline", before), ("candidate", after))},
+                    "bootstrap_median_change": {"lower_pct": bound}}
+        phases = {"noise": phase(20, 25, -1), "tiny": phase(0.2, 0.3, 30),
+                  "slower": phase(10, 13, 12), "faster": phase(10, 5, -50)}
+        report = {"cases": {"test": {"phases": phases}}}
+        errors = regressions(report, 10, 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("test/slower", errors[0])
+        phases["slower"]["bootstrap_median_change"] = None
+        with self.assertRaises(ValueError):
+            regressions(report, 10, 1)
+
     def test_case_generation_is_deterministic(self):
         for case in CASES:
             observations = []

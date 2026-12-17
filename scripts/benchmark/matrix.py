@@ -341,6 +341,25 @@ def run_case(root, case, opts, binaries):
     }
 
 
+def regressions(report, threshold, floor_ms):
+    """Require both a practically important delay and a paired confidence bound."""
+    failures = []
+    for case, workload in report["cases"].items():
+        for name, phase in workload["phases"].items():
+            interval = phase["bootstrap_median_change"]
+            if not interval:
+                raise ValueError("regression checks need at least 20 paired samples")
+            before, after = (phase["summary"][key]["wall_ms"]["median"]
+                             for key in ("baseline", "candidate"))
+            lower = interval["lower_pct"]
+            if not all(math.isfinite(x) for x in (before, after, lower)) or before <= 0:
+                raise ValueError(f"invalid measurements for {case}/{name}")
+            if lower > threshold and after - before >= floor_ms:
+                failures.append(f"{case}/{name}: {before:.3f} -> {after:.3f} ms "
+                                f"(lower confidence bound {lower:.1f}%)")
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
@@ -359,7 +378,15 @@ def main():
                         help="include sectioned batch and bounded build when both executables support them")
     parser.add_argument("--tree-rss", action="store_true",
                         help="sample RSS for the process and descendants in an additional execution")
+    parser.add_argument("--fail-regression-pct", type=float)
+    parser.add_argument("--regression-floor-ms", type=float, default=1.0)
     opts = parser.parse_args()
+    if opts.fail_regression_pct is not None and (
+        not opts.baseline or opts.repetitions < 20 or
+        not all(math.isfinite(v) and v >= 0 for v in
+                (opts.fail_regression_pct, opts.regression_floor_ms))
+    ):
+        parser.error("regression checks require --baseline, 20 pairs and nonnegative finite thresholds")
     if not (1 <= opts.rows <= 10_000_000 and opts.queries > 0 and opts.repetitions > 0
             and 1 <= opts.threads <= 256):
         parser.error("rows must be 1 to 10000000, threads 1 to 256, and queries and repetitions positive")
@@ -372,6 +399,7 @@ def main():
     if opts.baseline:
         binaries["baseline"] = opts.baseline.resolve()
     report = {
+        "revision": os.environ.get("GITHUB_SHA"), "baseline_revision": os.environ.get("KIRA_BASELINE_SHA"),
         "platform": platform.platform(), "python": platform.python_version(),
         "cpu_count": os.cpu_count(), "seed": opts.seed, "rows": opts.rows, "threads": opts.threads,
         "queries": opts.queries, "repetitions": opts.repetitions,
@@ -389,7 +417,14 @@ def main():
     for case in cases:
         with tempfile.TemporaryDirectory(prefix="kira-intervals-matrix-") as tmp:
             report["cases"][case] = run_case(Path(tmp), case, opts, binaries)
+    failures = []
+    if opts.fail_regression_pct is not None:
+        failures = regressions(report, opts.fail_regression_pct, opts.regression_floor_ms)
+        report["regression_gate"] = {"lower_pct": opts.fail_regression_pct,
+                                     "floor_ms": opts.regression_floor_ms, "failures": failures}
     opts.report.write_text(json.dumps(report, indent=2) + "\n")
+    if failures:
+        raise SystemExit("Performance regression:\n" + "\n".join(failures))
 
 
 if __name__ == "__main__":

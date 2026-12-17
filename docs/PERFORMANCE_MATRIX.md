@@ -98,3 +98,20 @@ A fast process may exit between observations and shared mappings can be
 counted in multiple processes. The default peak RSS remains the OS value
 for the directly measured process. Opening phases start a fresh process
 without flushing OS page caches.
+
+## Regression gate
+
+Scheduled, manual and release comparisons build the reference revision and
+the candidate with locked dependencies on the same host. Each phase runs
+20 interleaved pairs. A phase fails when both its paired bootstrap 95%
+lower bound exceeds 10 percent and its median increase reaches 1 ms.
+Use `--baseline PATH --repetitions 20 --fail-regression-pct 10
+--regression-floor-ms 1` to reproduce this rule. The runner writes the report
+before returning a failing status. Output differences always fail.
+
+Compare artifacts from successive runs using revision, case, phase, input
+digests, wall-time median and p95, and peak RSS. Hosted runners can differ.
+Use paired estimates within a run to judge a regression. Pull requests use
+the shorter functional and matched-output checks. The extended annotation
+workload converts GENCODE genePredExt rows for chr22 to an exon fixture
+grouped by label and strand. This is a workload, not a gene identity oracle.

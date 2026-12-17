@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && '0' || '1' }}
       - name: Build BEDTools 2.31.1 from pinned source
         run: |
           curl --fail --silent --show-error --location --retry 3 \
@@ -109,13 +110,29 @@ jobs:
       - name: Record extended workload results
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         run: |
+          set -euo pipefail
+          # Compare against the implementation before changes 61-80.
+          baseline=cddfcb097d937c7880999cbaa36fbe741181ac855c04bcb5ccf876f3a136354c
+          if [[ $(git rev-parse --show-object-format) != sha256 ]]; then
+            # A repository exported to SHA-1 has different object IDs.
+            baseline=$(git log -1 --format=%H --fixed-strings --grep='test(bench): expand workload coverage and validate indexed results' HEAD)
+          fi
+          git merge-base --is-ancestor "$baseline" HEAD
+          export KIRA_BASELINE_SHA="$baseline"
+          mkdir "$RUNNER_TEMP/baseline"
+          git archive "$baseline" | tar -x -C "$RUNNER_TEMP/baseline"
+          cargo build --release --locked --all-features --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml"
+          python3 scripts/benchmark/gene_pred_fixture.py gencode-v49.gz chr22.gff3
           python3 scripts/benchmark/matrix.py target/release/kira-intervals \
+            --baseline "$RUNNER_TEMP/baseline/target/release/kira-intervals" \
+            --annotation chr22.gff3 --repetitions 20 --fail-regression-pct 10 --regression-floor-ms 1 \
             --rows 10000 --queries 1000 --threads 4 --new-paths --report benchmark-expanded.json \
-            --cases sparse dense-sorted sectioned-index many-inputs hts-alignment hts-variants bigwig parallel-skew
+            --cases sparse dense-sorted sectioned-index many-inputs hts-alignment hts-variants bigwig parallel-skew fragment-heavy annotation
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: bedtools-compatibility
+          retention-days: 90
           path: |
             compatibility.json
             benchmark.json
