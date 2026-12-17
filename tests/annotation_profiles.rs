@@ -117,3 +117,31 @@ c\tRefSeq\tgene\t1\t31\t.\t+\t.\tID=g\n";
         );
     }
 }
+
+#[test]
+fn closed_components_release_the_graph_and_keep_global_output_order() {
+    let first = "c\ttest\texon\t51\t56\t.\t+\t.\tParent=txZ\n\
+c\ttest\tmRNA\t51\t56\t.\t+\t.\tID=txZ;Parent=geneZ\n\
+c\ttest\tgene\t51\t56\t.\t+\t.\tID=geneZ\n";
+    let second = "c\ttest\texon\t11\t16\t.\t+\t.\tParent=txA\n\
+c\ttest\tmRNA\t11\t16\t.\t+\t.\tID=txA;Parent=geneA\n\
+c\ttest\tgene\t11\t16\t.\t+\t.\tID=geneA\n";
+    let whole = success(run(
+        &format!("{first}{second}"),
+        "gff3",
+        "strict",
+        "transcript",
+    ));
+    let closed = success(run(
+        &format!("{first}###\n{second}###\n"),
+        "gff3",
+        "strict",
+        "transcript",
+    ));
+    assert_eq!(whole, closed);
+    assert!(closed.starts_with("c\t10\t16\ttxA"));
+    let reopened = format!("{first}###\n{second}c\ttest\texon\t51\t53\t.\t+\t.\tParent=txZ\n");
+    let error = run(&reopened, "gff3", "strict", "transcript");
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("closed component"));
+}

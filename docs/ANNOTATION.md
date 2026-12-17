@@ -72,3 +72,7 @@ Circular features may start within the sequence and cover at most one full
 traversal. Interval operations retain the unrolled GFF3 coordinate system.
 For overlaps across the origin, project wrapped features into two intervals
 relative to the same landmark before performing linear interval operations.
+
+GFF3 `###` ends an annotation component. Parts may precede parents within
+a component. Once closed, its graph is released and subsequent components
+cannot refer to its IDs. Output remains globally ordered by model ID.
