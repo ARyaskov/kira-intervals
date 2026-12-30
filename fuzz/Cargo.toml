@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 crc32fast = "1.5.6"
 flate2 = "1.1.11"
-kira-intervals = { path = ".." }
+kira-intervals = "=0.1.0"
 libfuzzer-sys = "0.4.13"
 
 [[bin]]

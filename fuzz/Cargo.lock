@@ -104,6 +104,8 @@ dependencies = [
 [[package]]
 name = "kira-intervals"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "793d87abc56fcc666641a597e0fc7f427904f2799fcd847ff7c8df1329464e8e"
 dependencies = [
  "crc32fast",
  "flate2",

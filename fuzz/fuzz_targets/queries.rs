@@ -18,7 +18,9 @@ fuzz_target!(|input: &[u8]| {
     }
     let query = interval(input);
     let rows: Vec<_> = input[16..]
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .take(256)
         .map(|chunk| Record {
             contig: "chr1".into(),
