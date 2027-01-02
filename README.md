@@ -1,17 +1,23 @@
 # kira-intervals
 
-Genomic interval arithmetic for the command line and Rust applications. The
-library exposes interval queries, exact overlap counts, sorted streaming joins,
-sparse coverage and persistent indexes. The executable provides familiar
-BEDTools-style commands and accepts tab-separated BED, bedGraph, GFF3, GTF, VCF,
-SAM and configurable TSV through its text reader. BEDPE is available for
-validation, statistics, endpoint conversion and paired joins. Optional alignment support adds SAM, BAM
-and reference-backed CRAM conversion and alignment counting. The sequence
-commands read FASTA with optional indexed access. See the
-[interoperability guide](docs/INTEROPERABILITY.md) for indexed HTS queries,
-BCF, binary tracks, transcript projection and optional runtime dependencies.
+Use `kira-intervals` to find overlaps between genomic regions, count reads over
+features and calculate coverage. Its BEDTools-style CLI and Rust library support
+peak annotation, sequencing QC and comparisons of variant calls with gene models.
 
 ## Install
+
+Install from [crates.io](https://crates.io/crates/kira-intervals) with Rust 1.100.1 or newer.
+
+```sh
+cargo install kira-intervals --locked
+kira-intervals --help
+```
+
+For alignment and bigWig support, use this command instead.
+
+```sh
+cargo install kira-intervals --locked --features alignment,bigwig
+```
 
 Use Rust **1.100.1**, x86-64 with **AVX2** or ARM64 with **Advanced SIMD**
 (including Apple M1), and at least **4 GiB RAM**. The target platforms are
@@ -19,10 +25,15 @@ Linux, Windows and macOS. The release artifacts and crates.io package are
 prepared by the [release workflow](docs/RELEASING.md) on version tags and
 published GitHub Releases.
 
-```sh
-cargo install --path . --locked
-cargo install --path . --locked --features alignment,bigwig
-```
+## Supported formats
+
+The CLI accepts tab-separated BED, bedGraph, GFF3, GTF, VCF,
+SAM and configurable TSV through its text reader. BEDPE is available for
+validation, statistics, endpoint conversion and paired joins. Optional alignment support adds SAM, BAM
+and reference-backed CRAM conversion and alignment counting. The sequence
+commands read FASTA with optional indexed access. See the
+[interoperability guide](docs/INTEROPERABILITY.md) for indexed HTS queries,
+BCF, binary tracks, transcript projection and optional runtime dependencies.
 
 ## Use
 
